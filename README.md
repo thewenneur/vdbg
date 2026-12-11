@@ -20,6 +20,17 @@ not run real projects yet; see "Not supported yet".
     vdbg vcom -2008 tests/counter.vhd
     vdbg vsim -c -do "vcd file wave.vcd; run -all; quit" counter_tb
 
+Or, with no library to create and nothing to compile first:
+
+    vdbg run counter_tb
+
+`vdbg run [-g<name>=<value>] [-do <commands or file>] <top>` simulates a top of
+the [vfl](https://github.com/thewenneur/vhdl-fmt-lint) project around the
+current directory: vfl finds the source files, the library of each and the
+VHDL standard (`vfl.toml` if there is one, inference otherwise), the same way
+its linter and language server do. Without `-do` it runs `run -all; quit`. It
+writes no library directory.
+
 A link to the binary named `vlib`, `vmap`, `vcom`, `vsim` or `vdel` runs that command,
 so existing scripts work unchanged.
 

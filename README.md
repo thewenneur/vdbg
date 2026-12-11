@@ -108,6 +108,13 @@ under which it must be replaced. The ones a user can meet:
 - `time'image` prints in the largest unit that is exact (`45 ns`), as ModelSim
   does at a 1 ns resolution; there is no `-t` resolution option yet.
 
+## AI usage disclosure
+
+Most of the code, tests and documentation in this repository are written by Claude
+(Anthropic's AI model, through Claude Code), under the direction of the maintainer, who sets
+the design, reviews every change and decides what is merged. Contributions are held to the
+same standard whoever or whatever wrote them: CI, tests and review.
+
 ## License
 
 MIT or Apache-2.0, at your option.

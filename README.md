@@ -83,12 +83,13 @@ that they stay so.
 ## A real design: NEORV32
 
 The [NEORV32](https://github.com/stnolting/neorv32) RISC-V processor (61 files,
-two cores, all extensions of its default testbench) runs, with its trace logger
-off (`-gTRACE_SIMLOG_EN=false`): over the first 2 ms of simulated time the
-messages and their times are the same as GHDL's, and so are the 3329 signals
-that both simulators write to a VCD file over the first 52 us.
+two cores, all extensions of its default testbench) runs: over the first 2 ms
+of simulated time the messages and their times are the same as GHDL's, the
+59160 lines its trace logger writes are the same byte for byte, and so are the
+3329 signals that both simulators write to a VCD file over the first 52 us
+(trace logger off for that one, `-gTRACE_SIMLOG_EN=false`).
 
-Those 2 ms take vdbg 27 s where GHDL 4.1 (mcode) needs 135 s on the same
+Those 2 ms take vdbg 28 s where GHDL 4.1 (mcode) needs 127 s on the same
 machine. No comparison with ModelSim/Questa has been made yet.
 
 ## Not supported yet
@@ -96,12 +97,14 @@ machine. No comparison with ModelSim/Questa has been made yet.
 Anything else is refused with an error that names the construct and its line;
 nothing is silently ignored. The main gaps, in the order planned:
 
-1. Strings and arrays whose length is only known when the simulation runs (a
-   function that returns `integer'image(x)`, `l.all` outside of a message),
+1. Strings and arrays whose length is only known when the simulation runs,
+   outside of a message or of a `write` to a line (there, a function may
+   return strings of any length; `l.all` works in messages only),
    access types other than `line`, binary files, multi-dimensional arrays,
    record elements of an unconstrained type.
 2. Recursive subprograms, user-defined operators, functions whose result
-   length differs from one `return` to another.
+   length differs from one `return` to another (except string functions
+   called in a message or a `write`).
 3. `block`, configurations, aliases, deferred constants,
    shared variables.
 4. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,

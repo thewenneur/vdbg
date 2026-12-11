@@ -1,0 +1,298 @@
+//! vdbg: a compiled VHDL simulator with ModelSim/Questa compatible commands.
+//!
+//! One binary serves `vlib`, `vmap`, `vcom` and `vsim`: as `vdbg <command>`,
+//! or under the command's own name through a link to the binary.
+
+mod cg;
+mod rt;
+
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use vfl_sema::{Analysis, FileInput, codes};
+use vfl_syntax::{Standard, parse};
+
+/// The file of a library directory that lists its sources: `<standard>\t<path>` per line.
+/// shortcut: a library holds source paths, re-analyzed by `vsim`; store compiled
+/// units when start-up time on large designs calls for it.
+const SOURCES: &str = "_vdbg_sources";
+
+fn main() -> ExitCode {
+    let mut args: Vec<String> = std::env::args().collect();
+    let invoked = Path::new(&args.remove(0)).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let command = match invoked.as_str() {
+        "vlib" | "vmap" | "vcom" | "vsim" | "vdel" => invoked,
+        _ if !args.is_empty() => args.remove(0),
+        _ => String::new(),
+    };
+    let result = match command.as_str() {
+        "vlib" => vlib(&args),
+        "vmap" => vmap(&args),
+        "vcom" => vcom(&args),
+        "vsim" => vsim(&args),
+        "vdel" => vdel(&args),
+        "clean" => clean(libraries().into_iter().map(|(_, dir)| dir)),
+        _ => Err("usage: vdbg <vlib|vmap|vcom|vsim|vdel|clean> [arguments]".into()),
+    };
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("** Error: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// The logical libraries: `modelsim.ini` mappings, and `work` in the current directory.
+fn libraries() -> Vec<(String, PathBuf)> {
+    let mut libs = vec![("work".to_string(), PathBuf::from("work"))];
+    let ini = std::fs::read_to_string("modelsim.ini").unwrap_or_default();
+    let mut in_library = false;
+    for line in ini.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_library = line.eq_ignore_ascii_case("[library]");
+        } else if let (true, Some((name, path))) = (in_library && !line.starts_with(';'), line.split_once('=')) {
+            let name = name.trim().to_ascii_lowercase();
+            libs.retain(|(n, _)| *n != name);
+            libs.push((name, PathBuf::from(path.trim())));
+        }
+    }
+    libs
+}
+
+fn library_dir(name: &str) -> PathBuf {
+    let name = name.to_ascii_lowercase();
+    libraries().into_iter().find(|(n, _)| *n == name).map_or(PathBuf::from(name), |(_, p)| p)
+}
+
+fn sources(dir: &Path) -> Vec<(Standard, PathBuf)> {
+    let text = std::fs::read_to_string(dir.join(SOURCES)).unwrap_or_default();
+    let parse_line = |l: &str| {
+        let (std, path) = l.split_once('\t')?;
+        Some((Standard::ALL.into_iter().find(|s| s.as_str() == std)?, PathBuf::from(path)))
+    };
+    text.lines().filter_map(parse_line).collect()
+}
+
+fn vlib(args: &[String]) -> Result<ExitCode, String> {
+    let [name] = args else { return Err("usage: vlib <library>".into()) };
+    std::fs::create_dir_all(name).map_err(|e| format!("vlib: cannot create `{name}`: {e}"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn vmap(args: &[String]) -> Result<ExitCode, String> {
+    let [name, path] = args else { return Err("usage: vmap <library> <directory>".into()) };
+    // Only the library's own line changes: the file may be ModelSim's, with other sections.
+    let ini = std::fs::read_to_string("modelsim.ini").unwrap_or_default();
+    let mut lines: Vec<String> = vec![];
+    let (mut in_library, mut section) = (false, None);
+    for line in ini.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_library = t.eq_ignore_ascii_case("[library]");
+            section = section.or(in_library.then_some(lines.len() + 1));
+        } else if in_library && t.split_once('=').is_some_and(|(n, _)| n.trim().eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+    let at = section.unwrap_or_else(|| {
+        lines.push("[Library]".into());
+        lines.len()
+    });
+    lines.insert(at, format!("{name} = {path}"));
+    std::fs::write("modelsim.ini", lines.join("\n") + "\n").map_err(|e| format!("vmap: {e}"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `vdel -all [-lib <library>]`: deletes a library.
+fn vdel(args: &[String]) -> Result<ExitCode, String> {
+    let lib = args.iter().position(|a| a == "-lib").and_then(|i| args.get(i + 1)).map_or("work", |s| s.as_str());
+    if !args.iter().any(|a| a == "-all") {
+        // shortcut: a library is a list of sources, so single units cannot be deleted; needs stored units.
+        return Err("vdel: only `vdel -all [-lib <library>]` is supported yet".into());
+    }
+    clean(std::iter::once(library_dir(lib)))
+}
+
+/// Removes what vdbg wrote in library directories, and the directories it leaves empty.
+/// Other files are never touched: a directory may be shared with another tool.
+fn clean(dirs: impl Iterator<Item = PathBuf>) -> Result<ExitCode, String> {
+    for dir in dirs.filter(|d| d.is_dir()) {
+        let list = dir.join(SOURCES);
+        if list.exists() {
+            std::fs::remove_file(&list).map_err(|e| format!("cannot remove `{}`: {e}", list.display()))?;
+        }
+        match std::fs::remove_dir(&dir) {
+            Ok(()) => println!("-- Removed library {}", dir.display()),
+            Err(_) => println!("-- Kept {}: it holds files that vdbg did not write", dir.display()),
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Parses and analyzes the sources of every library. Returns the analysis and how many errors `report` saw.
+fn analyze(extra: &[(String, Standard, PathBuf)], report: impl Fn(&Path) -> bool) -> Result<(Analysis, usize), String> {
+    let mut files: Vec<(String, Standard, PathBuf)> = vec![];
+    for (lib, dir) in libraries() {
+        files.extend(sources(&dir).into_iter().map(|(s, p)| (lib.clone(), s, p)));
+    }
+    files.retain(|(_, _, p)| !extra.iter().any(|e| e.2 == *p));
+    files.extend(extra.iter().cloned());
+    let (mut inputs, mut errors) = (vec![], 0);
+    for (lib, std, path) in &files {
+        let bytes = std::fs::read(path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+        let text: String = String::from_utf8(bytes).unwrap_or_else(|e| e.into_bytes().iter().map(|&b| b as char).collect());
+        let parsed = parse(&text, *std);
+        if report(path) {
+            let lines = vfl_syntax::LineIndex::new(&text);
+            for e in parsed.errors() {
+                println!("** Error: {}({}): {}", path.display(), lines.line(e.range.start()) + 1, e.message);
+                errors += 1;
+            }
+        }
+        inputs.push(FileInput { path: path.clone(), text: Arc::from(text.as_str()), green: parsed.green().clone(), libraries: vec![lib.clone()] });
+    }
+    let analysis = Analysis::new(inputs);
+    // What a simulator must refuse; vfl's other diagnostics are lint.
+    let fatal = [codes::UNRESOLVED_NAME, codes::UNRESOLVED_UNIT, codes::UNKNOWN_LIBRARY, codes::DUPLICATE_DECLARATION, codes::TYPE_MISMATCH, codes::NO_MATCHING_OVERLOAD];
+    for d in analysis.diagnostics().iter().filter(|d| fatal.contains(&d.code)) {
+        let file = &analysis.files()[d.file as usize];
+        if report(&file.path) {
+            println!("** Error: {}({}): {}", file.path.display(), file.line_index.line(d.range.start()) + 1, d.message);
+            errors += 1;
+        }
+    }
+    Ok((analysis, errors))
+}
+
+fn vcom(args: &[String]) -> Result<ExitCode, String> {
+    let (mut lib, mut std, mut files) = ("work".to_string(), Standard::Vhdl2008, vec![]);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-work" => lib = it.next().ok_or("vcom: -work needs a library")?.to_ascii_lowercase(),
+            "-87" | "-93" | "-2002" => std = Standard::Vhdl1993,
+            "-2008" => std = Standard::Vhdl2008,
+            "-2019" => std = Standard::Vhdl2019,
+            a if a.starts_with('-') => {}
+            path => files.push(std::fs::canonicalize(path).map_err(|e| format!("vcom: cannot open `{path}`: {e}"))?),
+        }
+    }
+    if files.is_empty() {
+        return Err("usage: vcom [-work <library>] [-93|-2008|-2019] <file>...".into());
+    }
+    let dir = library_dir(&lib);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("vcom: cannot create library `{lib}`: {e}"))?;
+    let new: Vec<_> = files.iter().map(|p| (lib.clone(), std, p.clone())).collect();
+    let (analysis, errors) = analyze(&new, |p| files.iter().any(|f| f == p))?;
+    for unit in analysis.units() {
+        if files.contains(&analysis.files()[unit.file as usize].path) {
+            println!("-- Compiling {} {}", unit.kind.describe(), unit.name);
+        }
+    }
+    if errors > 0 {
+        println!("** Error: vcom failed with {errors} error(s).");
+        return Ok(ExitCode::from(2));
+    }
+    let mut list = sources(&dir);
+    list.retain(|(_, p)| !files.contains(p));
+    list.extend(files.into_iter().map(|p| (std, p)));
+    let text: String = list.iter().map(|(s, p)| format!("{}\t{}\n", s.as_str(), p.display())).collect();
+    std::fs::write(dir.join(SOURCES), text).map_err(|e| format!("vcom: cannot write library `{lib}`: {e}"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// A time such as `100`, `100 ns` or `10ps`, in femtoseconds; the default unit is ns.
+fn parse_time(words: &[&str]) -> Option<u64> {
+    let text = words.concat().to_ascii_lowercase();
+    let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = match &text[digits.len()..] {
+        "fs" => 1,
+        "ps" => 1_000,
+        "" | "ns" => rt::FS_PER_NS,
+        "us" => 1_000_000_000,
+        "ms" => 1_000_000_000_000,
+        "sec" | "s" => 1_000_000_000_000_000,
+        _ => return None,
+    };
+    Some((digits.parse::<f64>().ok()? * unit as f64).round() as u64)
+}
+
+fn vsim(args: &[String]) -> Result<ExitCode, String> {
+    let (mut top, mut script, mut generics, mut console) = (None, vec![], vec![], false);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-c" | "-batch" => console = true,
+            "-do" => {
+                let cmd = it.next().ok_or("vsim: -do needs a command or a file")?;
+                script.push(std::fs::read_to_string(cmd).unwrap_or_else(|_| cmd.clone()));
+            }
+            "-t" | "-L" | "-lib" | "-l" | "-wlf" => _ = it.next(),
+            a if a.starts_with("-g") || a.starts_with("-G") => {
+                let (name, value) = a[2..].split_once('=').ok_or_else(|| format!("vsim: malformed generic `{a}`"))?;
+                generics.push((name.to_string(), value.to_string()));
+            }
+            a if a.starts_with('-') => {}
+            name => top = Some(name.to_string()),
+        }
+    }
+    let top = top.ok_or("usage: vsim -c [-do <commands>] [-g<name>=<value>] <top>")?;
+    println!("# vsim {}", args.join(" "));
+    if !console {
+        println!("# The graphical interface is not available yet: running as with -c.");
+    }
+    let (analysis, errors) = analyze(&[], |_| true)?;
+    if errors > 0 {
+        return Err("vsim: the design has errors".into());
+    }
+    let mut design = cg::build(&analysis, &top, &generics).map_err(|e| format!("(vsim) {e}"))?;
+    let k = &mut design.k;
+    println!("# Loading {top}");
+
+    // shortcut: a line-oriented subset of the commands, not Tcl; replace with a Tcl
+    // interpreter when `.do` scripts with variables, procs or control flow must run.
+    let run = |k: &mut rt::Kernel, line: &str| -> Option<ExitCode> {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            [] => {}
+            ["run"] => k.run(Some(k.now + 100 * rt::FS_PER_NS)),
+            ["run", "-all" | "-a"] => k.run(None),
+            ["run", time @ ..] => match parse_time(time) {
+                Some(t) => k.run(Some(k.now + t)),
+                None => println!("# ** Error: run: invalid time `{}`", time.join(" ")),
+            },
+            ["quit" | "exit", rest @ ..] => {
+                let code = rest.iter().position(|w| *w == "-code").and_then(|i| rest.get(i + 1)?.parse::<u8>().ok());
+                return Some(ExitCode::from(code.unwrap_or(0)));
+            }
+            ["vcd", "file", path] => {
+                if let Err(e) = k.open_vcd(path) {
+                    println!("# ** Error: vcd file: {e}");
+                }
+            }
+            ["echo", text @ ..] => println!("# {}", text.join(" ")),
+            // Every signal is dumped and logged, so these have nothing to do yet.
+            ["vcd" | "log" | "add" | "onerror" | "onbreak" | "onfinish" | "transcript" | "view", ..] => {}
+            [cmd, ..] => println!("# ** Warning: the command `{cmd}` is not supported yet; ignored."),
+        }
+        if k.finished {
+            println!("# End time: {}  Errors: {}", rt::fmt_time(k.now), k.errors);
+        }
+        None
+    };
+    let lines = script.iter().flat_map(|s| s.lines()).map(str::to_string).collect::<Vec<_>>();
+    let stdin = std::io::stdin().lock().lines().map_while(Result::ok);
+    for line in lines.into_iter().chain(stdin) {
+        let line = line.split('#').next().unwrap_or_default().to_string();
+        for command in line.split(';') {
+            if let Some(code) = run(k, command) {
+                return Ok(code);
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}

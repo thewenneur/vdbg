@@ -167,21 +167,39 @@ fn project() {
 /// Runs `top` after `vlog` of `tests/<name>.v` (and `vcom` of `tests/<name>.vhd` if `vhdl`),
 /// and compares with the stored transcript.
 fn check_verilog(name: &str, top: &str, vhdl: bool) {
+    check_verilog_with(name, top, vhdl, &[], &[], &[]);
+}
+
+/// As `check_verilog`, with options for `vlog` and `vsim`, and `data` files of `tests` that the
+/// simulation reads from its directory.
+fn check_verilog_with(
+    name: &str,
+    top: &str,
+    vhdl: bool,
+    vlog: &[&str],
+    vsim: &[&str],
+    data: &[&str],
+) {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let dir = std::env::temp_dir().join(format!("vdbg-test-{name}-{top}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    run(
-        &dir,
-        &["vlog", tests.join(format!("{name}.v")).to_str().unwrap()],
-    );
+    for file in data {
+        std::fs::copy(tests.join(file), dir.join(file)).unwrap();
+    }
+    let source = tests.join(format!("{name}.v"));
+    let mut args = vec!["vlog"];
+    args.extend(vlog);
+    args.push(source.to_str().unwrap());
+    run(&dir, &args);
     if vhdl {
         run(
             &dir,
             &["vcom", tests.join(format!("{name}.vhd")).to_str().unwrap()],
         );
     }
-    let out = run(&dir, &["vsim", "-c", "-do", "run -all; quit", top])
-        .replace(tests.to_str().unwrap(), "<tests>");
+    let mut args = vec!["vsim", "-c", "-do", "run -all; quit", top];
+    args.extend(vsim);
+    let out = run(&dir, &args).replace(tests.to_str().unwrap(), "<tests>");
     let golden = tests.join(format!("{name}.{top}.transcript"));
     if std::env::var_os("VDBG_BLESS").is_some() {
         std::fs::write(&golden, &out).unwrap();
@@ -205,6 +223,24 @@ fn verilog() {
 #[test]
 fn verilog_generate() {
     check_verilog("verilog_gen", "gen_tb", false);
+}
+
+/// `` `include ``, `+incdir+`, `+define+`, `$readmemh`, plusargs, a function in a constant: the
+/// same `$display` lines as Icarus Verilog 12.
+#[test]
+fn verilog_include() {
+    let inc = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inc");
+    check_verilog_with(
+        "verilog_inc",
+        "inc_tb",
+        false,
+        &[
+            &format!("+incdir+{}", inc.display()),
+            "+define+FROM_COMMAND_LINE=7",
+        ],
+        &["+LIMIT=3", "+verbose"],
+        &["verilog_inc.hex", "verilog_inc.bin"],
+    );
 }
 
 /// A Verilog module instantiated from VHDL.

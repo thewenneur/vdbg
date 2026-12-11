@@ -108,9 +108,13 @@ fn record(lib: &str, tag: &str, files: Vec<PathBuf>) -> Result<(), String> {
         .map_err(|e| format!("cannot write library `{lib}`: {e}"))
 }
 
-/// `vlog [-work <library>] <file>...`: checks Verilog files and adds them to a library.
+/// What separates `verilog` and the options of `vlog` in the tag of a source.
+const OPTION: char = '\x1f';
+
+/// `vlog [-work <library>] [+incdir+<dir>] [+define+<NAME>[=<value>]] <file>...`: checks Verilog
+/// files and adds them to a library, with the options to read them again with.
 fn vlog(args: &[String]) -> Result<ExitCode, String> {
-    let (mut lib, mut files) = ("work".to_string(), vec![]);
+    let (mut lib, mut files, mut options) = ("work".to_string(), vec![], vec![]);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -119,6 +123,15 @@ fn vlog(args: &[String]) -> Result<ExitCode, String> {
                     .next()
                     .ok_or("vlog: -work needs a library")?
                     .to_ascii_lowercase()
+            }
+            a if a.starts_with("+define+") => options.push(a.to_string()),
+            a if a.starts_with("+incdir+") => {
+                // Whatever the directory `vsim` runs in.
+                for dir in a["+incdir+".len()..].split('+').filter(|d| !d.is_empty()) {
+                    let dir = std::fs::canonicalize(dir)
+                        .map_err(|e| format!("vlog: cannot open `{dir}`: {e}"))?;
+                    options.push(format!("+incdir+{}", dir.display()));
+                }
             }
             a if a.starts_with('-') || a.starts_with('+') => {}
             path => files.push(
@@ -132,32 +145,24 @@ fn vlog(args: &[String]) -> Result<ExitCode, String> {
     }
     let mut errors = 0;
     for path in &files {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("vlog: cannot read `{}`: {e}", path.display()))?;
-        let standard = vfl_verilog_syntax::default_standard_for_extension(
-            path.extension().and_then(|e| e.to_str()).unwrap_or("v"),
-        )
-        .unwrap_or_default();
-        let parsed = vfl_verilog_syntax::parse(&text, standard);
-        let lines = vfl_syntax::LineIndex::new(&text);
-        for e in parsed.errors() {
-            println!(
-                "** Error: {}({}): {}",
-                path.display(),
-                lines.line(e.range.start()) + 1,
-                e.message
-            );
-            errors += 1;
-        }
-        for m in vfl_verilog_syntax::summary::modules_of(&parsed) {
-            println!("-- Compiling module {}", m.name);
+        match cg::verilog_check(path, &options) {
+            Ok(modules) => modules
+                .iter()
+                .for_each(|m| println!("-- Compiling module {m}")),
+            Err(found) => {
+                found.iter().for_each(|e| println!("** Error: {e}"));
+                errors += found.len();
+            }
         }
     }
     if errors > 0 {
         println!("** Error: vlog failed with {errors} error(s).");
         return Ok(ExitCode::from(2));
     }
-    record(&lib, "verilog", files)?;
+    let tag: Vec<String> = std::iter::once("verilog".to_string())
+        .chain(options)
+        .collect();
+    record(&lib, &tag.join(&OPTION.to_string()), files)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -369,6 +374,7 @@ fn parse_time(words: &[&str]) -> Option<u64> {
 
 fn vsim(args: &[String]) -> Result<ExitCode, String> {
     let (mut top, mut script, mut generics, mut console) = (None, vec![], vec![], false);
+    let mut plusargs = vec![];
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -385,28 +391,40 @@ fn vsim(args: &[String]) -> Result<ExitCode, String> {
                 generics.push((name.to_string(), value.to_string()));
             }
             a if a.starts_with('-') => {}
+            a if a.starts_with('+') => plusargs.push(a[1..].to_string()),
             name => top = Some(name.to_string()),
         }
     }
-    let top = top.ok_or("usage: vsim -c [-do <commands>] [-g<name>=<value>] <top>")?;
+    let top = top
+        .ok_or("usage: vsim -c [-do <commands>] [-g<name>=<value>] [+<plusarg>[=<value>]] <top>")?;
     println!("# vsim {}", args.join(" "));
     if !console {
         println!("# The graphical interface is not available yet: running as with -c.");
     }
-    let is_verilog = |(tag, path): (String, PathBuf)| (tag == "verilog").then_some(path);
-    let verilog: Vec<PathBuf> = libraries()
+    let is_verilog = |(tag, path): (String, PathBuf)| {
+        let mut words = tag.split(OPTION).map(String::from);
+        (words.next().as_deref() == Some("verilog")).then(|| (path, words.collect()))
+    };
+    let verilog: Vec<(PathBuf, Vec<String>)> = libraries()
         .iter()
         .flat_map(|(_, dir)| source_lines(dir))
         .filter_map(is_verilog)
         .collect();
-    simulate(&library_files(&[]), &verilog, &top, &generics, &script)
+    simulate(
+        &library_files(&[]),
+        &verilog,
+        &top,
+        &generics,
+        &plusargs,
+        &script,
+    )
 }
 
 /// `vdbg run <top>`: simulates a top of the vfl project around the current directory. vfl finds
 /// the files, their libraries and their order, so there is nothing to compile or map first.
 fn run_project(args: &[String]) -> Result<ExitCode, String> {
-    let usage = "usage: vdbg run [-g<name>=<value>] [-do <commands>] <top>";
-    let (mut top, mut script, mut generics) = (None, vec![], vec![]);
+    let usage = "usage: vdbg run [-g<name>=<value>] [+<plusarg>[=<value>]] [-do <commands>] <top>";
+    let (mut top, mut script, mut generics, mut plusargs) = (None, vec![], vec![], vec![]);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -421,6 +439,7 @@ fn run_project(args: &[String]) -> Result<ExitCode, String> {
                 generics.push((name.to_string(), value.to_string()));
             }
             a if a.starts_with('-') => return Err(format!("run: unknown option `{a}`\n{usage}")),
+            a if a.starts_with('+') => plusargs.push(a[1..].to_string()),
             name => top = Some(name.to_string()),
         }
     }
@@ -441,7 +460,17 @@ fn run_project(args: &[String]) -> Result<ExitCode, String> {
         .steps
         .into_iter()
         .partition(|s| s.language == vfl_project::Language::Vhdl);
-    let verilog: Vec<PathBuf> = verilog.into_iter().map(|s| s.path).collect();
+    // shortcut: the include directories and macros of `vfl.toml` only; add those that vfl
+    // imports from tool files (`define_files` too) when a project needs them.
+    let mut options: Vec<String> = (project.config.verilog.include_dirs.iter())
+        .map(|d| format!("+incdir+{}", project.root.dir.join(d).display()))
+        .collect();
+    let defines = project.config.verilog.defines.iter();
+    options.extend(defines.map(|d| format!("+define+{d}")));
+    let verilog: Vec<(PathBuf, Vec<String>)> = verilog
+        .into_iter()
+        .map(|s| (s.path, options.clone()))
+        .collect();
     let standard = project.config.standard();
     let files: Vec<_> = vhdl
         .into_iter()
@@ -458,6 +487,7 @@ fn run_project(args: &[String]) -> Result<ExitCode, String> {
         &verilog,
         top.rsplit('.').next().unwrap_or(&top),
         &generics,
+        &plusargs,
         &script,
     )
 }
@@ -465,17 +495,18 @@ fn run_project(args: &[String]) -> Result<ExitCode, String> {
 /// Elaborates `top` from `files` and runs the commands of `script`, then those of the standard input.
 fn simulate(
     files: &[(String, Standard, PathBuf)],
-    verilog: &[PathBuf],
+    verilog: &[(PathBuf, Vec<String>)],
     top: &str,
     generics: &[(String, String)],
+    plusargs: &[String],
     script: &[String],
 ) -> Result<ExitCode, String> {
     let (analysis, errors) = analyze(files, |_| true)?;
     if errors > 0 {
         return Err("vsim: the design has errors".into());
     }
-    let mut design =
-        cg::build(&analysis, verilog, top, generics).map_err(|e| format!("(vsim) {e}"))?;
+    let mut design = cg::build(&analysis, verilog, top, generics, plusargs)
+        .map_err(|e| format!("(vsim) {e}"))?;
     let k = &mut design.k;
     println!("# Loading {top}");
 

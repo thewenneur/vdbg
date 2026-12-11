@@ -39,10 +39,10 @@ so existing scripts work unchanged.
 | `vlib <lib>` | creates the library directory |
 | `vmap <lib> <dir>` | writes the mapping to `modelsim.ini` |
 | `vcom [-work <lib>] [-93\|-2008\|-2019] <files>` | syntax and name errors are reported as `** Error: file(line): ...`; the default standard is 2008 |
-| `vlog [-work <lib>] <files>` | Verilog files; see "Verilog" below for what is simulated |
+| `vlog [-work <lib>] [+incdir+<dir>] [+define+<NAME>[=<value>]] <files>` | Verilog files; see "Verilog" below for what is simulated |
 | `vdel -all [-lib <lib>]` | deletes a library |
 | `vdbg clean` | deletes every library: `work` and those mapped in `modelsim.ini` |
-| `vsim -c [-do <commands or file>] [-g<name>=<value>] <top>` | commands: `run [-all \| <time> [unit]]`, `vcd file <path>`, `echo`, `quit [-code <n>]`; without `-do`, commands are read from standard input |
+| `vsim -c [-do <commands or file>] [-g<name>=<value>] [+<plusarg>[=<value>]] <top>` | commands: `run [-all \| <time> [unit]]`, `vcd file <path>`, `echo`, `quit [-code <n>]`; without `-do`, commands are read from standard input |
 
 The only files vdbg writes are the library directories, the `modelsim.ini`
 line of `vmap`, and the VCD files you ask for. `vdel` and `clean` remove
@@ -110,7 +110,12 @@ its parameters set by the generic map):
 - `$display`/`$write` with `%d %h %b %o %t %s %c %m`, `$finish`;
 - module instances with connections and parameters by name or by position;
 - `generate` with `if` and `for`; tasks and functions (expanded at each call);
-- `` `define `` macros, with arguments too, and `` `ifdef ``.
+- `` `define `` macros, with arguments too, `` `ifdef ``, and `` `include `` (next
+  to the including file, then in the `+incdir+` directories; `vdbg run` takes
+  the `include_dirs` and `defines` of `vfl.toml`);
+- functions in constant expressions (`localparam AW = log2(DEPTH);`), variables
+  declared in a `begin ... end` block;
+- `$readmemh`/`$readmemb`, `$test$plusargs`, `$value$plusargs`.
 
 Nonblocking assignments take effect once everything that blocking and
 continuous assignments wake has run, as Verilog orders them: a clock made from
@@ -118,8 +123,8 @@ another one (`assign gated = clk & en;`) still reads what the registers held
 before the edge. In a `.v` file, the initial value of a variable (`reg clk = 0;`)
 is an event at time 0; in a `.sv` file it is not.
 
-`tests/verilog.v` and `tests/verilog_gen.v` give the same `$display` lines as
-Icarus Verilog 12.
+`tests/verilog.v`, `tests/verilog_gen.v` and `tests/verilog_inc.v` give the same
+`$display` lines as Icarus Verilog 12.
 
 ### A real design: PicoRV32
 
@@ -133,11 +138,10 @@ files hold, at every time after 0 except the one where `$finish` is called
 take 2.3 s (Icarus: 3.2 s).
 
 Not yet: VHDL entities instantiated from Verilog, SystemVerilog types
-(`struct`, `enum`, interfaces, packages), `` `include `` and `+define+`,
-functions in constant expressions, recursive tasks and functions, names into
-another scope (`block.name`), declarations in `begin ... end` blocks,
-`$readmemh` and plusargs, strengths, delays on assignments, vectors wider than
-127 bits in arithmetic. One `` `timescale `` serves the whole design.
+(`struct`, `enum`, interfaces, packages), recursive tasks and functions, names
+into another scope (`block.name`), string parameters (the file name of
+`$readmemh` is a literal), strengths, delays on assignments, vectors wider
+than 127 bits in arithmetic. One `` `timescale `` serves the whole design.
 
 ## A real design: NEORV32
 

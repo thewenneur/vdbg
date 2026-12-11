@@ -4479,12 +4479,22 @@ fn bit_string(text: &str) -> Option<Vec<char>> {
     Some(bits)
 }
 
+/// Checks a Verilog file as `vlog` does, with its `+incdir+` and `+define+` options: the names
+/// of its modules, or the errors.
+pub fn verilog_check(
+    path: &std::path::Path,
+    options: &[String],
+) -> Result<Vec<String>, Vec<String>> {
+    vl::read(path, options).map(|(root, _)| vl::modules_of(&root))
+}
+
 /// Elaborates and compiles `top` (`[lib.]entity[(arch)]`).
 pub fn build(
     an: &Analysis,
-    verilog: &[std::path::PathBuf],
+    verilog: &[(std::path::PathBuf, Vec<String>)],
     top: &str,
     generics: &[(String, String)],
+    plusargs: &[String],
 ) -> R<Design> {
     let mut flags = settings::builder();
     flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
@@ -4551,8 +4561,9 @@ pub fn build(
         character: standard("character")?,
     };
 
-    for path in verilog {
-        vl::load(&mut cx, path)?;
+    cx.vl.plusargs = plusargs.to_vec();
+    for (path, options) in verilog {
+        vl::load(&mut cx, path, options)?;
     }
     if cx.vl.modules.contains_key(top) {
         let mut params = HashMap::new();

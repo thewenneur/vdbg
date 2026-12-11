@@ -28,8 +28,8 @@ Or, with no library to create and nothing to compile first:
 the [vfl](https://github.com/thewenneur/vhdl-fmt-lint) project around the
 current directory: vfl finds the source files, the library of each and the
 VHDL standard (`vfl.toml` if there is one, inference otherwise), the same way
-its linter and language server do. Without `-do` it runs `run -all; quit`. It
-writes no library directory.
+its linter and language server do. Only the files the top needs are read.
+Without `-do` it runs `run -all; quit`. It writes no library directory.
 
 A link to the binary named `vlib`, `vmap`, `vcom`, `vlog`, `vsim` or `vdel` runs that command,
 so existing scripts work unchanged.

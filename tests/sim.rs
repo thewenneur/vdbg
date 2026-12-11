@@ -7,8 +7,17 @@ use std::path::Path;
 use std::process::Command;
 
 fn run(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_vdbg")).args(args).current_dir(dir).output().unwrap();
-    assert!(out.status.success(), "vdbg {args:?} failed:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(env!("CARGO_BIN_EXE_vdbg"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "vdbg {args:?} failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8(out.stdout).unwrap()
 }
 
@@ -17,14 +26,28 @@ fn check(name: &str, top: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("vdbg-test-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     run(&dir, &["vlib", "work"]);
-    run(&dir, &["vcom", "-2008", tests.join(format!("{name}.vhd")).to_str().unwrap()]);
-    let out = run(&dir, &["vsim", "-c", "-do", "vcd file out.vcd; run -all; quit", top]);
+    run(
+        &dir,
+        &[
+            "vcom",
+            "-2008",
+            tests.join(format!("{name}.vhd")).to_str().unwrap(),
+        ],
+    );
+    let out = run(
+        &dir,
+        &["vsim", "-c", "-do", "vcd file out.vcd; run -all; quit", top],
+    );
     let out = out.replace(tests.to_str().unwrap(), "<tests>");
     let golden = tests.join(format!("{name}.transcript"));
     if std::env::var_os("VDBG_BLESS").is_some() {
         std::fs::write(&golden, &out).unwrap();
     }
-    assert_eq!(out, std::fs::read_to_string(&golden).unwrap_or_default(), "transcript of {name} changed");
+    assert_eq!(
+        out,
+        std::fs::read_to_string(&golden).unwrap_or_default(),
+        "transcript of {name} changed"
+    );
     dir
 }
 
@@ -35,7 +58,10 @@ fn counter() {
     // The port `count` of the instance and the signal it is connected to are one net.
     assert_eq!(vcd.matches(" count $end").count(), 2, "{vcd}");
     // The counter wrapped to 4 at the 20th rising edge, 215 ns.
-    assert!(vcd.contains("#215000000\n1p0\n") && vcd.contains("b0100 p3\nb0100 p8\n#216"), "{vcd}");
+    assert!(
+        vcd.contains("#215000000\n1p0\n") && vcd.contains("b0100 p3\nb0100 p8\n#216"),
+        "{vcd}"
+    );
 }
 
 #[test]
@@ -63,7 +89,10 @@ fn textio() {
     let dir = check("textio", "textio_tb");
     // The file the testbench wrote, then appended to.
     let text = std::fs::read_to_string(dir.join("textio_tmp.txt")).unwrap();
-    assert_eq!(text, "BEEF\n00ff\n12 abc true 1 0101 rest\ncount=42    7|ab  |Ztrue10 nsC0DE\n");
+    assert_eq!(
+        text,
+        "BEEF\n00ff\n12 abc true 1 0101 rest\ncount=42    7|ab  |Ztrue10 nsC0DE\n"
+    );
 }
 
 #[test]
@@ -71,19 +100,29 @@ fn clean_up() {
     let dir = std::env::temp_dir().join(format!("vdbg-test-clean-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("other")).unwrap();
     std::fs::write(dir.join("other/keep.txt"), "mine").unwrap();
-    std::fs::write(dir.join("modelsim.ini"), "[Library]\nold = x\n[vsim]\nResolution = ns\n").unwrap();
+    std::fs::write(
+        dir.join("modelsim.ini"),
+        "[Library]\nold = x\n[vsim]\nResolution = ns\n",
+    )
+    .unwrap();
     let counter = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/counter.vhd");
     run(&dir, &["vmap", "other", "other"]);
     run(&dir, &["vcom", counter.to_str().unwrap()]);
     run(&dir, &["vcom", "-work", "other", counter.to_str().unwrap()]);
     // vmap keeps what it does not own in modelsim.ini.
     let ini = std::fs::read_to_string(dir.join("modelsim.ini")).unwrap();
-    assert_eq!(ini, "[Library]\nother = other\nold = x\n[vsim]\nResolution = ns\n");
+    assert_eq!(
+        ini,
+        "[Library]\nother = other\nold = x\n[vsim]\nResolution = ns\n"
+    );
     run(&dir, &["vdel", "-all"]);
     assert!(!dir.join("work").exists());
     run(&dir, &["clean"]);
     // A directory with someone else's files loses only vdbg's file.
-    let left: Vec<_> = std::fs::read_dir(dir.join("other")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    let left: Vec<_> = std::fs::read_dir(dir.join("other"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
     assert_eq!(left, ["keep.txt"]);
 }
 
@@ -93,15 +132,36 @@ fn project() {
     let dir = std::env::temp_dir().join(format!("vdbg-test-project-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("rtl")).unwrap();
     std::fs::write(dir.join("vfl.toml"), "").unwrap();
-    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/counter.vhd"), dir.join("rtl/counter.vhd")).unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/counter.vhd"),
+        dir.join("rtl/counter.vhd"),
+    )
+    .unwrap();
     let out = run(&dir, &["run", "counter_tb"]);
-    let golden = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/counter.transcript")).unwrap();
+    let golden = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/counter.transcript"),
+    )
+    .unwrap();
     // The same messages as with vlib, vcom and vsim.
-    let messages = |t: &str| t.lines().filter(|l| l.starts_with("# ** ")).map(str::to_string).collect::<Vec<_>>();
-    assert!(!messages(&golden).is_empty() && messages(&out) == messages(&golden), "{out}");
+    let messages = |t: &str| {
+        t.lines()
+            .filter(|l| l.starts_with("# ** "))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        !messages(&golden).is_empty() && messages(&out) == messages(&golden),
+        "{out}"
+    );
     assert!(!dir.join("work").exists());
-    let missing = Command::new(env!("CARGO_BIN_EXE_vdbg")).args(["run", "nothing"]).current_dir(&dir).output().unwrap();
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("no entity or configuration `nothing`"));
+    let missing = Command::new(env!("CARGO_BIN_EXE_vdbg"))
+        .args(["run", "nothing"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("no entity or configuration `nothing`")
+    );
 }
 
 /// Runs `top` after `vlog` of `tests/<name>.v` (and `vcom` of `tests/<name>.vhd` if `vhdl`),
@@ -110,16 +170,27 @@ fn check_verilog(name: &str, top: &str, vhdl: bool) {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let dir = std::env::temp_dir().join(format!("vdbg-test-{name}-{top}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    run(&dir, &["vlog", tests.join(format!("{name}.v")).to_str().unwrap()]);
+    run(
+        &dir,
+        &["vlog", tests.join(format!("{name}.v")).to_str().unwrap()],
+    );
     if vhdl {
-        run(&dir, &["vcom", tests.join(format!("{name}.vhd")).to_str().unwrap()]);
+        run(
+            &dir,
+            &["vcom", tests.join(format!("{name}.vhd")).to_str().unwrap()],
+        );
     }
-    let out = run(&dir, &["vsim", "-c", "-do", "run -all; quit", top]).replace(tests.to_str().unwrap(), "<tests>");
+    let out = run(&dir, &["vsim", "-c", "-do", "run -all; quit", top])
+        .replace(tests.to_str().unwrap(), "<tests>");
     let golden = tests.join(format!("{name}.{top}.transcript"));
     if std::env::var_os("VDBG_BLESS").is_some() {
         std::fs::write(&golden, &out).unwrap();
     }
-    assert_eq!(out, std::fs::read_to_string(&golden).unwrap_or_default(), "transcript of {top} changed");
+    assert_eq!(
+        out,
+        std::fs::read_to_string(&golden).unwrap_or_default(),
+        "transcript of {top} changed"
+    );
 }
 
 /// Verilog alone: the `$display` lines were checked against Icarus Verilog 12.
@@ -127,6 +198,13 @@ fn check_verilog(name: &str, top: &str, vhdl: bool) {
 fn verilog() {
     check_verilog("verilog", "ops_tb", false);
     check_verilog("verilog", "vcounter_tb", false);
+}
+
+/// Macros, generate, tasks, functions, ports declared in the body, connections by position:
+/// the same `$display` lines as Icarus Verilog 12.
+#[test]
+fn verilog_generate() {
+    check_verilog("verilog_gen", "gen_tb", false);
 }
 
 /// A Verilog module instantiated from VHDL.

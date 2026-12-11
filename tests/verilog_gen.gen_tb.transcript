@@ -1,0 +1,13 @@
+# vsim -c -do run -all; quit gen_tb
+# Loading gen_tb
+# 1000 start chain 1 x x x
+# 6000 clock chain 1 4 1 x
+# 16000 clock chain 2 5 2 4
+# 26000 clock chain 3 6 3 5
+# gated saw 5, edges 6
+# wide xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+# merge 1xx0, shift xxxxxxxx
+# merge 1100, shift 00111100
+# ** Note: finish called
+#    Time: 26 ns  Process: /gen_tb/initial__71
+# End time: 26 ns  Errors: 0

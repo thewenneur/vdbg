@@ -94,11 +94,11 @@ that they stay so.
 
 ## Verilog
 
-A first slice of Verilog is simulated, alone or instantiated from VHDL (the
+A subset of Verilog is simulated, alone or instantiated from VHDL (the
 ports of the module connected to `std_logic` and `std_logic_vector` signals,
 its parameters set by the generic map):
 
-- modules with ANSI ports and parameters, `localparam`, `wire`/`reg`/`logic`/
+- modules with ports declared in the header or in the body, parameters, `localparam`, `wire`/`reg`/`logic`/
   `integer`, signed vectors, memories (`reg [7:0] mem [0:3]`);
 - `assign`, `always` with `@(posedge/negedge ...)`, `@(a or b)`, `@*`, `#delay`,
   `always_ff`, `always_comb`, `initial`;
@@ -108,15 +108,36 @@ its parameters set by the generic map):
 - the operators, with X and Z and Verilog's width and sign rules; concatenation
   and replication; `$signed`, `$unsigned`, `$clog2`, `$time`;
 - `$display`/`$write` with `%d %h %b %o %t %s %c %m`, `$finish`;
-- module instances with connections and parameters by name.
+- module instances with connections and parameters by name or by position;
+- `generate` with `if` and `for`; tasks and functions (expanded at each call);
+- `` `define `` macros, with arguments too, and `` `ifdef ``.
 
-`tests/verilog.v` gives the same `$display` lines as Icarus Verilog 12.
+Nonblocking assignments take effect once everything that blocking and
+continuous assignments wake has run, as Verilog orders them: a clock made from
+another one (`assign gated = clk & en;`) still reads what the registers held
+before the edge. In a `.v` file, the initial value of a variable (`reg clk = 0;`)
+is an event at time 0; in a `.sv` file it is not.
 
-Not yet: `generate`, functions and tasks, ports declared in the module body,
-connections by position, VHDL entities instantiated from Verilog,
-SystemVerilog types (`struct`, `enum`, interfaces, packages), `` `define ``
-macros and `` `include ``, strengths, delays on assignments, vectors wider
-than 127 bits in arithmetic. One `` `timescale `` serves the whole design.
+`tests/verilog.v` and `tests/verilog_gen.v` give the same `$display` lines as
+Icarus Verilog 12.
+
+### A real design: PicoRV32
+
+The [PicoRV32](https://github.com/YosysHQ/picorv32) RISC-V processor (3000
+lines of Verilog) runs its `testbench_ez.v`, with the default parameters and
+with the multiplier, the divider, interrupts, compressed instructions and the
+two-cycle ALU switched on. Against Icarus Verilog 12, the 272 lines the
+testbench prints are identical, and so are the 223 signals that both waveform
+files hold, at every time after 0 except the one where `$finish` is called
+(Icarus finishes that time step, vdbg stops at once). 200 000 clock cycles
+take 2.3 s (Icarus: 3.2 s).
+
+Not yet: VHDL entities instantiated from Verilog, SystemVerilog types
+(`struct`, `enum`, interfaces, packages), `` `include `` and `+define+`,
+functions in constant expressions, recursive tasks and functions, names into
+another scope (`block.name`), declarations in `begin ... end` blocks,
+`$readmemh` and plusargs, strengths, delays on assignments, vectors wider than
+127 bits in arithmetic. One `` `timescale `` serves the whole design.
 
 ## A real design: NEORV32
 

@@ -67,6 +67,9 @@ pub struct Proc {
     token: u64,
     timed_out: bool,
     queued: bool,
+    /// A continuous assignment of Verilog: it runs before the other processes woken with it,
+    /// so that they read the nets as they are now.
+    pub first: bool,
 }
 
 pub struct Wait {
@@ -108,6 +111,9 @@ pub struct Kernel {
     pub finished: bool,
     /// Verilog's time unit and precision (`timescale), in fs.
     pub vl_scale: (u64, u64),
+    /// Processes that start after the others, lowest rank first: in Verilog, the initial
+    /// values of variables, then the `initial` blocks, once every `always` waits.
+    pub late: std::collections::HashMap<u32, u8>,
     /// Assertions of severity error or failure.
     pub errors: u32,
     msg: String,
@@ -165,7 +171,9 @@ impl Kernel {
     }
 
     pub fn add_probe(&mut self, probe: Probe) {
-        self.nets[probe.net as usize].probes.push(self.probes.len() as u32);
+        self.nets[probe.net as usize]
+            .probes
+            .push(self.probes.len() as u32);
         self.probes.push(probe);
     }
 
@@ -197,7 +205,9 @@ impl Kernel {
             full: false,
             pending: VecDeque::new(),
         });
-        self.nets[net as usize].drivers.push(self.drivers.len() as u32 - 1);
+        self.nets[net as usize]
+            .drivers
+            .push(self.drivers.len() as u32 - 1);
         self.drivers.len() as u32 - 1
     }
 
@@ -210,12 +220,17 @@ impl Kernel {
             token: 0,
             timed_out: false,
             queued: false,
+            first: false,
         });
         self.procs.len() as u32 - 1
     }
 
     pub fn add_wait(&mut self, proc: u32) -> u32 {
-        self.waits.push(Wait { proc, sens: vec![], edges: vec![] });
+        self.waits.push(Wait {
+            proc,
+            sens: vec![],
+            edges: vec![],
+        });
         self.waits.len() as u32 - 1
     }
 
@@ -246,7 +261,12 @@ impl Kernel {
         self.init();
         let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
         writeln!(w, "$timescale 1 fs $end")?;
-        let mut vars: Vec<(&str, usize)> = self.probes.iter().enumerate().map(|(i, p)| (p.name.as_str(), i)).collect();
+        let mut vars: Vec<(&str, usize)> = self
+            .probes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.name.as_str(), i))
+            .collect();
         vars.sort();
         let mut scope: Vec<&str> = vec![];
         for (name, i) in vars {
@@ -295,13 +315,23 @@ impl Kernel {
             }
             text += &match p.kind {
                 Kind::Logic => {
-                    let bits: String = cur.iter().map(|&b| b"xx01zx01x"[b as usize % 9] as char).collect();
-                    if bits.len() == 1 { format!("{bits}p{i}\n") } else { format!("b{bits} p{i}\n") }
+                    let bits: String = cur
+                        .iter()
+                        .map(|&b| b"xx01zx01x"[b as usize % 9] as char)
+                        .collect();
+                    if bits.len() == 1 {
+                        format!("{bits}p{i}\n")
+                    } else {
+                        format!("b{bits} p{i}\n")
+                    }
                 }
                 Kind::Enum(e) if self.enums[e as usize].len() == 2 => format!("{}p{i}\n", cur[0]),
                 // shortcut: enumerations are dumped as their position, until the dump is FST or carries names.
                 Kind::Enum(_) => format!("b{:b} p{i}\n", cur[0]),
-                Kind::Int => format!("b{:b} p{i}\n", i64::from_le_bytes(cur[..8].try_into().unwrap()) as u32),
+                Kind::Int => format!(
+                    "b{:b} p{i}\n",
+                    i64::from_le_bytes(cur[..8].try_into().unwrap()) as u32
+                ),
             };
         }
         if text.is_empty() {
@@ -334,7 +364,8 @@ impl Kernel {
         for d in &mut self.drivers {
             let n = &self.nets[d.net as usize];
             // SAFETY: as in `net_bytes`.
-            d.val.copy_from_slice(unsafe { std::slice::from_raw_parts(n.cur, n.len) });
+            d.val
+                .copy_from_slice(unsafe { std::slice::from_raw_parts(n.cur, n.len) });
             d.next.copy_from_slice(&d.val);
             d.full = d.mask.iter().all(|&m| m);
         }
@@ -346,12 +377,16 @@ impl Kernel {
         if !self.started {
             self.started = true;
             self.runnable = (0..self.procs.len() as u32).collect();
+            self.runnable
+                .sort_by_key(|p| self.late.get(p).copied().unwrap_or(0));
             self.run_procs();
         }
         while !self.finished {
             // A Verilog blocking assignment wakes processes without a transaction.
             if self.delta_q.is_empty() && self.runnable.is_empty() {
-                let Some(Reverse((t, _, _))) = self.timed.peek() else { break };
+                let Some(Reverse((t, _, _))) = self.timed.peek() else {
+                    break;
+                };
                 let t = *t;
                 if until.is_some_and(|u| t >= u) {
                     break;
@@ -361,7 +396,10 @@ impl Kernel {
             } else {
                 self.delta += 1;
                 if self.delta > 10_000 {
-                    self.transcript(&format!("** Error: iteration limit 10000 reached at time {}.", fmt_time(self.now)));
+                    self.transcript(&format!(
+                        "** Error: iteration limit 10000 reached at time {}.",
+                        fmt_time(self.now)
+                    ));
                     self.errors += 1;
                     self.finished = true;
                     break;
@@ -369,13 +407,22 @@ impl Kernel {
             }
             self.cycle += 1;
             let mut updates = std::mem::take(&mut self.delta_q);
-            while self.timed.peek().is_some_and(|Reverse((t, _, _))| *t == self.now) {
+            while self
+                .timed
+                .peek()
+                .is_some_and(|Reverse((t, _, _))| *t == self.now)
+            {
                 match self.timed.pop().unwrap().0.2 {
                     Ev::Drv(d) => {
-                        while self.drivers[d as usize].pending.front().is_some_and(|p| p.0 <= self.now) {
+                        while self.drivers[d as usize]
+                            .pending
+                            .front()
+                            .is_some_and(|p| p.0 <= self.now)
+                        {
                             let pending = &mut self.drivers[d as usize].pending;
                             let (_, off, bytes) = pending.pop_front().unwrap();
-                            self.drivers[d as usize].next[off as usize..off as usize + bytes.len()].copy_from_slice(&bytes);
+                            self.drivers[d as usize].next[off as usize..off as usize + bytes.len()]
+                                .copy_from_slice(&bytes);
                             updates.push((d, off, bytes.len() as u32));
                         }
                     }
@@ -389,7 +436,7 @@ impl Kernel {
                     }
                 }
             }
-            self.update(updates);
+            self.update(updates, self.cycle);
             self.run_procs();
         }
         if let Some(u) = until.filter(|_| !self.finished) {
@@ -404,7 +451,7 @@ impl Kernel {
     /// Applies a batch of transactions, then wakes the processes that wait
     /// on what changed. Only the bytes the batch touches are looked at: a
     /// memory held in a signal costs what is written, not its size.
-    fn update(&mut self, updates: Vec<(u32, u32, u32)>) {
+    fn update(&mut self, updates: Vec<(u32, u32, u32)>, stamp: u64) {
         let mut dirty = vec![];
         for (d, off, len) in updates {
             let drv = &mut self.drivers[d as usize];
@@ -427,14 +474,21 @@ impl Kernel {
             new.clear();
             new.extend_from_slice(&cur[lo..hi]);
             match net.drivers.as_slice() {
-                [d] if self.drivers[*d as usize].full => new.copy_from_slice(&self.drivers[*d as usize].val[lo..hi]),
+                [d] if self.drivers[*d as usize].full => {
+                    new.copy_from_slice(&self.drivers[*d as usize].val[lo..hi])
+                }
                 drivers => {
                     for (b, out) in (lo..hi).zip(new.iter_mut()) {
-                        let mut driven = drivers.iter().map(|&d| &self.drivers[d as usize]).filter(|d| d.mask[b]);
+                        let mut driven = drivers
+                            .iter()
+                            .map(|&d| &self.drivers[d as usize])
+                            .filter(|d| d.mask[b]);
                         if let Some(first) = driven.next() {
                             *out = first.val[b];
                             if net.resolved {
-                                *out = driven.fold(*out, |acc, d| RESOLVE[acc as usize * 9 + d.val[b] as usize]);
+                                *out = driven.fold(*out, |acc, d| {
+                                    RESOLVE[acc as usize * 9 + d.val[b] as usize]
+                                });
                             }
                         }
                     }
@@ -450,21 +504,30 @@ impl Kernel {
             prev[lo..hi].copy_from_slice(&cur[lo..hi]);
             cur[lo..hi].copy_from_slice(&new);
             self.nets[i].stale = (lo, hi);
-            self.nets[i].stamp = self.cycle;
+            self.nets[i].stamp = stamp;
             self.dump(i, false);
             for &w in &self.nets[i].waits {
                 let wait = &self.waits[w as usize];
                 let proc = &mut self.procs[wait.proc as usize];
                 let changed = |&(n, off, len): &(u32, u32, u32)| {
                     let r = off as usize..(off + len) as usize;
-                    if n as usize != i || r.start >= hi || lo >= r.end || cur[r.clone()] == prev[r] {
+                    if n as usize != i || r.start >= hi || lo >= r.end || cur[r.clone()] == prev[r]
+                    {
                         return false;
                     }
                     // An edge as Verilog defines it (0 to anything, anything to 1 for `posedge`): VHDL's
                     // rising_edge is narrower, and a process woken for nothing does nothing.
-                    match wait.edges.iter().find(|e| len == 1 && e.0 == n && e.1 == off) {
+                    match wait
+                        .edges
+                        .iter()
+                        .find(|e| len == 1 && e.0 == n && e.1 == off)
+                    {
                         Some(&(_, _, rising)) => {
-                            let (new, old, to) = (x01(cur[off as usize]), x01(prev[off as usize]), rising as u8);
+                            let (new, old, to) = (
+                                x01(cur[off as usize]),
+                                x01(prev[off as usize]),
+                                rising as u8,
+                            );
                             new == to && old != to || old == 1 - to && new != old
                         }
                         None => true,
@@ -478,15 +541,43 @@ impl Kernel {
         }
     }
 
+    /// Runs the processes that were woken, then those that their blocking assignments of
+    /// Verilog wake, each round a cycle of its own: all that before any nonblocking
+    /// assignment or signal assignment takes effect.
     fn run_procs(&mut self) {
-        for p in std::mem::take(&mut self.runnable) {
+        for round in 0.. {
+            if round > 0 {
+                self.cycle += 1;
+            }
+            if round > 10_000 {
+                self.transcript(&format!(
+                    "** Error: iteration limit 10000 reached at time {}.",
+                    fmt_time(self.now)
+                ));
+                self.errors += 1;
+                self.finished = true;
+            }
+            self.run_round();
+            if self.runnable.is_empty() || self.finished {
+                break;
+            }
+        }
+    }
+
+    fn run_round(&mut self) {
+        let mut batch = std::mem::take(&mut self.runnable);
+        if self.vl_scale.0 != 0 {
+            batch.sort_by_key(|&p| !self.procs[p as usize].first);
+        }
+        for p in batch {
             let proc = &mut self.procs[p as usize];
             proc.queued = false;
             proc.waiting = NONE;
             self.cur_proc = p;
             let (func, state) = (proc.func, proc.state);
             // SAFETY: `func` is a finalized process function of this signature.
-            let next = unsafe { std::mem::transmute::<usize, extern "C" fn(i64) -> i64>(func)(state) };
+            let next =
+                unsafe { std::mem::transmute::<usize, extern "C" fn(i64) -> i64>(func)(state) };
             let proc = &mut self.procs[p as usize];
             proc.state = next;
             proc.timed_out = false;
@@ -503,8 +594,14 @@ impl Kernel {
     }
 
     fn fatal(&mut self, text: &str) -> ! {
-        let process = self.procs.get(self.cur_proc as usize).map_or("(elaboration)", |p| p.path.as_str());
-        self.transcript(&format!("** Fatal: {text}\n   Time: {}  Process: {process}", fmt_time(self.now)));
+        let process = self
+            .procs
+            .get(self.cur_proc as usize)
+            .map_or("(elaboration)", |p| p.path.as_str());
+        self.transcript(&format!(
+            "** Fatal: {text}\n   Time: {}  Process: {process}",
+            fmt_time(self.now)
+        ));
         if let Some(w) = &mut self.vcd {
             let _ = w.flush();
         }
@@ -543,14 +640,18 @@ const fn negate(t: [u8; 81]) -> [u8; 81] {
 }
 
 pub static NOT: [u8; 9] = [0, 1, 3, 2, 1, 1, 3, 2, 1];
-static RESOLVE: [u8; 81] =
-    table(b"UUUUUUUUU UXXXXXXXX UX0X0000X UXX11111X UX01ZWLHX UX01WWWWX UX01LWLWX UX01HWWHX UXXXXXXXX");
-pub static AND: [u8; 81] =
-    table(b"UU0UUU0UU UX0XXX0XX 000000000 UX01XX01X UX0XXX0XX UX0XXX0XX 000000000 UX01XX01X UX0XXX0XX");
-pub static OR: [u8; 81] =
-    table(b"UUU1UUU1U UXX1XXX1X UX01XX01X 111111111 UXX1XXX1X UXX1XXX1X UX01XX01X 111111111 UXX1XXX1X");
-pub static XOR: [u8; 81] =
-    table(b"UUUUUUUUU UXXXXXXXX UX01XX01X UX10XX10X UXXXXXXXX UXXXXXXXX UX01XX01X UX10XX10X UXXXXXXXX");
+static RESOLVE: [u8; 81] = table(
+    b"UUUUUUUUU UXXXXXXXX UX0X0000X UXX11111X UX01ZWLHX UX01WWWWX UX01LWLWX UX01HWWHX UXXXXXXXX",
+);
+pub static AND: [u8; 81] = table(
+    b"UU0UUU0UU UX0XXX0XX 000000000 UX01XX01X UX0XXX0XX UX0XXX0XX 000000000 UX01XX01X UX0XXX0XX",
+);
+pub static OR: [u8; 81] = table(
+    b"UUU1UUU1U UXX1XXX1X UX01XX01X 111111111 UXX1XXX1X UXX1XXX1X UX01XX01X 111111111 UXX1XXX1X",
+);
+pub static XOR: [u8; 81] = table(
+    b"UUUUUUUUU UXXXXXXXX UX01XX01X UX10XX10X UXXXXXXXX UXXXXXXXX UX01XX01X UX10XX10X UXXXXXXXX",
+);
 pub static NAND: [u8; 81] = negate(AND);
 pub static NOR: [u8; 81] = negate(OR);
 pub static XNOR: [u8; 81] = negate(XOR);
@@ -567,8 +668,11 @@ pub extern "C" fn rt_assign(drv: i64, off: i64, src: i64, len: i64, delay: i64, 
         // shortcut: a pending transaction that overlaps the assigned bytes is dropped whole, and
         // an inertial assignment rejects every earlier pulse; upgrade with per-element waveforms
         // and the LRM's same-value rule when a design depends on either.
-        let overlaps = |p: &(u64, u32, Vec<u8>)| (p.1 as i64) < off + len && off < p.1 as i64 + p.2.len() as i64;
-        d.pending.retain(|p| !overlaps(p) || (flags & 1 != 0 && p.0 < at));
+        let overlaps = |p: &(u64, u32, Vec<u8>)| {
+            (p.1 as i64) < off + len && off < p.1 as i64 + p.2.len() as i64
+        };
+        d.pending
+            .retain(|p| !overlaps(p) || (flags & 1 != 0 && p.0 < at));
     }
     // SAFETY: compiled code passes a buffer of `len` bytes.
     let value = unsafe { bytes(src, len) };
@@ -601,7 +705,11 @@ pub extern "C" fn rt_wait(wait: i64, timeout: i64) -> i64 {
         proc.token += 1;
         if timeout >= 0 {
             k.seq += 1;
-            k.timed.push(Reverse((k.now + timeout as u64, k.seq, Ev::Proc(p, proc.token))));
+            k.timed.push(Reverse((
+                k.now + timeout as u64,
+                k.seq,
+                Ev::Proc(p, proc.token),
+            )));
         }
     }
     0
@@ -632,7 +740,10 @@ fn x01(b: u8) -> u8 {
 pub extern "C" fn rt_edge(net: i64, off: i64, rising: i64) -> i64 {
     let k = k();
     let (cur, prev) = k.net_bytes(net as usize);
-    let (new, old) = (x01(cur[off as usize]) as i64, x01(prev[off as usize]) as i64);
+    let (new, old) = (
+        x01(cur[off as usize]) as i64,
+        x01(prev[off as usize]) as i64,
+    );
     (k.nets[net as usize].stamp == k.cycle && new == rising && old == 1 - rising) as i64
 }
 
@@ -642,14 +753,19 @@ pub extern "C" fn rt_now() -> i64 {
 
 pub extern "C" fn rt_finish() -> i64 {
     let k = k();
-    k.transcript(&format!("** Note: finish called\n   Time: {}  Process: {}", fmt_time(k.now), k.procs[k.cur_proc as usize].path));
+    k.transcript(&format!(
+        "** Note: finish called\n   Time: {}  Process: {}",
+        fmt_time(k.now),
+        k.procs[k.cur_proc as usize].path
+    ));
     k.finished = true;
     0
 }
 
 pub extern "C" fn rt_msg_str(p: i64, len: i64) -> i64 {
     // SAFETY: compiled code passes a buffer of `len` bytes.
-    k().msg.extend(unsafe { bytes(p, len) }.iter().map(|&b| b as char));
+    k().msg
+        .extend(unsafe { bytes(p, len) }.iter().map(|&b| b as char));
     0
 }
 
@@ -665,7 +781,10 @@ pub extern "C" fn rt_msg_time(v: i64) -> i64 {
 
 pub extern "C" fn rt_msg_enum(v: i64, table: i64) -> i64 {
     let k = k();
-    let name = k.enums[table as usize].get(v as usize).cloned().unwrap_or_default();
+    let name = k.enums[table as usize]
+        .get(v as usize)
+        .cloned()
+        .unwrap_or_default();
     k.msg.push_str(&name);
     0
 }
@@ -699,7 +818,10 @@ pub extern "C" fn rt_report(severity: i64, loc: i64) -> i64 {
         msg.push_str("Assertion violation.");
     }
     let name = ["Note", "Warning", "Error", "Failure"][severity.clamp(0, 3) as usize];
-    let path = k.procs.get(k.cur_proc as usize).map_or("(elaboration)", |p| p.path.as_str());
+    let path = k
+        .procs
+        .get(k.cur_proc as usize)
+        .map_or("(elaboration)", |p| p.path.as_str());
     k.transcript(&format!(
         "** {name}: {msg}\n   Time: {}  Iteration: {}  Process: {path} File: {}",
         fmt_time(k.now),
@@ -782,7 +904,11 @@ fn decode(v: &[u8], signed: bool) -> Option<i128> {
             3 | 7 => 1,
             _ => return None,
         };
-        n = if i == 0 && signed { -bit } else { (n << 1) | bit };
+        n = if i == 0 && signed {
+            -bit
+        } else {
+            (n << 1) | bit
+        };
     }
     Some(n)
 }
@@ -791,7 +917,11 @@ fn encode(dst: &mut [u8], n: i128) {
     let len = dst.len();
     for (i, d) in dst.iter_mut().enumerate() {
         let shift = len - 1 - i;
-        *d = if shift < 128 && (n >> shift) & 1 == 1 { 3 } else { 2 };
+        *d = if shift < 128 && (n >> shift) & 1 == 1 {
+            3
+        } else {
+            2
+        };
     }
 }
 
@@ -806,9 +936,25 @@ unsafe fn operand(p: i64, len: i64, kind: i64) -> Option<i128> {
 
 /// `op`: 0 + 1 - 2 * 3 / 4 rem 5 mod.
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn rt_num_bin(op: i64, dst: i64, dlen: i64, a: i64, alen: i64, akind: i64, b: i64, blen: i64, bkind: i64) -> i64 {
+pub extern "C" fn rt_num_bin(
+    op: i64,
+    dst: i64,
+    dlen: i64,
+    a: i64,
+    alen: i64,
+    akind: i64,
+    b: i64,
+    blen: i64,
+    bkind: i64,
+) -> i64 {
     // SAFETY: compiled code passes buffers of the given lengths.
-    let (dst, a, b) = unsafe { (bytes_mut(dst, dlen), operand(a, alen, akind), operand(b, blen, bkind)) };
+    let (dst, a, b) = unsafe {
+        (
+            bytes_mut(dst, dlen),
+            operand(a, alen, akind),
+            operand(b, blen, bkind),
+        )
+    };
     let (Some(a), Some(b)) = (a, b) else {
         dst.fill(1);
         return 0;
@@ -829,10 +975,20 @@ pub extern "C" fn rt_num_bin(op: i64, dst: i64, dlen: i64, a: i64, alen: i64, ak
 }
 
 /// `op`: 0 = 1 /= 2 < 3 <= 4 > 5 >=. A metavalue makes every comparison false, but `/=` true.
-pub extern "C" fn rt_num_cmp(op: i64, a: i64, alen: i64, akind: i64, b: i64, blen: i64, bkind: i64) -> i64 {
+pub extern "C" fn rt_num_cmp(
+    op: i64,
+    a: i64,
+    alen: i64,
+    akind: i64,
+    b: i64,
+    blen: i64,
+    bkind: i64,
+) -> i64 {
     // SAFETY: compiled code passes buffers of the given lengths.
     let (a, b) = unsafe { (operand(a, alen, akind), operand(b, blen, bkind)) };
-    let (Some(a), Some(b)) = (a, b) else { return (op == 1) as i64 };
+    let (Some(a), Some(b)) = (a, b) else {
+        return (op == 1) as i64;
+    };
     [a == b, a != b, a < b, a <= b, a > b, a >= b][op as usize] as i64
 }
 
@@ -853,7 +1009,9 @@ pub extern "C" fn rt_num_resize(dst: i64, dlen: i64, a: i64, alen: i64, signed: 
     let sign = signed != 0 && !a.is_empty();
     dst.fill(if sign { a[0] } else { 2 });
     // A signed result keeps the sign bit and the rightmost bits.
-    let keep = a.len().min(dst.len() - (sign && dst.len() < a.len()) as usize);
+    let keep = a
+        .len()
+        .min(dst.len() - (sign && dst.len() < a.len()) as usize);
     let at = dst.len() - keep;
     dst[at..].copy_from_slice(&a[a.len() - keep..]);
     0
@@ -877,7 +1035,11 @@ pub extern "C" fn rt_num_shift(op: i64, dst: i64, a: i64, len: i64, signed: i64,
         dst.fill(2);
         dst[..a.len() - n].copy_from_slice(&a[n..]);
     } else {
-        dst.fill(if signed != 0 && !a.is_empty() { a[0] } else { 2 });
+        dst.fill(if signed != 0 && !a.is_empty() {
+            a[0]
+        } else {
+            2
+        });
         dst[n..].copy_from_slice(&a[..a.len() - n]);
     }
     0
@@ -899,8 +1061,15 @@ fn line(k: &mut Kernel, var: i64) -> &mut String {
 /// The enumeration literal as textio writes it: a character without its quotes.
 pub extern "C" fn rt_msg_char(v: i64, table: i64) -> i64 {
     let k = k();
-    let name = k.enums[table as usize].get(v as usize).cloned().unwrap_or_default();
-    k.msg.push_str(name.strip_prefix('\'').and_then(|n| n.strip_suffix('\'')).unwrap_or(&name));
+    let name = k.enums[table as usize]
+        .get(v as usize)
+        .cloned()
+        .unwrap_or_default();
+    k.msg.push_str(
+        name.strip_prefix('\'')
+            .and_then(|n| n.strip_suffix('\''))
+            .unwrap_or(&name),
+    );
     0
 }
 
@@ -952,7 +1121,11 @@ pub extern "C" fn rt_file_open(var: i64, name: i64, len: i64, mode: i64, loc: i6
     let opened = match mode {
         0 => std::fs::File::open(&name).map(|f| TextFile::Read(std::io::BufReader::new(f))),
         1 => std::fs::File::create(&name).map(TextFile::Write),
-        _ => std::fs::OpenOptions::new().append(true).create(true).open(&name).map(TextFile::Write),
+        _ => std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&name)
+            .map(TextFile::Write),
     };
     match opened {
         Ok(f) => {
@@ -980,7 +1153,10 @@ pub extern "C" fn rt_file_close(var: i64) -> i64 {
 }
 
 fn reader(k: &mut Kernel, file: i64, loc: i64) -> &mut std::io::BufReader<std::fs::File> {
-    if !matches!(k.files.get((file - 1) as usize), Some(Some(TextFile::Read(_)))) {
+    if !matches!(
+        k.files.get((file - 1) as usize),
+        Some(Some(TextFile::Read(_)))
+    ) {
         let loc = k.locs[loc as usize].clone();
         k.fatal(&format!("the file is not open for reading at {loc}"));
     }
@@ -992,7 +1168,9 @@ fn reader(k: &mut Kernel, file: i64, loc: i64) -> &mut std::io::BufReader<std::f
 
 pub extern "C" fn rt_endfile(file: i64, loc: i64) -> i64 {
     use std::io::BufRead;
-    reader(k(), file, loc).fill_buf().map_or(1, |b| b.is_empty() as i64)
+    reader(k(), file, loc)
+        .fill_buf()
+        .map_or(1, |b| b.is_empty() as i64)
 }
 
 pub extern "C" fn rt_readline(file: i64, var: i64, loc: i64) -> i64 {
@@ -1032,25 +1210,50 @@ pub extern "C" fn rt_writeline(file: i64, var: i64, loc: i64) -> i64 {
 pub extern "C" fn rt_line_read(var: i64, kind: i64, table: i64) -> i64 {
     let k = k();
     let l = std::mem::take(line(k, var));
-    let rest = if kind == 0 { l.as_str() } else { l.trim_start() };
-    let chars = k.enums.get(table as usize).is_some_and(|t| t.iter().any(|n| n.starts_with('\'')));
+    let rest = if kind == 0 {
+        l.as_str()
+    } else {
+        l.trim_start()
+    };
+    let chars = k
+        .enums
+        .get(table as usize)
+        .is_some_and(|t| t.iter().any(|n| n.starts_with('\'')));
     let len = match kind {
         0 => rest.chars().next().map_or(0, char::len_utf8),
         2 if chars => rest.chars().next().map_or(0, char::len_utf8),
-        1 => rest.char_indices().take_while(|&(i, c)| c.is_ascii_digit() || i == 0 && matches!(c, '-' | '+')).count(),
-        _ => rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').map(char::len_utf8).sum(),
+        1 => rest
+            .char_indices()
+            .take_while(|&(i, c)| c.is_ascii_digit() || i == 0 && matches!(c, '-' | '+'))
+            .count(),
+        _ => rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .map(char::len_utf8)
+            .sum(),
     };
     let word = &rest[..len];
     let value = match kind {
         0 => word.chars().next().map(|c| c as i64),
         1 => word.parse::<i64>().ok(),
         _ => {
-            let key = if chars { format!("'{word}'") } else { word.to_ascii_lowercase() };
-            k.enums[table as usize].iter().position(|n| *n == key).map(|p| p as i64)
+            let key = if chars {
+                format!("'{word}'")
+            } else {
+                word.to_ascii_lowercase()
+            };
+            k.enums[table as usize]
+                .iter()
+                .position(|n| *n == key)
+                .map(|p| p as i64)
         }
     };
     k.read_ok = value.is_some();
-    let left = if value.is_some() { rest[len..].to_string() } else { l.clone() };
+    let left = if value.is_some() {
+        rest[len..].to_string()
+    } else {
+        l.clone()
+    };
     *line(k, var) = left;
     value.unwrap_or(0)
 }
@@ -1063,9 +1266,18 @@ pub extern "C" fn rt_line_read_vec(var: i64, dst: i64, len: i64, table: i64, hex
     // SAFETY: compiled code passes a buffer of `len` bytes.
     let dst = unsafe { bytes_mut(dst, len) };
     let names = &k.enums[table as usize];
-    let pos = |c: char| names.iter().position(|n| *n == format!("'{c}'")).map(|p| p as u8);
+    let pos = |c: char| {
+        names
+            .iter()
+            .position(|n| *n == format!("'{c}'"))
+            .map(|p| p as u8)
+    };
     let is_string = names.len() > 9;
-    let rest = if is_string { l.as_str() } else { l.trim_start() };
+    let rest = if is_string {
+        l.as_str()
+    } else {
+        l.trim_start()
+    };
     let mut out = vec![];
     let mut used = 0;
     for c in rest.chars() {
@@ -1077,7 +1289,11 @@ pub extern "C" fn rt_line_read_vec(var: i64, dst: i64, len: i64, table: i64, hex
             continue;
         }
         match (hex != 0, c.to_digit(16)) {
-            (true, Some(d)) => out.extend((0..4).rev().filter_map(|b| pos(if d >> b & 1 == 1 { '1' } else { '0' }))),
+            (true, Some(d)) => out.extend(
+                (0..4)
+                    .rev()
+                    .filter_map(|b| pos(if d >> b & 1 == 1 { '1' } else { '0' })),
+            ),
             (false, _) if pos(c).is_some() => out.push(pos(c).unwrap()),
             _ => break,
         }
@@ -1089,7 +1305,11 @@ pub extern "C" fn rt_line_read_vec(var: i64, dst: i64, len: i64, table: i64, hex
     if k.read_ok {
         dst.copy_from_slice(&out[extra..]);
     }
-    let left = if k.read_ok { rest[used..].to_string() } else { l.clone() };
+    let left = if k.read_ok {
+        rest[used..].to_string()
+    } else {
+        l.clone()
+    };
     *line(k, var) = left;
     0
 }
@@ -1099,7 +1319,9 @@ pub extern "C" fn rt_read_ok(report: i64, loc: i64) -> i64 {
     let k = k();
     if report != 0 && !k.read_ok {
         let loc = k.locs[loc as usize].clone();
-        k.transcript(&format!("** Error: (textio) read found no value of the expected type at {loc}"));
+        k.transcript(&format!(
+            "** Error: (textio) read found no value of the expected type at {loc}"
+        ));
         k.errors += 1;
     }
     k.read_ok as i64
@@ -1121,8 +1343,8 @@ pub const R_POW: i64 = 11;
 /// The functions of `ieee.math_real`, from operation `R_MATH` on.
 pub const R_MATH: i64 = 16;
 pub const MATH: [&str; 20] = [
-    "round", "ceil", "floor", "trunc", "sqrt", "cbrt", "exp", "log", "log2", "log10", "sin", "cos", "tan", "arcsin", "arccos", "arctan", "sign",
-    "realmax", "realmin", "fmod",
+    "round", "ceil", "floor", "trunc", "sqrt", "cbrt", "exp", "log", "log2", "log10", "sin", "cos",
+    "tan", "arcsin", "arccos", "arctan", "sign", "realmax", "realmin", "fmod",
 ];
 
 /// One operation on reals: 0 adds, the `R_*` constants name the others.
@@ -1144,29 +1366,39 @@ pub extern "C" fn rt_real(op: i64, a: i64, b: i64) -> i64 {
         R_TO_INT => x.round() as i64,
         R_POWI => real(x.powi(b as i32)),
         R_POW => real(x.powf(y)),
-        _ => real(match MATH.get((op - R_MATH) as usize).copied().unwrap_or("") {
-            "round" => x.round(),
-            "ceil" => x.ceil(),
-            "floor" => x.floor(),
-            "trunc" => x.trunc(),
-            "sqrt" => x.sqrt(),
-            "cbrt" => x.cbrt(),
-            "exp" => x.exp(),
-            "log" => x.ln(),
-            "log2" => x.log2(),
-            "log10" => x.log10(),
-            "sin" => x.sin(),
-            "cos" => x.cos(),
-            "tan" => x.tan(),
-            "arcsin" => x.asin(),
-            "arccos" => x.acos(),
-            "arctan" => x.atan(),
-            "sign" => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 },
-            "realmax" => x.max(y),
-            "realmin" => x.min(y),
-            // The sign of the result is the sign of the divisor, as for `mod`.
-            _ => x - y * (x / y).floor(),
-        }),
+        _ => real(
+            match MATH.get((op - R_MATH) as usize).copied().unwrap_or("") {
+                "round" => x.round(),
+                "ceil" => x.ceil(),
+                "floor" => x.floor(),
+                "trunc" => x.trunc(),
+                "sqrt" => x.sqrt(),
+                "cbrt" => x.cbrt(),
+                "exp" => x.exp(),
+                "log" => x.ln(),
+                "log2" => x.log2(),
+                "log10" => x.log10(),
+                "sin" => x.sin(),
+                "cos" => x.cos(),
+                "tan" => x.tan(),
+                "arcsin" => x.asin(),
+                "arccos" => x.acos(),
+                "arctan" => x.atan(),
+                "sign" => {
+                    if x > 0.0 {
+                        1.0
+                    } else if x < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    }
+                }
+                "realmax" => x.max(y),
+                "realmin" => x.min(y),
+                // The sign of the result is the sign of the divisor, as for `mod`.
+                _ => x - y * (x / y).floor(),
+            },
+        ),
     }
 }
 
@@ -1178,7 +1410,11 @@ pub extern "C" fn rt_msg_real(v: i64) -> i64 {
     let text = format!("{x:.6e}");
     let (mantissa, exp) = text.split_once('e').unwrap_or((&text, "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
-    k().msg.push_str(&format!("{mantissa}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs()));
+    k().msg.push_str(&format!(
+        "{mantissa}e{}{:02}",
+        if exp < 0 { '-' } else { '+' },
+        exp.abs()
+    ));
     0
 }
 
@@ -1199,7 +1435,7 @@ pub extern "C" fn rt_pow(a: i64, b: i64) -> i64 {
 // Verilog. A value is a vector of std_ulogic bytes, the most significant bit first;
 // only 0, 1, X and Z occur.
 
-/// A blocking assignment: the value is there at once, and what waits on it runs in the next cycle.
+/// A blocking or continuous assignment: the value is there at once, and what waits on it runs next.
 pub extern "C" fn rt_vl_set(drv: i64, off: i64, src: i64, len: i64) -> i64 {
     let k = k();
     // SAFETY: compiled code passes a buffer of `len` bytes.
@@ -1210,7 +1446,9 @@ pub extern "C" fn rt_vl_set(drv: i64, off: i64, src: i64, len: i64) -> i64 {
         return 0;
     }
     d.next[r].copy_from_slice(value);
-    k.update(vec![(drv as u32, off as u32, len as u32)]);
+    // What it wakes runs in the next round, and sees the event there.
+    let next = k.cycle + 1;
+    k.update(vec![(drv as u32, off as u32, len as u32)], next);
     0
 }
 
@@ -1233,7 +1471,13 @@ pub extern "C" fn rt_vl_sel(dst: i64, base: i64, pos: i64, len: i64, lo: i64, hi
 /// `op`: 0 + 1 - 2 * 3 / 4 %. An unknown bit, or a division by zero, makes the result X.
 pub extern "C" fn rt_vl_arith(op: i64, dst: i64, a: i64, b: i64, len: i64, signed: i64) -> i64 {
     // SAFETY: compiled code passes three buffers of `len` bytes.
-    let (dst, a, b) = unsafe { (bytes_mut(dst, len), decode(bytes(a, len), signed != 0), decode(bytes(b, len), signed != 0)) };
+    let (dst, a, b) = unsafe {
+        (
+            bytes_mut(dst, len),
+            decode(bytes(a, len), signed != 0),
+            decode(bytes(b, len), signed != 0),
+        )
+    };
     let r = match (a, b, op) {
         (Some(a), Some(b), 0) => Some(a.wrapping_add(b)),
         (Some(a), Some(b), 1) => Some(a.wrapping_sub(b)),
@@ -1249,6 +1493,51 @@ pub extern "C" fn rt_vl_arith(op: i64, dst: i64, a: i64, b: i64, len: i64, signe
     0
 }
 
+/// The condition of `?:`: 1 true, 0 false, 2 unknown.
+pub extern "C" fn rt_vl_cond(a: i64, len: i64) -> i64 {
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    let a = unsafe { bytes(a, len) };
+    if a.contains(&3) {
+        1
+    } else if a.iter().all(|&b| b == 2) {
+        0
+    } else {
+        2
+    }
+}
+
+/// Both values of a `?:` whose condition is unknown: a bit is known where they agree.
+pub extern "C" fn rt_vl_merge(dst: i64, src: i64, len: i64) -> i64 {
+    // SAFETY: compiled code passes two buffers of `len` bytes.
+    let (dst, src) = unsafe { (bytes_mut(dst, len), bytes(src, len)) };
+    for (d, s) in dst.iter_mut().zip(src) {
+        if *d != *s || *d < 2 || *d > 3 {
+            *d = 1;
+        }
+    }
+    0
+}
+
+/// A shift by the `blen` bits at `by`, as `rt_num_shift`: an unknown amount makes the result X.
+pub extern "C" fn rt_vl_shift(
+    op: i64,
+    dst: i64,
+    a: i64,
+    len: i64,
+    signed: i64,
+    by: i64,
+    blen: i64,
+) -> i64 {
+    // SAFETY: compiled code passes buffers of the given lengths.
+    match decode(unsafe { bytes(by, blen) }, false) {
+        Some(n) => rt_num_shift(op, dst, a, len, signed, n.clamp(0, len as i128) as i64),
+        None => {
+            unsafe { bytes_mut(dst, len) }.fill(1);
+            0
+        }
+    }
+}
+
 /// One bit from a vector, at the right of `dst`. `op`: 0 & 1 | 2 ^ (reductions), then their
 /// negations 3 4 5, 6 `!`, 7 whether the vector is not zero.
 pub extern "C" fn rt_vl_reduce(op: i64, dst: i64, dlen: i64, a: i64, len: i64) -> i64 {
@@ -1259,17 +1548,31 @@ pub extern "C" fn rt_vl_reduce(op: i64, dst: i64, dlen: i64, a: i64, len: i64) -
         2 | 5 => (&XOR, 2),
         _ => (&OR, 2),
     };
-    let bit = a.iter().fold(start, |acc, &b| table[acc as usize * 9 + b as usize]);
+    let bit = a
+        .iter()
+        .fold(start, |acc, &b| table[acc as usize * 9 + b as usize]);
     dst.fill(2);
     if let Some(last) = dst.last_mut() {
-        *last = if matches!(op, 3..=6) { NOT[bit as usize] } else { bit };
+        *last = if matches!(op, 3..=6) {
+            NOT[bit as usize]
+        } else {
+            bit
+        };
     }
     0
 }
 
 /// A comparison, as one bit at the right of `dst`. `op`: 0 == 1 != 2 < 3 <= 4 > 5 >= (X if a
 /// bit is unknown), 6 === 7 !==.
-pub extern "C" fn rt_vl_cmp(op: i64, dst: i64, dlen: i64, a: i64, b: i64, len: i64, signed: i64) -> i64 {
+pub extern "C" fn rt_vl_cmp(
+    op: i64,
+    dst: i64,
+    dlen: i64,
+    a: i64,
+    b: i64,
+    len: i64,
+    signed: i64,
+) -> i64 {
     // SAFETY: compiled code passes buffers of the given lengths.
     let (dst, a, b) = unsafe { (bytes_mut(dst, dlen), bytes(a, len), bytes(b, len)) };
     let bit = match (op, decode(a, signed != 0), decode(b, signed != 0)) {
@@ -1317,19 +1620,40 @@ pub extern "C" fn rt_vl_msg(kind: i64, p: i64, len: i64, signed: i64, plain: i64
             padded.extend_from_slice(v);
             padded.chunks(bits).map(|g| digit(g, radix)).collect()
         }
-        b'c' => decode(v, false).map_or('?', |n| n as u8 as char).to_string(),
-        b's' => v.chunks(8).filter_map(|c| decode(c, false)).filter(|&n| n != 0).map(|n| n as u8 as char).collect(),
+        b'c' => decode(v, false)
+            .map_or('?', |n| n as u8 as char)
+            .to_string(),
+        b's' => v
+            .chunks(8)
+            .filter_map(|c| decode(c, false))
+            .filter(|&n| n != 0)
+            .map(|n| n as u8 as char)
+            .collect(),
         b't' => {
             // A time, in the precision of `timescale.
-            let t = decode(v, false).map_or("x".into(), |n| (n as u64 * k.vl_scale.0 / k.vl_scale.1.max(1)).to_string());
+            let t = decode(v, false).map_or("x".into(), |n| {
+                (n as u64 * k.vl_scale.0 / k.vl_scale.1.max(1)).to_string()
+            });
             if plain != 0 { t } else { format!("{t:>20}") }
         }
         _ => {
-            let t = decode(v, signed != 0).map_or(if v.iter().all(|&b| b == 4) { "z".into() } else { "x".into() }, |n| n.to_string());
+            let t = decode(v, signed != 0).map_or(
+                if v.iter().all(|&b| b == 4) {
+                    "z".into()
+                } else {
+                    "x".into()
+                },
+                |n| n.to_string(),
+            );
             // As wide as the widest value of this many bits.
             let bits = (len.clamp(1, 127) - (signed != 0) as i64) as u32;
-            let width = ((1u128 << bits) - (signed == 0) as u128).to_string().len() + (signed != 0) as usize;
-            if plain != 0 { t } else { format!("{t:>width$}") }
+            let width = ((1u128 << bits) - (signed == 0) as u128).to_string().len()
+                + (signed != 0) as usize;
+            if plain != 0 {
+                t
+            } else {
+                format!("{t:>width$}")
+            }
         }
     };
     k.msg.push_str(&text);

@@ -34,7 +34,17 @@ pub(super) struct Sig {
 impl Sig {
     /// A signal of VHDL as a port of a module: a vector `[w-1:0]`.
     pub fn port(net: u32, off: u32, w: u32) -> Sig {
-        Sig { net, off, w, left: w as i64 - 1, right: 0, signed: false, elems: 0, aleft: 0, aright: 0 }
+        Sig {
+            net,
+            off,
+            w,
+            left: w as i64 - 1,
+            right: 0,
+            signed: false,
+            elems: 0,
+            aleft: 0,
+            aright: 0,
+        }
     }
 }
 
@@ -42,10 +52,14 @@ impl Sig {
 enum Sym {
     Param(i64),
     Sig(Sig),
+    /// A task or a function: its declaration.
+    Sub(VNode),
 }
 
 struct Scope {
     syms: HashMap<String, Sym>,
+    /// The ports of the module, in order.
+    ports: Vec<String>,
     file: String,
     path: String,
 }
@@ -68,7 +82,11 @@ fn kids(n: &VNode) -> Vec<VNode> {
 
 /// The texts of the tokens directly in `n`: keywords and operators.
 fn toks(n: &VNode) -> Vec<String> {
-    n.children_with_tokens().filter_map(|e| e.into_token()).filter(|t| !t.kind().is_trivia()).map(|t| t.text().to_string()).collect()
+    n.children_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| !t.kind().is_trivia())
+        .map(|t| t.text().to_string())
+        .collect()
 }
 
 fn has_tok(n: &VNode, text: &str) -> bool {
@@ -81,13 +99,22 @@ fn kid(n: &VNode, kind: VK) -> Option<VNode> {
 
 /// The identifier of a `NAME` or `NAME_REF` in or at `n`.
 fn ident(n: &VNode) -> Option<String> {
-    let name = if matches!(n.kind(), VK::NAME | VK::NAME_REF) { Some(n.clone()) } else { n.children().find(|c| matches!(c.kind(), VK::NAME | VK::NAME_REF)) };
+    let name = if matches!(n.kind(), VK::NAME | VK::NAME_REF) {
+        Some(n.clone())
+    } else {
+        n.children()
+            .find(|c| matches!(c.kind(), VK::NAME | VK::NAME_REF))
+    };
     name.map(|n| n.text().to_string().trim().to_string())
 }
 
 fn verr<T>(sc: &Scope, n: &VNode, msg: &str) -> R<T> {
     let start = usize::from(n.text_range().start());
-    let text = n.ancestors().last().map(|r| r.text().to_string()).unwrap_or_default();
+    let text = n
+        .ancestors()
+        .last()
+        .map(|r| r.text().to_string())
+        .unwrap_or_default();
     let line = text.get(..start).map_or(0, |t| t.matches('\n').count()) + 1;
     Err(format!("{}({line}): {msg}", sc.file))
 }
@@ -98,11 +125,17 @@ fn unsupported<T>(sc: &Scope, n: &VNode, what: &str) -> R<T> {
 
 /// The bits of a number, most significant first, and whether it is signed.
 fn number(text: &str) -> Option<(Vec<u8>, bool)> {
-    let text: String = text.chars().filter(|c| *c != '_' && !c.is_whitespace()).collect();
+    let text: String = text
+        .chars()
+        .filter(|c| *c != '_' && !c.is_whitespace())
+        .collect();
     let Some((size, rest)) = text.split_once('\'') else {
         let v: u64 = text.parse().ok()?;
         let width = if v >> 31 == 0 { 32 } else { 64 };
-        return Some(((0..width).rev().map(|i| 2 + ((v >> i) & 1) as u8).collect(), true));
+        return Some((
+            (0..width).rev().map(|i| 2 + ((v >> i) & 1) as u8).collect(),
+            true,
+        ));
     };
     let rest = rest.to_ascii_lowercase();
     let (signed, rest) = match rest.strip_prefix('s') {
@@ -124,7 +157,12 @@ fn number(text: &str) -> Option<(Vec<u8>, bool)> {
             "z" | "?" => bits.push(Z),
             _ => {
                 let v: u128 = digits.parse().ok()?;
-                bits.extend((0..128).rev().map(|i| 2 + ((v >> i) & 1) as u8).skip_while(|b| *b == 2));
+                bits.extend(
+                    (0..128)
+                        .rev()
+                        .map(|i| 2 + ((v >> i) & 1) as u8)
+                        .skip_while(|b| *b == 2),
+                );
                 bits.insert(0, 2);
             }
         }
@@ -139,7 +177,11 @@ fn number(text: &str) -> Option<(Vec<u8>, bool)> {
             }
         }
     }
-    let width: usize = if size.is_empty() { bits.len().max(32) } else { size.parse().ok()? };
+    let width: usize = if size.is_empty() {
+        bits.len().max(32)
+    } else {
+        size.parse().ok()?
+    };
     // A number shorter than its size is extended with 0, or with its X or Z.
     let fill = match bits.first() {
         Some(&b) if b == X || b == Z => b,
@@ -152,18 +194,34 @@ fn number(text: &str) -> Option<(Vec<u8>, bool)> {
 }
 
 fn bits_of(v: i128, w: u32) -> Vec<u8> {
-    (0..w).rev().map(|i| if i < 127 { 2 + ((v >> i) & 1) as u8 } else { 2 + (v < 0) as u8 }).collect()
+    (0..w)
+        .rev()
+        .map(|i| {
+            if i < 127 {
+                2 + ((v >> i) & 1) as u8
+            } else {
+                2 + (v < 0) as u8
+            }
+        })
+        .collect()
 }
 
 fn resize(bits: &[u8], w: u32, signed: bool) -> Vec<u8> {
-    let fill = if signed { bits.first().copied().unwrap_or(2) } else { 2 };
+    let fill = if signed {
+        bits.first().copied().unwrap_or(2)
+    } else {
+        2
+    };
     let mut out = vec![fill; (w as usize).saturating_sub(bits.len())];
     out.extend_from_slice(&bits[bits.len().saturating_sub(w as usize)..]);
     out
 }
 
 fn string_bits(text: &str) -> Vec<u8> {
-    unescape(text).bytes().flat_map(|b| (0..8).rev().map(move |i| 2 + ((b >> i) & 1))).collect()
+    unescape(text)
+        .bytes()
+        .flat_map(|b| (0..8).rev().map(move |i| 2 + ((b >> i) & 1)))
+        .collect()
 }
 
 /// The text of a string literal.
@@ -184,7 +242,10 @@ fn unescape(literal: &str) -> String {
 
 /// The operator of a unary, binary or assignment expression.
 fn op_of(n: &VNode) -> String {
-    toks(n).into_iter().find(|t| !matches!(t.as_str(), "(" | ")" | ";")).unwrap_or_default()
+    toks(n)
+        .into_iter()
+        .find(|t| !matches!(t.as_str(), "(" | ")" | ";"))
+        .unwrap_or_default()
 }
 
 /// A constant expression: parameters, numbers and operators on them.
@@ -192,17 +253,25 @@ fn konst(sc: &Scope, n: &VNode) -> R<i64> {
     let k = kids(n);
     match n.kind() {
         VK::LITERAL => {
-            let (bits, signed) = number(&n.text().to_string()).ok_or(()).or_else(|()| verr(sc, n, "malformed number"))?;
+            let (bits, signed) = number(&n.text().to_string())
+                .ok_or(())
+                .or_else(|()| verr(sc, n, "malformed number"))?;
             if bits.iter().any(|b| *b == X || *b == Z) {
                 return verr(sc, n, "a constant with unknown bits");
             }
-            let v = bits.iter().fold(0i128, |acc, b| (acc << 1) | (*b == 3) as i128);
+            let v = bits
+                .iter()
+                .fold(0i128, |acc, b| (acc << 1) | (*b == 3) as i128);
             let sign = signed && bits[0] == 3 && bits.len() < 127;
             Ok((if sign { v - (1i128 << bits.len()) } else { v }) as i64)
         }
         VK::NAME_REF => match sc.syms.get(n.text().to_string().trim()) {
             Some(Sym::Param(v)) => Ok(*v),
-            _ => verr(sc, n, &format!("`{}` is not a constant", n.text().to_string().trim())),
+            _ => verr(
+                sc,
+                n,
+                &format!("`{}` is not a constant", n.text().to_string().trim()),
+            ),
         },
         VK::PAREN_EXPR if k.len() == 1 => konst(sc, &k[0]),
         VK::UNARY_EXPR if k.len() == 1 => {
@@ -241,9 +310,19 @@ fn konst(sc: &Scope, n: &VNode) -> R<i64> {
                 _ => return verr(sc, n, "this operator in a constant"),
             })
         }
-        VK::CONDITIONAL_EXPR if k.len() == 3 => konst(sc, &k[if konst(sc, &k[0])? != 0 { 1 } else { 2 }]),
+        VK::CONDITIONAL_EXPR if k.len() == 3 => {
+            konst(sc, &k[if konst(sc, &k[0])? != 0 { 1 } else { 2 }])
+        }
+        VK::CONCAT_EXPR => k.iter().try_fold(0i64, |acc, c| {
+            let w = width(sc, c)?.0;
+            Ok(acc.checked_shl(w).unwrap_or(0)
+                | konst(sc, c)? & (1i64.checked_shl(w).unwrap_or(0).wrapping_sub(1)))
+        }),
         VK::CALL_EXPR if n.text().to_string().trim_start().starts_with("$clog2") => {
-            let arg = kid(n, VK::ARG_LIST).and_then(|a| a.children().next()).ok_or(()).or_else(|()| verr(sc, n, "$clog2 needs an argument"))?;
+            let arg = kid(n, VK::ARG_LIST)
+                .and_then(|a| a.children().next())
+                .ok_or(())
+                .or_else(|()| verr(sc, n, "$clog2 needs an argument"))?;
             let v = konst(sc, &arg)?.max(1) as u64;
             Ok((64 - (v - 1).leading_zeros()) as i64)
         }
@@ -269,8 +348,27 @@ fn span(l: i64, r: i64) -> u32 {
 fn signal(sc: &Scope, n: &VNode) -> R<Sig> {
     match sc.syms.get(n.text().to_string().trim()) {
         Some(Sym::Sig(s)) => Ok(*s),
-        Some(Sym::Param(_)) => verr(sc, n, &format!("`{}` is a parameter, not a signal", n.text().to_string().trim())),
-        None => verr(sc, n, &format!("`{}` is not declared", n.text().to_string().trim())),
+        Some(Sym::Param(_)) => verr(
+            sc,
+            n,
+            &format!(
+                "`{}` is a parameter, not a signal",
+                n.text().to_string().trim()
+            ),
+        ),
+        Some(Sym::Sub(_)) => verr(
+            sc,
+            n,
+            &format!(
+                "`{}` is a task or a function, not a signal",
+                n.text().to_string().trim()
+            ),
+        ),
+        None => verr(
+            sc,
+            n,
+            &format!("`{}` is not declared", n.text().to_string().trim()),
+        ),
     }
 }
 
@@ -304,12 +402,19 @@ fn width(sc: &Scope, n: &VNode) -> R<(u32, bool)> {
     let k = kids(n);
     let both = |a: (u32, bool), b: (u32, bool)| (a.0.max(b.0), a.1 && b.1);
     match n.kind() {
-        VK::LITERAL if n.text().to_string().trim_start().starts_with('"') => Ok((string_bits(&n.text().to_string()).len().max(8) as u32, false)),
+        VK::LITERAL if n.text().to_string().trim_start().starts_with('"') => Ok((
+            string_bits(&n.text().to_string()).len().max(8) as u32,
+            false,
+        )),
         VK::LITERAL => match number(&n.text().to_string()) {
             Some((bits, signed)) => Ok((bits.len() as u32, signed)),
             None => unsupported(sc, n, "this literal"),
         },
-        VK::NAME_REF if is_system(n, "$time") || is_system(n, "$realtime") || is_system(n, "$stime") => Ok((64, false)),
+        VK::NAME_REF
+            if is_system(n, "$time") || is_system(n, "$realtime") || is_system(n, "$stime") =>
+        {
+            Ok((64, false))
+        }
         VK::NAME_REF => match sc.syms.get(n.text().to_string().trim()) {
             Some(Sym::Param(_)) => Ok((32, true)),
             _ => {
@@ -327,21 +432,35 @@ fn width(sc: &Scope, n: &VNode) -> R<(u32, bool)> {
             _ => Ok((1, false)),
         },
         VK::BINARY_EXPR if k.len() == 2 => match op_of(n).as_str() {
-            "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "~^" | "^~" => Ok(both(width(sc, &k[0])?, width(sc, &k[1])?)),
+            "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "~^" | "^~" => {
+                Ok(both(width(sc, &k[0])?, width(sc, &k[1])?))
+            }
             "<<" | ">>" | "<<<" | ">>>" | "**" => width(sc, &k[0]),
             _ => Ok((1, false)),
         },
         VK::CONDITIONAL_EXPR if k.len() == 3 => Ok(both(width(sc, &k[1])?, width(sc, &k[2])?)),
-        VK::CONCAT_EXPR => k.iter().try_fold(0, |sum, c| Ok(sum + width(sc, c)?.0)).map(|w| (w, false)),
-        VK::REPLICATION_EXPR if k.len() == 2 => Ok((konst(sc, &k[0])?.max(0) as u32 * width(sc, &k[1])?.0, false)),
+        VK::CONCAT_EXPR => k
+            .iter()
+            .try_fold(0, |sum, c| Ok(sum + width(sc, c)?.0))
+            .map(|w| (w, false)),
+        VK::REPLICATION_EXPR if k.len() == 2 => {
+            Ok((konst(sc, &k[0])?.max(0) as u32 * width(sc, &k[1])?.0, false))
+        }
         VK::CALL_EXPR => {
-            let name = k.first().map(|h| h.text().to_string().trim().to_string()).unwrap_or_default();
+            let name = k
+                .first()
+                .map(|h| h.text().to_string().trim().to_string())
+                .unwrap_or_default();
             let arg = kid(n, VK::ARG_LIST).and_then(|a| a.children().next());
             match (name.as_str(), arg) {
                 ("$signed", Some(a)) => Ok((width(sc, &a)?.0, true)),
                 ("$unsigned", Some(a)) => Ok((width(sc, &a)?.0, false)),
-                ("$clog2", _) => Ok((32, true)),
+                ("$clog2" | "$test$plusargs", _) => Ok((32, true)),
                 ("$time" | "$realtime" | "$stime", _) => Ok((64, false)),
+                _ if let Some(Sym::Sub(decl)) = sc.syms.get(&name) => {
+                    let (range, signed, _) = data_type(sc, kid(decl, VK::DATA_TYPE).as_ref())?;
+                    Ok((span(range.0, range.1), signed))
+                }
                 _ => unsupported(sc, n, &format!("a call of `{name}`")),
             }
         }
@@ -362,7 +481,16 @@ impl Fx<'_, '_, '_> {
             return src;
         }
         let dst = self.temp(to);
-        self.call(rt::rt_num_resize as *const () as usize, &[dst, V::K(to as i64), src, V::K(from as i64), V::K(signed as i64)]);
+        self.call(
+            rt::rt_num_resize as *const () as usize,
+            &[
+                dst,
+                V::K(to as i64),
+                src,
+                V::K(from as i64),
+                V::K(signed as i64),
+            ],
+        );
         dst
     }
 
@@ -373,7 +501,10 @@ impl Fx<'_, '_, '_> {
         }
         let (w, signed) = width(sc, n)?;
         let a = self.vev(sc, n, w, signed)?;
-        Ok(self.call(rt::rt_num_to_int as *const () as usize, &[a, V::K(w as i64), V::K(signed as i64)]))
+        Ok(self.call(
+            rt::rt_num_to_int as *const () as usize,
+            &[a, V::K(w as i64), V::K(signed as i64)],
+        ))
     }
 
     /// Whether an expression is true.
@@ -387,7 +518,13 @@ impl Fx<'_, '_, '_> {
     fn vsel(&mut self, sc: &Scope, n: &VNode) -> R<Sel> {
         if n.kind() == VK::NAME_REF {
             let s = signal(sc, n)?;
-            return Ok(Sel { sig: s, pos: V::K(s.off as i64), w: s.w, lo: s.off, hi: s.off + s.w * s.elems.max(1) });
+            return Ok(Sel {
+                sig: s,
+                pos: V::K(s.off as i64),
+                w: s.w,
+                lo: s.off,
+                hi: s.off + s.w * s.elems.max(1),
+            });
         }
         let k = kids(n);
         if n.kind() != VK::INDEX_EXPR || k.len() < 2 {
@@ -398,13 +535,25 @@ impl Fx<'_, '_, '_> {
         let down = s.left >= s.right;
         if s.elems > 0 {
             let i = self.vint(sc, &k[1])?;
-            let e = if s.aleft <= s.aright { self.ibin(Op::Sub, i, V::K(s.aleft)) } else { self.ibin(Op::Sub, V::K(s.aleft), i) };
+            let e = if s.aleft <= s.aright {
+                self.ibin(Op::Sub, i, V::K(s.aleft))
+            } else {
+                self.ibin(Op::Sub, V::K(s.aleft), i)
+            };
             let at = self.ibin(Op::Mul, e, V::K(s.w as i64));
-            return Ok(Sel { sig: Sig { elems: 0, ..s }, pos: self.ibin(Op::Add, base.pos, at), w: s.w, ..base });
+            return Ok(Sel {
+                sig: Sig { elems: 0, ..s },
+                pos: self.ibin(Op::Add, base.pos, at),
+                w: s.w,
+                ..base
+            });
         }
         // The index of the leftmost selected bit, and how many bits.
         let (first, w) = match (k.len(), has_tok(n, ":"), has_tok(n, "+:")) {
-            (3, true, _) => (V::K(konst(sc, &k[1])?), span(konst(sc, &k[1])?, konst(sc, &k[2])?)),
+            (3, true, _) => (
+                V::K(konst(sc, &k[1])?),
+                span(konst(sc, &k[1])?, konst(sc, &k[2])?),
+            ),
             (3, _, up) => {
                 let (i, w) = (self.vint(sc, &k[1])?, konst(sc, &k[2])?.max(1));
                 // `[i +: w]` goes up from i, `[i -: w]` down from i.
@@ -417,8 +566,16 @@ impl Fx<'_, '_, '_> {
             }
             _ => (self.vint(sc, &k[1])?, 1),
         };
-        let rel = if down { self.ibin(Op::Sub, V::K(s.left), first) } else { self.ibin(Op::Sub, first, V::K(s.left)) };
-        Ok(Sel { pos: self.ibin(Op::Add, base.pos, rel), w, ..base })
+        let rel = if down {
+            self.ibin(Op::Sub, V::K(s.left), first)
+        } else {
+            self.ibin(Op::Sub, first, V::K(s.left))
+        };
+        Ok(Sel {
+            pos: self.ibin(Op::Add, base.pos, rel),
+            w,
+            ..base
+        })
     }
 
     /// The value of a name or select: its address.
@@ -437,7 +594,17 @@ impl Fx<'_, '_, '_> {
             pos => {
                 self.reads.push((sel.sig.net, sel.lo, sel.hi - sel.lo));
                 let dst = self.temp(sel.w);
-                self.call(rt::rt_vl_sel as *const () as usize, &[dst, V::K(cur), pos, V::K(sel.w as i64), V::K(sel.lo as i64), V::K(sel.hi as i64)]);
+                self.call(
+                    rt::rt_vl_sel as *const () as usize,
+                    &[
+                        dst,
+                        V::K(cur),
+                        pos,
+                        V::K(sel.w as i64),
+                        V::K(sel.lo as i64),
+                        V::K(sel.hi as i64),
+                    ],
+                );
                 Ok(dst)
             }
         }
@@ -458,14 +625,26 @@ impl Fx<'_, '_, '_> {
                 Ok(self.vconst(&resize(&bits, w, false)))
             }
             VK::LITERAL => {
-                let (bits, s) = number(&n.text().to_string()).ok_or(()).or_else(|()| unsupported(sc, n, "this literal"))?;
-                Ok(self.vconst(&resize(&bits, w, s && signed)))
+                let (bits, s) = number(&n.text().to_string())
+                    .ok_or(())
+                    .or_else(|()| unsupported(sc, n, "this literal"))?;
+                // `'bx` is X, and `'bz` Z, however wide the expression is.
+                let unknown = n.text().to_string().trim_start().starts_with('\'')
+                    && matches!(bits.first(), Some(&X) | Some(&Z));
+                Ok(self.vconst(&resize(&bits, w, s && signed || unknown)))
             }
-            VK::NAME_REF | VK::CALL_EXPR if n.text().to_string().trim_start().starts_with("$time") || is_system(n, "$realtime") || is_system(n, "$stime") => {
+            VK::NAME_REF | VK::CALL_EXPR
+                if n.text().to_string().trim_start().starts_with("$time")
+                    || is_system(n, "$realtime")
+                    || is_system(n, "$stime") =>
+            {
                 let now = self.call(rt::rt_now as *const () as usize, &[]);
                 let t = self.ibin(Op::Div, now, V::K(self.cx.k.vl_scale.0.max(1) as i64));
                 let dst = self.temp(64);
-                self.call(rt::rt_num_from_int as *const () as usize, &[dst, V::K(64), t]);
+                self.call(
+                    rt::rt_num_from_int as *const () as usize,
+                    &[dst, V::K(64), t],
+                );
                 Ok(self.vresize(dst, 64, w, false))
             }
             VK::NAME_REF => match sc.syms.get(n.text().to_string().trim()) {
@@ -493,14 +672,23 @@ impl Fx<'_, '_, '_> {
                     "-" => {
                         let a = self.vev(sc, &k[0], w, signed)?;
                         let zero = self.vconst(&vec![2; w as usize]);
-                        self.call(rt::rt_vl_arith as *const () as usize, &[V::K(1), dst, zero, a, len, V::K(signed as i64)]);
+                        self.call(
+                            rt::rt_vl_arith as *const () as usize,
+                            &[V::K(1), dst, zero, a, len, V::K(signed as i64)],
+                        );
                     }
                     op => {
-                        let Some(code) = ["&", "|", "^", "~&", "~|", "~^", "!"].iter().position(|o| *o == op || op == "^~" && *o == "~^") else {
+                        let Some(code) = ["&", "|", "^", "~&", "~|", "~^", "!"]
+                            .iter()
+                            .position(|o| *o == op || op == "^~" && *o == "~^")
+                        else {
                             return unsupported(sc, n, &format!("the operator `{op}`"));
                         };
                         let (a, aw) = own(self, &k[0])?;
-                        self.call(rt::rt_vl_reduce as *const () as usize, &[V::K(code as i64), dst, len, a, V::K(aw as i64)]);
+                        self.call(
+                            rt::rt_vl_reduce as *const () as usize,
+                            &[V::K(code as i64), dst, len, a, V::K(aw as i64)],
+                        );
                     }
                 }
                 Ok(dst)
@@ -509,7 +697,9 @@ impl Fx<'_, '_, '_> {
                 let dst = self.temp(w);
                 let op = op_of(n);
                 let arith = ["+", "-", "*", "/", "%"].iter().position(|o| *o == op);
-                let compare = ["==", "!=", "<", "<=", ">", ">=", "===", "!=="].iter().position(|o| *o == op);
+                let compare = ["==", "!=", "<", "<=", ">", ">=", "===", "!=="]
+                    .iter()
+                    .position(|o| *o == op);
                 let table = match op.as_str() {
                     "&" | "&&" => Some(&rt::AND),
                     "|" | "||" => Some(&rt::OR),
@@ -518,54 +708,115 @@ impl Fx<'_, '_, '_> {
                     _ => None,
                 };
                 if let Some(code) = arith {
-                    let (a, b) = (self.vev(sc, &k[0], w, signed)?, self.vev(sc, &k[1], w, signed)?);
-                    self.call(rt::rt_vl_arith as *const () as usize, &[V::K(code as i64), dst, a, b, len, V::K(signed as i64)]);
+                    let (a, b) = (
+                        self.vev(sc, &k[0], w, signed)?,
+                        self.vev(sc, &k[1], w, signed)?,
+                    );
+                    self.call(
+                        rt::rt_vl_arith as *const () as usize,
+                        &[V::K(code as i64), dst, a, b, len, V::K(signed as i64)],
+                    );
                 } else if let Some(code) = compare {
                     let ((lw, ls), (rw, rs)) = (width(sc, &k[0])?, width(sc, &k[1])?);
                     let (m, s) = (lw.max(rw), ls && rs);
                     let (a, b) = (self.vev(sc, &k[0], m, s)?, self.vev(sc, &k[1], m, s)?);
-                    self.call(rt::rt_vl_cmp as *const () as usize, &[V::K(code as i64), dst, len, a, b, V::K(m as i64), V::K(s as i64)]);
+                    self.call(
+                        rt::rt_vl_cmp as *const () as usize,
+                        &[
+                            V::K(code as i64),
+                            dst,
+                            len,
+                            a,
+                            b,
+                            V::K(m as i64),
+                            V::K(s as i64),
+                        ],
+                    );
                 } else if op == "&&" || op == "||" {
                     // Each side as one bit: whether it is not zero.
                     let (ta, tb) = (self.temp(w), self.temp(w));
                     for (side, t) in [(&k[0], ta), (&k[1], tb)] {
                         let (a, aw) = own(self, side)?;
-                        self.call(rt::rt_vl_reduce as *const () as usize, &[V::K(7), t, len, a, V::K(aw as i64)]);
+                        self.call(
+                            rt::rt_vl_reduce as *const () as usize,
+                            &[V::K(7), t, len, a, V::K(aw as i64)],
+                        );
                     }
-                    self.call(rt::rt_vec_logic as *const () as usize, &[V::K(table.unwrap().as_ptr() as i64), dst, ta, tb, len]);
+                    self.call(
+                        rt::rt_vec_logic as *const () as usize,
+                        &[V::K(table.unwrap().as_ptr() as i64), dst, ta, tb, len],
+                    );
                 } else if let Some(table) = table {
-                    let (a, b) = (self.vev(sc, &k[0], w, signed)?, self.vev(sc, &k[1], w, signed)?);
-                    self.call(rt::rt_vec_logic as *const () as usize, &[V::K(table.as_ptr() as i64), dst, a, b, len]);
+                    let (a, b) = (
+                        self.vev(sc, &k[0], w, signed)?,
+                        self.vev(sc, &k[1], w, signed)?,
+                    );
+                    self.call(
+                        rt::rt_vec_logic as *const () as usize,
+                        &[V::K(table.as_ptr() as i64), dst, a, b, len],
+                    );
                 } else if matches!(op.as_str(), "<<" | "<<<" | ">>" | ">>>") {
                     let a = self.vev(sc, &k[0], w, signed)?;
-                    let by = self.vint(sc, &k[1])?;
-                    let (code, arithmetic) = (op.starts_with('>') as i64, (op == ">>>" && signed) as i64);
-                    self.call(rt::rt_num_shift as *const () as usize, &[V::K(code), dst, a, len, V::K(arithmetic), by]);
+                    let (by, bw) = own(self, &k[1])?;
+                    let (code, arithmetic) =
+                        (op.starts_with('>') as i64, (op == ">>>" && signed) as i64);
+                    self.call(
+                        rt::rt_vl_shift as *const () as usize,
+                        &[
+                            V::K(code),
+                            dst,
+                            a,
+                            len,
+                            V::K(arithmetic),
+                            by,
+                            V::K(bw as i64),
+                        ],
+                    );
                 } else {
                     return unsupported(sc, n, &format!("the operator `{op}`"));
                 }
                 Ok(dst)
             }
             VK::CONDITIONAL_EXPR if k.len() == 3 => {
-                // shortcut: an unknown condition takes the second value; merge both bit by bit when needed.
+                // An unknown condition gives both values, merged bit by bit.
                 let dst = self.temp(w);
-                let c = self.vcond(sc, &k[0])?;
-                let (yes, no, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
-                self.branch(c, yes, no);
-                for (block, arm) in [(yes, &k[1]), (no, &k[2])] {
-                    self.b.switch_to_block(block);
-                    let v = self.vev(sc, arm, w, signed)?;
-                    self.call(rt::rt_copy as *const () as usize, &[dst, v, len]);
-                    self.b.ins().jump(done, &[]);
-                }
-                self.b.switch_to_block(done);
+                let (cw, cs) = width(sc, &k[0])?;
+                let c = self.vev(sc, &k[0], cw, cs)?;
+                let c = self.call(rt::rt_vl_cond as *const () as usize, &[c, V::K(cw as i64)]);
+                let (yes, then, no, done) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
+                let not_false = self.ibin(Op::Ne, c, V::K(0));
+                self.branch(not_false, yes, then);
+                self.b.switch_to_block(yes);
+                let v = self.vev(sc, &k[1], w, signed)?;
+                self.call(rt::rt_copy as *const () as usize, &[dst, v, len]);
+                self.jump_to_new(then);
+                let not_true = self.ibin(Op::Ne, c, V::K(1));
+                self.branch(not_true, no, done);
+                self.b.switch_to_block(no);
+                let v = self.vev(sc, &k[2], w, signed)?;
+                let (merge, copy) = (self.b.create_block(), self.b.create_block());
+                let unknown = self.ibin(Op::Eq, c, V::K(2));
+                self.branch(unknown, merge, copy);
+                self.b.switch_to_block(merge);
+                self.call(rt::rt_vl_merge as *const () as usize, &[dst, v, len]);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(copy);
+                self.call(rt::rt_copy as *const () as usize, &[dst, v, len]);
+                self.jump_to_new(done);
                 Ok(dst)
             }
             VK::CONCAT_EXPR | VK::REPLICATION_EXPR => {
                 let (total, _) = width(sc, n)?;
                 let dst = self.temp(total);
                 let (times, parts) = match n.kind() {
-                    VK::REPLICATION_EXPR if k.len() == 2 => (konst(sc, &k[0])?.max(0), vec![k[1].clone()]),
+                    VK::REPLICATION_EXPR if k.len() == 2 => {
+                        (konst(sc, &k[0])?.max(0), vec![k[1].clone()])
+                    }
                     _ => (1, k),
                 };
                 let mut at = 0;
@@ -580,7 +831,10 @@ impl Fx<'_, '_, '_> {
                 Ok(self.vresize(dst, total, w, false))
             }
             VK::CALL_EXPR => {
-                let name = k.first().map(|h| h.text().to_string().trim().to_string()).unwrap_or_default();
+                let name = k
+                    .first()
+                    .map(|h| h.text().to_string().trim().to_string())
+                    .unwrap_or_default();
                 let arg = kid(n, VK::ARG_LIST).and_then(|a| a.children().next());
                 match (name.as_str(), arg) {
                     ("$signed" | "$unsigned", Some(a)) => {
@@ -588,6 +842,16 @@ impl Fx<'_, '_, '_> {
                         Ok(self.vresize(v, aw, w, signed && name == "$signed"))
                     }
                     ("$clog2", _) => Ok(self.vconst(&bits_of(konst(sc, n)? as i128, w))),
+                    // shortcut: no plusargs on the command line yet, so none is ever given.
+                    ("$test$plusargs", _) => Ok(self.vconst(&vec![2; w as usize])),
+                    _ if let Some(Sym::Sub(decl)) = sc.syms.get(&name).cloned() => {
+                        let args = kid(n, VK::ARG_LIST).map(|a| kids(&a)).unwrap_or_default();
+                        let Some(result) = self.vcall(sc, n, &name, &decl, &args)? else {
+                            return verr(sc, n, &format!("`{name}` is a task, it has no value"));
+                        };
+                        let at = V::K(self.cx.k.nets[result.net as usize].cur as i64);
+                        Ok(self.vresize(at, result.w, w, signed && result.signed))
+                    }
                     _ => unsupported(sc, n, &format!("a call of `{name}`")),
                 }
             }
@@ -616,33 +880,206 @@ impl Fx<'_, '_, '_> {
         let drv = match how {
             // A continuous assignment drives its part of the net; the drivers of a net are resolved.
             2 => {
-                let V::K(pos) = sel.pos else { return unsupported(sc, lhs, "a continuous assignment to a part chosen at run time") };
+                let V::K(pos) = sel.pos else {
+                    return unsupported(
+                        sc,
+                        lhs,
+                        "a continuous assignment to a part chosen at run time",
+                    );
+                };
                 let drv = *self.drv.entry(net).or_insert_with(|| k.add_driver(net));
-                k.drivers[drv as usize].mask[pos as usize..pos as usize + sel.w as usize].fill(true);
+                k.drivers[drv as usize].mask[pos as usize..pos as usize + sel.w as usize]
+                    .fill(true);
                 drv
             }
             _ => {
-                let drv = *self.cx.vl.drv.entry(net).or_insert_with(|| k.add_driver(net));
+                let drv = *self
+                    .cx
+                    .vl
+                    .drv
+                    .entry(net)
+                    .or_insert_with(|| k.add_driver(net));
                 // The whole signal, as a part of the net may belong to VHDL.
                 k.drivers[drv as usize].mask[sel.lo as usize..sel.hi as usize].fill(true);
                 drv
             }
         };
         let (go, skip) = (self.b.create_block(), self.b.create_block());
-        let inside = self.call(rt::rt_vl_in as *const () as usize, &[sel.pos, V::K(sel.w as i64), V::K(sel.lo as i64), V::K(sel.hi as i64)]);
+        let inside = self.call(
+            rt::rt_vl_in as *const () as usize,
+            &[
+                sel.pos,
+                V::K(sel.w as i64),
+                V::K(sel.lo as i64),
+                V::K(sel.hi as i64),
+            ],
+        );
         self.branch(inside, go, skip);
         self.b.switch_to_block(go);
         match how {
-            0 => self.call(rt::rt_vl_set as *const () as usize, &[V::K(drv as i64), sel.pos, val, V::K(sel.w as i64)]),
-            _ => self.call(rt::rt_assign as *const () as usize, &[V::K(drv as i64), sel.pos, val, V::K(sel.w as i64), V::K(0), V::K(0)]),
+            1 => self.call(
+                rt::rt_assign as *const () as usize,
+                &[
+                    V::K(drv as i64),
+                    sel.pos,
+                    val,
+                    V::K(sel.w as i64),
+                    V::K(0),
+                    V::K(0),
+                ],
+            ),
+            _ => self.call(
+                rt::rt_vl_set as *const () as usize,
+                &[V::K(drv as i64), sel.pos, val, V::K(sel.w as i64)],
+            ),
         };
         self.jump_to_new(skip);
         Ok(())
     }
 
+    /// A blocking assignment of `val` to a whole signal.
+    fn vset(&mut self, s: Sig, val: V) {
+        let k = &mut self.cx.k;
+        let drv = *self
+            .cx
+            .vl
+            .drv
+            .entry(s.net)
+            .or_insert_with(|| k.add_driver(s.net));
+        k.drivers[drv as usize].mask[s.off as usize..(s.off + s.w) as usize].fill(true);
+        self.call(
+            rt::rt_vl_set as *const () as usize,
+            &[V::K(drv as i64), V::K(s.off as i64), val, V::K(s.w as i64)],
+        );
+    }
+
+    /// A call of a task or a function, expanded in place. Its arguments and variables are
+    /// signals of this call; gives the one that holds the result of a function.
+    /// shortcut: the body sees the names of the caller, and a subprogram cannot call itself.
+    fn vcall(
+        &mut self,
+        sc: &Scope,
+        at: &VNode,
+        name: &str,
+        decl: &VNode,
+        args: &[VNode],
+    ) -> R<Option<Sig>> {
+        let mut inner = Scope {
+            syms: sc.syms.clone(),
+            ports: vec![],
+            file: sc.file.clone(),
+            path: sc.path.clone(),
+        };
+        inner.syms.remove(name);
+        let local =
+            |fx: &mut Self, inner: &mut Scope, name: String, ty: Option<&VNode>| -> R<Sig> {
+                let (range, signed, _) = data_type(sc, ty)?;
+                let sig = new_signal(fx.cx, sc, "", range, (0, 0, 0), signed, X);
+                inner.syms.insert(name, Sym::Sig(sig));
+                Ok(sig)
+            };
+        let result = match decl.kind() {
+            VK::FUNCTION_DECL => Some(local(
+                self,
+                &mut inner,
+                name.to_string(),
+                kid(decl, VK::DATA_TYPE).as_ref(),
+            )?),
+            _ => None,
+        };
+        // The arguments: `input a, b;` in the body, or `(input a, output b)` after the name.
+        let mut formals = vec![];
+        let listed = kid(decl, VK::PORT_LIST)
+            .map(|l| kids(&l))
+            .unwrap_or_default();
+        let mut last: Option<VNode> = None;
+        for d in listed
+            .iter()
+            .chain(kids(decl).iter())
+            .filter(|c| matches!(c.kind(), VK::PORT | VK::PORT_DECL))
+        {
+            if d.kind() == VK::PORT_DECL || !toks(d).is_empty() || kid(d, VK::DATA_TYPE).is_some() {
+                last = Some(d.clone());
+            }
+            let ty = last.as_ref().unwrap_or(d);
+            let dir = ["output", "inout"]
+                .into_iter()
+                .find(|dir| has_tok(ty, dir))
+                .unwrap_or("input");
+            let names: Vec<VNode> = if d.kind() == VK::PORT {
+                vec![d.clone()]
+            } else {
+                d.children()
+                    .filter(|c| c.kind() == VK::DECLARATOR)
+                    .collect()
+            };
+            for n in names {
+                let formal = ident(&n)
+                    .ok_or(())
+                    .or_else(|()| verr(sc, &n, "an argument without a name"))?;
+                formals.push((
+                    dir,
+                    local(self, &mut inner, formal, kid(ty, VK::DATA_TYPE).as_ref())?,
+                ));
+            }
+        }
+        if formals.len() != args.len() {
+            return verr(
+                sc,
+                at,
+                &format!(
+                    "`{name}` takes {} arguments, {} are given",
+                    formals.len(),
+                    args.len()
+                ),
+            );
+        }
+        for d in decl.children().filter(|c| c.kind() == VK::DATA_DECL) {
+            for v in d.children().filter(|c| c.kind() == VK::DECLARATOR) {
+                let var = ident(&v)
+                    .ok_or(())
+                    .or_else(|()| verr(sc, &v, "a declaration without a name"))?;
+                local(self, &mut inner, var, kid(&d, VK::DATA_TYPE).as_ref())?;
+            }
+        }
+        for ((dir, formal), arg) in formals.iter().zip(args) {
+            if *dir != "output" {
+                let (aw, signed) = width(sc, arg)?;
+                let m = aw.max(formal.w);
+                let v = self.vev(sc, arg, m, signed)?;
+                let v = self.vresize(v, m, formal.w, false);
+                self.vset(*formal, v);
+            }
+        }
+        for stmt in decl.children().filter(|c| {
+            !matches!(
+                c.kind(),
+                VK::NAME
+                    | VK::DATA_TYPE
+                    | VK::PORT_LIST
+                    | VK::PORT_DECL
+                    | VK::DATA_DECL
+                    | VK::END_LABEL
+            )
+        }) {
+            self.vstmt(&inner, &stmt)?;
+        }
+        for ((dir, formal), arg) in formals.iter().zip(args) {
+            if *dir != "input" {
+                let at = V::K(self.cx.k.nets[formal.net as usize].cur as i64);
+                let aw = shape(sc, arg)?.1;
+                let v = self.vresize(at, formal.w, aw, formal.signed);
+                self.vstore(sc, arg, v, 0)?;
+            }
+        }
+        Ok(result)
+    }
+
     fn vassign(&mut self, sc: &Scope, lhs: &VNode, rhs: &VNode, how: u8) -> R<()> {
         let lw = match lhs.kind() {
-            VK::CONCAT_EXPR => lhs.children().try_fold(0, |sum, c| Ok::<u32, String>(sum + shape(sc, &c)?.1))?,
+            VK::CONCAT_EXPR => lhs
+                .children()
+                .try_fold(0, |sum, c| Ok::<u32, String>(sum + shape(sc, &c)?.1))?,
             _ => shape(sc, lhs)?.1,
         };
         let (rw, rs) = width(sc, rhs)?;
@@ -656,12 +1093,20 @@ impl Fx<'_, '_, '_> {
     fn vevent(&mut self, sc: &Scope, control: &VNode) -> R<()> {
         let (mut sens, mut edges) = (vec![], vec![]);
         for e in control.children().filter(|c| c.kind() == VK::EVENT_EXPR) {
-            let Some(target) = e.children().next() else { continue };
+            let Some(target) = e.children().next() else {
+                continue;
+            };
             let sel = self.vsel(sc, &target)?;
-            let V::K(pos) = sel.pos else { return unsupported(sc, &e, "an event on a part chosen at run time") };
+            let V::K(pos) = sel.pos else {
+                return unsupported(sc, &e, "an event on a part chosen at run time");
+            };
             let edge = has_tok(&e, "posedge") || has_tok(&e, "negedge");
             // An edge is that of the rightmost bit.
-            let (at, len) = if edge { (pos as u32 + sel.w - 1, 1) } else { (pos as u32, sel.w * sel.sig.elems.max(1)) };
+            let (at, len) = if edge {
+                (pos as u32 + sel.w - 1, 1)
+            } else {
+                (pos as u32, sel.w * sel.sig.elems.max(1))
+            };
             sens.push((sel.sig.net, at, len));
             if edge {
                 edges.push((sel.sig.net, at, has_tok(&e, "posedge")));
@@ -683,8 +1128,16 @@ impl Fx<'_, '_, '_> {
                 self.ibin(Op::Mul, v, V::K(unit))
             }
             None => {
-                let text = toks(delay).into_iter().find(|t| t != "#").unwrap_or_default();
-                let v: f64 = text.replace('_', "").parse().ok().ok_or(()).or_else(|()| unsupported(sc, delay, "this delay"))?;
+                let text = toks(delay)
+                    .into_iter()
+                    .find(|t| t != "#")
+                    .unwrap_or_default();
+                let v: f64 = text
+                    .replace('_', "")
+                    .parse()
+                    .ok()
+                    .ok_or(())
+                    .or_else(|()| unsupported(sc, delay, "this delay"))?;
                 V::K((v * unit as f64).round() as i64)
             }
         };
@@ -695,7 +1148,10 @@ impl Fx<'_, '_, '_> {
     fn vdisplay(&mut self, sc: &Scope, n: &VNode, args: &[VNode]) -> R<()> {
         let text = |fx: &mut Self, t: &str| {
             let at = fx.vconst(t.as_bytes());
-            fx.call(rt::rt_msg_str as *const () as usize, &[at, V::K(t.len() as i64)]);
+            fx.call(
+                rt::rt_msg_str as *const () as usize,
+                &[at, V::K(t.len() as i64)],
+            );
         };
         let value = |fx: &mut Self, a: &VNode, kind: char, plain: bool| -> R<()> {
             if a.text().to_string().trim_start().starts_with('"') {
@@ -704,7 +1160,16 @@ impl Fx<'_, '_, '_> {
             }
             let (w, s) = width(sc, a)?;
             let v = fx.vev(sc, a, w, s)?;
-            fx.call(rt::rt_vl_msg as *const () as usize, &[V::K(kind as i64), v, V::K(w as i64), V::K(s as i64), V::K(plain as i64)]);
+            fx.call(
+                rt::rt_vl_msg as *const () as usize,
+                &[
+                    V::K(kind as i64),
+                    v,
+                    V::K(w as i64),
+                    V::K(s as i64),
+                    V::K(plain as i64),
+                ],
+            );
             Ok(())
         };
         let mut rest = args.iter();
@@ -730,7 +1195,9 @@ impl Fx<'_, '_, '_> {
                     'm' => literal.push_str(sc.path.trim_start_matches('/')),
                     kind @ ('d' | 'h' | 'x' | 'b' | 'o' | 't' | 's' | 'c') => {
                         text(self, &std::mem::take(&mut literal));
-                        let Some(arg) = rest.next() else { return verr(sc, n, "more formats than values") };
+                        let Some(arg) = rest.next() else {
+                            return verr(sc, n, "more formats than values");
+                        };
                         value(self, arg, kind, plain)?;
                     }
                     other => return unsupported(sc, n, &format!("the format `%{other}`")),
@@ -746,11 +1213,20 @@ impl Fx<'_, '_, '_> {
         let k = kids(n);
         match n.kind() {
             VK::NULL_STMT => Ok(()),
-            VK::BLOCK_STMT => k.iter().filter(|c| c.kind() != VK::END_LABEL).try_for_each(|c| self.vstmt(sc, c)),
-            VK::BLOCKING_ASSIGN | VK::NONBLOCKING_ASSIGN | VK::ASSIGN_EXPR if k.len() == 2 => self.vassign(sc, &k[0], &k[1], (n.kind() == VK::NONBLOCKING_ASSIGN) as u8),
+            VK::BLOCK_STMT => k
+                .iter()
+                .filter(|c| c.kind() != VK::END_LABEL)
+                .try_for_each(|c| self.vstmt(sc, c)),
+            VK::BLOCKING_ASSIGN | VK::NONBLOCKING_ASSIGN | VK::ASSIGN_EXPR if k.len() == 2 => {
+                self.vassign(sc, &k[0], &k[1], (n.kind() == VK::NONBLOCKING_ASSIGN) as u8)
+            }
             VK::IF_STMT if k.len() >= 2 => {
                 let c = self.vcond(sc, &k[0])?;
-                let (yes, no, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                let (yes, no, done) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
                 self.branch(c, yes, no);
                 self.b.switch_to_block(yes);
                 self.vstmt(sc, &k[1])?;
@@ -763,11 +1239,22 @@ impl Fx<'_, '_, '_> {
                 Ok(())
             }
             VK::CASE_STMT if !k.is_empty() => {
-                let mode = ["case", "casez", "casex"].iter().position(|m| has_tok(n, m)).unwrap_or(0) as i64;
-                let items: Vec<&VNode> = k[1..].iter().filter(|c| c.kind() == VK::CASE_ITEM).collect();
+                let mode = ["case", "casez", "casex"]
+                    .iter()
+                    .position(|m| has_tok(n, m))
+                    .unwrap_or(0) as i64;
+                let items: Vec<&VNode> = k[1..]
+                    .iter()
+                    .filter(|c| c.kind() == VK::CASE_ITEM)
+                    .collect();
                 // Every expression of the case has the width of the widest.
                 let mut m = width(sc, &k[0])?;
-                for e in items.iter().flat_map(|i| kids(i).split_last().map(|(_, labels)| labels.to_vec()).unwrap_or_default()) {
+                for e in items.iter().flat_map(|i| {
+                    kids(i)
+                        .split_last()
+                        .map(|(_, labels)| labels.to_vec())
+                        .unwrap_or_default()
+                }) {
                     let w = width(sc, &e)?;
                     m = (m.0.max(w.0), m.1 && w.1);
                 }
@@ -776,7 +1263,9 @@ impl Fx<'_, '_, '_> {
                 let mut default = None;
                 for item in items {
                     let parts = kids(item);
-                    let Some((body, labels)) = parts.split_last() else { continue };
+                    let Some((body, labels)) = parts.split_last() else {
+                        continue;
+                    };
                     if labels.is_empty() {
                         default = Some(body.clone());
                         continue;
@@ -784,7 +1273,10 @@ impl Fx<'_, '_, '_> {
                     let (hit, next) = (self.b.create_block(), self.b.create_block());
                     for label in labels {
                         let v = self.vev(sc, label, m.0, m.1)?;
-                        let eq = self.call(rt::rt_vl_case as *const () as usize, &[sel, v, V::K(m.0 as i64), V::K(mode)]);
+                        let eq = self.call(
+                            rt::rt_vl_case as *const () as usize,
+                            &[sel, v, V::K(m.0 as i64), V::K(mode)],
+                        );
                         let more = self.b.create_block();
                         self.branch(eq, hit, more);
                         self.b.switch_to_block(more);
@@ -862,7 +1354,11 @@ impl Fx<'_, '_, '_> {
                 self.vstmt(sc, &k[1])
             }
             VK::WAIT_STMT if !k.is_empty() => {
-                let (check, wait, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                let (check, wait, done) = (
+                    self.b.create_block(),
+                    self.b.create_block(),
+                    self.b.create_block(),
+                );
                 self.jump_to_new(check);
                 let mark = self.reads.len();
                 let c = self.vcond(sc, &k[0])?;
@@ -876,16 +1372,27 @@ impl Fx<'_, '_, '_> {
             }
             VK::EXPR_STMT if k.len() == 1 => {
                 let call = &k[0];
-                let name = call.children().next().map(|h| h.text().to_string().trim().to_string()).unwrap_or(call.text().to_string().trim().to_string());
-                let args = kid(call, VK::ARG_LIST).map(|a| kids(&a)).unwrap_or_default();
+                let name = call
+                    .children()
+                    .next()
+                    .map(|h| h.text().to_string().trim().to_string())
+                    .unwrap_or(call.text().to_string().trim().to_string());
+                let args = kid(call, VK::ARG_LIST)
+                    .map(|a| kids(&a))
+                    .unwrap_or_default();
                 match name.as_str() {
-                    "$display" | "$write" | "$strobe" | "$info" | "$warning" | "$error" => self.vdisplay(sc, n, &args),
+                    "$display" | "$write" | "$strobe" | "$info" | "$warning" | "$error" => {
+                        self.vdisplay(sc, n, &args)
+                    }
                     "$finish" | "$stop" | "$fatal" => {
                         self.call(rt::rt_finish as *const () as usize, &[]);
                         self.wait(Some(vec![]), None, V::K(-1))
                     }
                     // Every signal is in the waveform file that `vcd file` asks for.
                     "$dumpfile" | "$dumpvars" | "$timeformat" => Ok(()),
+                    _ if let Some(Sym::Sub(decl)) = sc.syms.get(&name).cloned() => {
+                        self.vcall(sc, n, &name, &decl, &args).map(|_| ())
+                    }
                     _ => unsupported(sc, n, &format!("`{name}`")),
                 }
             }
@@ -896,23 +1403,54 @@ impl Fx<'_, '_, '_> {
 
 /// Reads the modules of a file and its `timescale.
 pub(super) fn load(cx: &mut Cx, path: &std::path::Path) -> R<()> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
-    let parsed = vfl_verilog_syntax::parse(&text, vfl_verilog_syntax::default_standard_for_extension(path.extension().and_then(|e| e.to_str()).unwrap_or("v")).unwrap_or_default());
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+    let standard = vfl_verilog_syntax::default_standard_for_extension(
+        path.extension().and_then(|e| e.to_str()).unwrap_or("v"),
+    )
+    .unwrap_or_default();
+    // shortcut: no `include and no +define+; give them through `Options` when a design needs them.
+    let parsed = vfl_verilog_syntax::parse_expanded(
+        &text,
+        &vfl_verilog_syntax::Options {
+            standard,
+            ..Default::default()
+        },
+    );
     if let Some(e) = parsed.errors().first() {
-        let line = text[..usize::from(e.range.start()).min(text.len())].matches('\n').count() + 1;
+        let line = text[..usize::from(e.range.start()).min(text.len())]
+            .matches('\n')
+            .count()
+            + 1;
         return Err(format!("{}({line}): {}", path.display(), e.message));
     }
-    let root = parsed.syntax();
+    let root = parsed.expanded_syntax();
     let unit = |t: &str| -> Option<u64> {
         let t = t.trim();
         let digits = t.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-        let scale = [("fs", 1), ("ps", 1_000), ("ns", 1_000_000), ("us", 1_000_000_000), ("ms", 1_000_000_000_000), ("s", 1_000_000_000_000_000)];
-        Some(digits.trim().parse::<u64>().ok()? * scale.iter().find(|(u, _)| *u == &t[digits.len()..])?.1)
+        let scale = [
+            ("fs", 1),
+            ("ps", 1_000),
+            ("ns", 1_000_000),
+            ("us", 1_000_000_000),
+            ("ms", 1_000_000_000_000),
+            ("s", 1_000_000_000_000_000),
+        ];
+        Some(
+            digits.trim().parse::<u64>().ok()?
+                * scale.iter().find(|(u, _)| *u == &t[digits.len()..])?.1,
+        )
     };
     // shortcut: one `timescale for the whole design, the first one read; keep one per module when they differ.
-    for d in root.descendants_with_tokens().filter_map(|e| e.into_token()).filter(|t| t.kind() == VK::DIRECTIVE) {
-        if let (Some((u, p)), true) = (d.text().trim_start_matches("`timescale").split_once('/'), d.text().starts_with("`timescale") && cx.k.vl_scale.0 == 0)
-            && let (Some(u), Some(p)) = (unit(u), unit(p))
+    for d in root
+        .descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| t.kind() == VK::DIRECTIVE)
+    {
+        if let (Some((u, p)), true) = (
+            d.text().trim_start_matches("`timescale").split_once('/'),
+            d.text().starts_with("`timescale") && cx.k.vl_scale.0 == 0,
+        ) && let (Some(u), Some(p)) = (unit(u), unit(p))
         {
             cx.k.vl_scale = (u, p);
         }
@@ -925,153 +1463,417 @@ pub(super) fn load(cx: &mut Cx, path: &std::path::Path) -> R<()> {
     Ok(())
 }
 
-fn new_signal(cx: &mut Cx, sc: &Scope, name: &str, (left, right): (i64, i64), (aleft, aright, elems): (i64, i64, u32), signed: bool, fill: u8) -> Sig {
+fn new_signal(
+    cx: &mut Cx,
+    sc: &Scope,
+    name: &str,
+    (left, right): (i64, i64),
+    (aleft, aright, elems): (i64, i64, u32),
+    signed: bool,
+    fill: u8,
+) -> Sig {
     let w = span(left, right);
     let len = (w * elems.max(1)) as usize;
     let net = cx.k.add_net(len, true);
     // SAFETY: `cur` was just allocated with this length.
     unsafe { std::slice::from_raw_parts_mut(cx.k.nets[net as usize].cur, len) }.fill(fill);
     // shortcut: memories are not in the waveform file.
-    if elems == 0 {
-        cx.k.add_probe(rt::Probe { name: format!("{}/{name}", sc.path), net, off: 0, len, kind: Kind::Logic });
+    if elems == 0 && !name.is_empty() {
+        cx.k.add_probe(rt::Probe {
+            name: format!("{}/{name}", sc.path),
+            net,
+            off: 0,
+            len,
+            kind: Kind::Logic,
+        });
     }
-    Sig { net, off: 0, w, left, right, signed, elems, aleft, aright }
+    Sig {
+        net,
+        off: 0,
+        w,
+        left,
+        right,
+        signed,
+        elems,
+        aleft,
+        aright,
+    }
 }
 
 /// The type of a declaration or port: its range, whether it is signed, and whether it is a variable.
 fn data_type(sc: &Scope, ty: Option<&VNode>) -> R<((i64, i64), bool, bool)> {
-    let Some(ty) = ty else { return Ok(((0, 0), false, false)) };
+    let Some(ty) = ty else {
+        return Ok(((0, 0), false, false));
+    };
     let words = toks(ty);
     let integer = words.iter().any(|t| t == "integer" || t == "int");
-    let range = if integer { (31, 0) } else { dimension(sc, kid(ty, VK::DIMENSION))? };
-    if let Some(other) = words.iter().find(|t| !matches!(t.as_str(), "wire" | "reg" | "logic" | "integer" | "int" | "signed" | "unsigned" | "tri" | "bit")) {
+    let range = if integer {
+        (31, 0)
+    } else {
+        dimension(sc, kid(ty, VK::DIMENSION))?
+    };
+    if let Some(other) = words.iter().find(|t| {
+        !matches!(
+            t.as_str(),
+            "wire" | "reg" | "logic" | "integer" | "int" | "signed" | "unsigned" | "tri" | "bit"
+        )
+    }) {
         return unsupported(sc, ty, &format!("the type `{other}`"));
     }
-    let var = words.iter().any(|t| matches!(t.as_str(), "reg" | "logic" | "integer" | "int" | "bit"));
+    let var = words
+        .iter()
+        .any(|t| matches!(t.as_str(), "reg" | "logic" | "integer" | "int" | "bit"));
     Ok((range, integer || words.iter().any(|t| t == "signed"), var))
 }
 
 /// Elaborates one instance of a module: `params` override its parameters, `conns` are the
 /// signals its ports are connected to.
-pub(super) fn instance(cx: &mut Cx, module: &str, path: String, params: &HashMap<String, i64>, conns: &HashMap<String, Sig>) -> R<()> {
-    let (node, file) = cx.vl.modules.get(module).cloned().ok_or_else(|| format!("no module `{module}`"))?;
+pub(super) fn instance(
+    cx: &mut Cx,
+    module: &str,
+    path: String,
+    params: &HashMap<String, i64>,
+    conns: &HashMap<String, Sig>,
+) -> R<()> {
+    let (node, file) = cx
+        .vl
+        .modules
+        .get(module)
+        .cloned()
+        .ok_or_else(|| format!("no module `{module}`"))?;
     if cx.k.vl_scale.0 == 0 {
         cx.k.vl_scale = (rt::FS_PER_NS, rt::FS_PER_NS);
     }
-    let mut sc = Scope { syms: HashMap::new(), file, path };
-    let param = |sc: &mut Scope, decl: &VNode, local: bool| -> R<()> {
-        for d in decl.children().filter(|c| c.kind() == VK::DECLARATOR) {
-            let name = ident(&d).ok_or(()).or_else(|()| verr(sc, &d, "a parameter without a name"))?;
-            // A parameter set from VHDL comes in lower case.
-            let given = params.get(&name).or_else(|| params.get(&name.to_lowercase()));
-            let value = match (given.filter(|_| !local), d.children().nth(1)) {
-                (Some(v), _) => *v,
-                (None, Some(default)) => konst(sc, &default)?,
-                (None, None) => return verr(sc, &d, &format!("the parameter `{name}` has no value")),
-            };
-            sc.syms.insert(name, Sym::Param(value));
-        }
-        Ok(())
+    let mut sc = Scope {
+        syms: HashMap::new(),
+        ports: vec![],
+        file,
+        path,
     };
-    for p in kid(&node, VK::PARAM_PORT_LIST).iter().flat_map(|l| l.children()).filter(|c| c.kind() == VK::PARAM_DECL) {
-        param(&mut sc, &p, has_tok(&p, "localparam"))?;
+    for p in kid(&node, VK::PARAM_PORT_LIST)
+        .iter()
+        .flat_map(|l| l.children())
+        .filter(|c| c.kind() == VK::PARAM_DECL)
+    {
+        param(&mut sc, &p, params)?;
     }
+    // The parameters of the body come first too: `input [W-1:0] d;` may need them.
+    for p in node.children().filter(|c| c.kind() == VK::PARAM_DECL) {
+        param(&mut sc, &p, params)?;
+    }
+    // `module m (a, b); input a; output reg b;`: the direction of a port in the body, and
+    // maybe `reg b;` on its own.
+    let in_body = |name: &str, kinds: &[VK]| {
+        node.children()
+            .filter(|c| kinds.contains(&c.kind()))
+            .find(|d| {
+                d.children()
+                    .any(|c| c.kind() == VK::DECLARATOR && ident(&c).as_deref() == Some(name))
+            })
+    };
     // A port without a direction or a type has those of the port before it.
     let mut last: Option<VNode> = None;
-    for p in kid(&node, VK::PORT_LIST).iter().flat_map(|l| l.children()).filter(|c| c.kind() == VK::PORT) {
-        let name = ident(&p).ok_or(()).or_else(|()| verr(&sc, &p, "a port without a name"))?;
+    for p in kid(&node, VK::PORT_LIST)
+        .iter()
+        .flat_map(|l| l.children())
+        .filter(|c| c.kind() == VK::PORT)
+    {
+        let name = ident(&p)
+            .ok_or(())
+            .or_else(|()| verr(&sc, &p, "a port without a name"))?;
         if !toks(&p).is_empty() || kid(&p, VK::DATA_TYPE).is_some() {
             last = Some(p.clone());
         }
-        let Some(decl) = last.as_ref().filter(|d| ["input", "output", "inout"].iter().any(|dir| has_tok(d, dir))) else {
-            return unsupported(&sc, &p, "a port whose direction is declared in the module body");
+        let decl = match last.clone().or_else(|| in_body(&name, &[VK::PORT_DECL])) {
+            Some(d)
+                if ["input", "output", "inout"]
+                    .iter()
+                    .any(|dir| has_tok(&d, dir)) =>
+            {
+                d
+            }
+            _ => return verr(&sc, &p, &format!("the port `{name}` has no direction")),
         };
-        let (range, signed, var) = data_type(&sc, kid(decl, VK::DATA_TYPE).as_ref())?;
+        let (mut range, mut signed, mut var) = data_type(&sc, kid(&decl, VK::DATA_TYPE).as_ref())?;
+        if let Some(more) = in_body(&name, &[VK::NET_DECL, VK::DATA_DECL]) {
+            let (r, s, v) = data_type(&sc, kid(&more, VK::DATA_TYPE).as_ref())?;
+            (range, signed, var) = (if r == (0, 0) { range } else { r }, signed || s, var || v);
+        }
         let sig = match conns.get(&name).or_else(|| conns.get(&name.to_lowercase())) {
-            Some(c) if c.w == span(range.0, range.1) && c.elems == 0 => Sig { left: range.0, right: range.1, signed, ..*c },
+            Some(c) if c.w == span(range.0, range.1) && c.elems == 0 => {
+                if var && has_tok(&decl, "output") {
+                    // `output reg`: the wire it is connected to starts as the variable does.
+                    // SAFETY: the signal has `w` bytes at `off` of its net.
+                    unsafe {
+                        std::slice::from_raw_parts_mut(
+                            cx.k.nets[c.net as usize].cur.add(c.off as usize),
+                            c.w as usize,
+                        )
+                    }
+                    .fill(X);
+                }
+                Sig {
+                    left: range.0,
+                    right: range.1,
+                    signed,
+                    ..*c
+                }
+            }
             // shortcut: no implicit resizing between a port and what it is connected to.
-            Some(_) => return verr(&sc, &p, &format!("the port `{name}` and what it is connected to have different widths")),
-            None => new_signal(cx, &sc, &name, range, (0, 0, 0), signed, if var { X } else { Z }),
+            Some(_) => {
+                return verr(
+                    &sc,
+                    &p,
+                    &format!("the port `{name}` and what it is connected to have different widths"),
+                );
+            }
+            None => new_signal(
+                cx,
+                &sc,
+                &name,
+                range,
+                (0, 0, 0),
+                signed,
+                if var { X } else { Z },
+            ),
         };
+        sc.ports.push(name.clone());
         sc.syms.insert(name, Sym::Sig(sig));
     }
-    for item in node.children() {
-        match item.kind() {
-            VK::NAME | VK::PARAM_PORT_LIST | VK::PORT_LIST | VK::END_LABEL | VK::GENVAR_DECL => {}
-            VK::PARAM_DECL => param(&mut sc, &item, has_tok(&item, "localparam"))?,
-            VK::NET_DECL | VK::DATA_DECL => {
-                let (range, signed, var) = data_type(&sc, kid(&item, VK::DATA_TYPE).as_ref())?;
-                for d in item.children().filter(|c| c.kind() == VK::DECLARATOR) {
-                    let name = ident(&d).ok_or(()).or_else(|()| verr(&sc, &d, "a declaration without a name"))?;
-                    let array = match kid(&d, VK::DIMENSION) {
-                        Some(dim) => {
-                            let (l, r) = dimension(&sc, Some(dim))?;
-                            (l, r, span(l, r))
-                        }
-                        None => (0, 0, 0),
-                    };
-                    let sig = new_signal(cx, &sc, &name, range, array, signed, if var { X } else { Z });
-                    sc.syms.insert(name.clone(), Sym::Sig(sig));
-                    let Some(init) = d.children().filter(|c| !matches!(c.kind(), VK::NAME | VK::DIMENSION)).last() else { continue };
-                    if var {
-                        // A variable starts with its value: no event at time 0.
-                        let bits = bits_of(konst(&sc, &init)? as i128, sig.w);
-                        // SAFETY: the net has `w` bytes.
-                        unsafe { std::slice::from_raw_parts_mut(cx.k.nets[sig.net as usize].cur, sig.w as usize) }.copy_from_slice(&bits);
-                    } else {
-                        let target = d.children().next().ok_or("internal: declarator without a name")?;
-                        continuous(cx, &sc, &name, Lhs::Name(&target), &init)?;
-                    }
-                }
-            }
-            VK::CONTINUOUS_ASSIGN => {
-                for a in item.children().filter(|c| c.kind() == VK::ASSIGN_EXPR) {
-                    let (label, k) = (format!("assign__{}", line_of(&a)), kids(&a));
-                    if k.len() != 2 {
-                        return unsupported(&sc, &a, "this assignment");
-                    }
-                    continuous(cx, &sc, &label, Lhs::Node(&k[0]), &k[1])?;
-                }
-            }
-            VK::PROCEDURE => {
-                let Some(body) = item.children().next() else { continue };
-                let kind = toks(&item).first().cloned().unwrap_or_default();
-                let label = format!("{kind}__{}", line_of(&item));
-                let saved = std::mem::replace(&mut cx.path, sc.path.clone());
-                let done = process(cx, &label, |fx, start| {
-                    match kind.as_str() {
-                        "initial" => {
-                            fx.vstmt(&sc, &body)?;
-                            fx.wait(Some(vec![]), None, V::K(-1))?;
-                            fx.jump_to_new(start);
-                        }
-                        "always" | "always_ff" | "always_comb" | "always_latch" => {
-                            fx.jump_to_new(start);
-                            fx.vstmt(&sc, &body)?;
-                            if matches!(kind.as_str(), "always_comb" | "always_latch") {
-                                let reads = std::mem::take(&mut fx.reads);
-                                fx.wait(Some(reads), None, V::K(-1))?;
-                            } else if fx.resumes.is_empty() {
-                                return verr(&sc, &item, "an `always` without a delay or an event control never suspends");
-                            }
-                        }
-                        _ => return unsupported(&sc, &item, &format!("`{kind}`")),
-                    }
-                    Ok(())
-                });
-                cx.path = saved;
-                done?;
-            }
-            VK::INSTANTIATION => instantiate(cx, &sc, &item)?,
-            other => return unsupported(&sc, &item, &format!("this module item ({other:?})")),
+    // A task or a function may be used before its declaration.
+    for sub in node
+        .children()
+        .filter(|c| matches!(c.kind(), VK::TASK_DECL | VK::FUNCTION_DECL))
+    {
+        if let Some(name) = ident(&sub) {
+            sc.syms.insert(name, Sym::Sub(sub));
         }
+    }
+    node.children()
+        .try_for_each(|i| item(cx, &mut sc, &i, params))
+}
+
+/// Declares parameters: `given` overrides those that are not local.
+fn param(sc: &mut Scope, decl: &VNode, given: &HashMap<String, i64>) -> R<()> {
+    let local = has_tok(decl, "localparam");
+    for d in decl.children().filter(|c| c.kind() == VK::DECLARATOR) {
+        let name = ident(&d)
+            .ok_or(())
+            .or_else(|()| verr(sc, &d, "a parameter without a name"))?;
+        // A parameter set from VHDL comes in lower case.
+        let given = given.get(&name).or_else(|| given.get(&name.to_lowercase()));
+        // shortcut: a parameter is a 64 bit integer whatever its type; keep its width when a design needs it.
+        let value = match (
+            given.filter(|_| !local),
+            d.children().filter(|c| c.kind() != VK::NAME).last(),
+        ) {
+            (Some(v), _) => *v,
+            (None, Some(default)) => konst(sc, &default)?,
+            (None, None) => return verr(sc, &d, &format!("the parameter `{name}` has no value")),
+        };
+        sc.syms.insert(name, Sym::Param(value));
     }
     Ok(())
 }
 
+/// Elaborates one item of a module or of a generate block.
+fn item(cx: &mut Cx, sc: &mut Scope, item: &VNode, params: &HashMap<String, i64>) -> R<()> {
+    let none = HashMap::new();
+    let k = kids(item);
+    match item.kind() {
+        VK::NAME
+        | VK::PARAM_PORT_LIST
+        | VK::PORT_LIST
+        | VK::PORT_DECL
+        | VK::END_LABEL
+        | VK::GENVAR_DECL => {}
+        VK::PARAM_DECL => param(sc, item, params)?,
+        VK::TASK_DECL | VK::FUNCTION_DECL => {
+            if let Some(name) = ident(item) {
+                sc.syms.insert(name, Sym::Sub(item.clone()));
+            }
+        }
+        // shortcut: what a generate block declares is declared in the module (in the iteration,
+        // for a loop): no `block.name` from outside.
+        VK::GENERATE_REGION | VK::GENERATE_BLOCK => {
+            k.iter().try_for_each(|i| self::item(cx, sc, i, &none))?
+        }
+        VK::GENERATE_IF if k.len() >= 2 => {
+            if konst(sc, &k[0])? != 0 {
+                self::item(cx, sc, &k[1], &none)?;
+            } else if let Some(other) = k.get(2).and_then(|e| e.children().next()) {
+                self::item(cx, sc, &other, &none)?;
+            }
+        }
+        VK::GENERATE_FOR if k.len() == 4 => {
+            let (init, step) = (kids(&k[0]), kids(&k[2]));
+            let (Some(var), 2, 2) = (init.first().and_then(ident), init.len(), step.len()) else {
+                return unsupported(sc, item, "this generate loop");
+            };
+            let label = kid(&k[3], VK::END_LABEL).map_or("genblk".to_string(), |l| {
+                l.text()
+                    .to_string()
+                    .trim_start_matches(':')
+                    .trim()
+                    .to_string()
+            });
+            let mut inner = Scope {
+                syms: sc.syms.clone(),
+                ports: sc.ports.clone(),
+                file: sc.file.clone(),
+                path: String::new(),
+            };
+            let mut i = konst(sc, &init[1])?;
+            for round in 0.. {
+                inner.syms.insert(var.clone(), Sym::Param(i));
+                if konst(&inner, &k[1])? == 0 {
+                    break;
+                }
+                if round > 1_000_000 {
+                    return verr(sc, item, "this generate loop does not end");
+                }
+                inner.path = format!("{}/{label}[{i}]", sc.path);
+                self::item(cx, &mut inner, &k[3], &none)?;
+                // What an iteration declares ends with it.
+                inner.syms = sc.syms.clone();
+                inner.syms.insert(var.clone(), Sym::Param(i));
+                i = konst(&inner, &step[1])?;
+            }
+        }
+        VK::NET_DECL | VK::DATA_DECL => {
+            let (range, signed, var) = data_type(sc, kid(item, VK::DATA_TYPE).as_ref())?;
+            for d in item.children().filter(|c| c.kind() == VK::DECLARATOR) {
+                let name = ident(&d)
+                    .ok_or(())
+                    .or_else(|()| verr(sc, &d, "a declaration without a name"))?;
+                let array = match kid(&d, VK::DIMENSION) {
+                    Some(dim) => {
+                        let (l, r) = dimension(sc, Some(dim))?;
+                        (l, r, span(l, r))
+                    }
+                    None => (0, 0, 0),
+                };
+                // `output q; reg q;`: the port is already there.
+                let sig = match sc.syms.get(&name) {
+                    Some(Sym::Sig(port)) if sc.ports.contains(&name) => *port,
+                    _ => new_signal(cx, sc, &name, range, array, signed, if var { X } else { Z }),
+                };
+                sc.syms.insert(name.clone(), Sym::Sig(sig));
+                let Some(init) = d
+                    .children()
+                    .filter(|c| !matches!(c.kind(), VK::NAME | VK::DIMENSION))
+                    .last()
+                else {
+                    continue;
+                };
+                if var && !sc.file.ends_with(".sv") {
+                    // In Verilog, the value is assigned at time 0, an event for every `always`.
+                    let bits = bits_of(konst(sc, &init)? as i128, sig.w);
+                    late(cx, sc, &format!("init__{name}"), 1, |fx| {
+                        let v = fx.vconst(&bits);
+                        fx.vset(sig, v);
+                        Ok(())
+                    })?;
+                } else if var {
+                    // In SystemVerilog, a variable starts with its value: no event at time 0.
+                    let bits = bits_of(konst(sc, &init)? as i128, sig.w);
+                    // SAFETY: the signal has `w` bytes at `off` of its net.
+                    unsafe {
+                        std::slice::from_raw_parts_mut(
+                            cx.k.nets[sig.net as usize].cur.add(sig.off as usize),
+                            sig.w as usize,
+                        )
+                    }
+                    .copy_from_slice(&bits);
+                } else {
+                    let target = d
+                        .children()
+                        .next()
+                        .ok_or("internal: declarator without a name")?;
+                    continuous(cx, sc, &name, Lhs::Name(&target), &init)?;
+                }
+            }
+        }
+        VK::CONTINUOUS_ASSIGN => {
+            for a in item.children().filter(|c| c.kind() == VK::ASSIGN_EXPR) {
+                let (label, k) = (format!("assign__{}", line_of(&a)), kids(&a));
+                if k.len() != 2 {
+                    return unsupported(sc, &a, "this assignment");
+                }
+                continuous(cx, sc, &label, Lhs::Node(&k[0]), &k[1])?;
+            }
+        }
+        VK::PROCEDURE => {
+            let Some(body) = item.children().next() else {
+                return Ok(());
+            };
+            let kind = toks(item)
+                .into_iter()
+                .find(|t| !t.starts_with("(*"))
+                .unwrap_or_default();
+            let label = format!("{kind}__{}", line_of(item));
+            let sc = &*sc;
+            if kind == "initial" {
+                return late(cx, sc, &label, 2, |fx| fx.vstmt(sc, &body));
+            }
+            let saved = std::mem::replace(&mut cx.path, sc.path.clone());
+            let done = process(cx, &label, |fx, start| {
+                match kind.as_str() {
+                    "always" | "always_ff" | "always_comb" | "always_latch" => {
+                        fx.jump_to_new(start);
+                        fx.vstmt(sc, &body)?;
+                        if matches!(kind.as_str(), "always_comb" | "always_latch") {
+                            let reads = std::mem::take(&mut fx.reads);
+                            fx.wait(Some(reads), None, V::K(-1))?;
+                        } else if fx.resumes.is_empty() {
+                            return verr(
+                                sc,
+                                item,
+                                "an `always` without a delay or an event control never suspends",
+                            );
+                        }
+                    }
+                    _ => return unsupported(sc, item, &format!("`{kind}`")),
+                }
+                Ok(())
+            });
+            cx.path = saved;
+            done?;
+        }
+        VK::INSTANTIATION => instantiate(cx, sc, item)?,
+        other => return unsupported(sc, item, &format!("this module item ({other:?})")),
+    }
+    Ok(())
+}
+
+/// A process that runs `body` once, after the processes of a lower rank have started.
+fn late(
+    cx: &mut Cx,
+    sc: &Scope,
+    label: &str,
+    rank: u8,
+    body: impl FnOnce(&mut Fx) -> R<()>,
+) -> R<()> {
+    let saved = std::mem::replace(&mut cx.path, sc.path.clone());
+    cx.k.late.insert(cx.k.procs.len() as u32, rank);
+    let done = process(cx, label, |fx, start| {
+        body(fx)?;
+        fx.wait(Some(vec![]), None, V::K(-1))?;
+        fx.jump_to_new(start);
+        Ok(())
+    });
+    cx.path = saved;
+    done
+}
+
 fn line_of(n: &VNode) -> usize {
     let start = usize::from(n.text_range().start());
-    n.ancestors().last().map_or(0, |r| r.text().to_string().get(..start).map_or(0, |t| t.matches('\n').count())) + 1
+    n.ancestors().last().map_or(0, |r| {
+        r.text()
+            .to_string()
+            .get(..start)
+            .map_or(0, |t| t.matches('\n').count())
+    }) + 1
 }
 
 enum Lhs<'n> {
@@ -1095,53 +1897,106 @@ fn continuous(cx: &mut Cx, sc: &Scope, label: &str, lhs: Lhs, rhs: &VNode) -> R<
                 let k = &mut fx.cx.k;
                 let drv = *fx.drv.entry(s.net).or_insert_with(|| k.add_driver(s.net));
                 k.drivers[drv as usize].mask[s.off as usize..(s.off + s.w) as usize].fill(true);
-                fx.call(rt::rt_assign as *const () as usize, &[V::K(drv as i64), V::K(s.off as i64), v, V::K(s.w as i64), V::K(0), V::K(0)]);
+                fx.call(
+                    rt::rt_vl_set as *const () as usize,
+                    &[V::K(drv as i64), V::K(s.off as i64), v, V::K(s.w as i64)],
+                );
             }
             Lhs::Node(lhs) => fx.vassign(sc, lhs, rhs, 2)?,
         }
         let reads = std::mem::take(&mut fx.reads);
         fx.wait(Some(reads), None, V::K(-1))
     });
+    cx.k.procs.last_mut().unwrap().first = true;
     cx.path = saved;
     done
 }
 
 /// An instantiation: `mod #(.P(v)) name (.port(signal), ...);`.
 fn instantiate(cx: &mut Cx, sc: &Scope, n: &VNode) -> R<()> {
-    let module = n.children().next().and_then(|c| ident(&c)).ok_or(()).or_else(|()| verr(sc, n, "an instantiation without a module name"))?;
+    let module = n
+        .children()
+        .next()
+        .and_then(|c| ident(&c))
+        .ok_or(())
+        .or_else(|()| verr(sc, n, "an instantiation without a module name"))?;
     if !cx.vl.modules.contains_key(&module) {
         return verr(sc, n, &format!("no module `{module}`"));
     }
-    let named = |list: &VNode| -> R<Vec<(String, Option<VNode>)>> {
+    // The parameters and the ports of the module, in order, for what is given by position.
+    let decl = cx.vl.modules[&module].0.clone();
+    let names = |n: &VNode| {
+        n.children()
+            .filter(|c| matches!(c.kind(), VK::DECLARATOR | VK::PORT))
+            .filter_map(|d| ident(&d))
+            .collect::<Vec<_>>()
+    };
+    let param_order: Vec<String> = kid(&decl, VK::PARAM_PORT_LIST)
+        .iter()
+        .flat_map(|l| l.children())
+        .chain(decl.children())
+        .filter(|c| c.kind() == VK::PARAM_DECL && !has_tok(c, "localparam"))
+        .flat_map(|p| names(&p))
+        .collect();
+    let port_order = kid(&decl, VK::PORT_LIST)
+        .map(|l| names(&l))
+        .unwrap_or_default();
+    let named = |list: &VNode, order: &[String]| -> R<Vec<(String, Option<VNode>)>> {
         let mut out = vec![];
-        for c in list.children().filter(|c| c.kind() == VK::CONNECTION) {
-            if !has_tok(&c, ".") {
-                // shortcut: connections by name only; add those by position when a design needs them.
-                return unsupported(sc, &c, "a connection by position");
+        for (i, c) in list
+            .children()
+            .filter(|c| c.kind() == VK::CONNECTION)
+            .enumerate()
+        {
+            if has_tok(&c, ".") {
+                let name = ident(&c)
+                    .ok_or(())
+                    .or_else(|()| verr(sc, &c, "a connection without a name"))?;
+                out.push((name, c.children().filter(|k| k.kind() != VK::NAME).last()));
+            } else if let Some(name) = order.get(i) {
+                out.push((name.clone(), c.children().next()));
+            } else {
+                return verr(
+                    sc,
+                    &c,
+                    &format!("`{module}` has only {} of these", order.len()),
+                );
             }
-            let name = ident(&c).ok_or(()).or_else(|()| verr(sc, &c, "a connection without a name"))?;
-            out.push((name, c.children().filter(|k| k.kind() != VK::NAME).last()));
         }
         Ok(out)
     };
     let mut params = HashMap::new();
-    for (name, value) in kid(n, VK::PARAM_VALUES).map(|p| named(&p)).transpose()?.unwrap_or_default() {
+    for (name, value) in kid(n, VK::PARAM_VALUES)
+        .map(|p| named(&p, &param_order))
+        .transpose()?
+        .unwrap_or_default()
+    {
         if let Some(v) = value {
             params.insert(name, konst(sc, &v)?);
         }
     }
     for inst in n.children().filter(|c| c.kind() == VK::INSTANCE) {
-        let name = ident(&inst).ok_or(()).or_else(|()| verr(sc, &inst, "an instance without a name"))?;
+        let name = ident(&inst)
+            .ok_or(())
+            .or_else(|()| verr(sc, &inst, "an instance without a name"))?;
         let mut conns = HashMap::new();
-        for (port, actual) in named(&inst)? {
+        for (port, actual) in named(&inst, &port_order)? {
             let Some(actual) = actual else { continue };
             // A signal, or a part of one known now, is the port itself; anything else is
             // computed into a net of its own.
             let direct = match shape(sc, &actual) {
-                Ok((s, w)) if s.elems == 0 => match scratch(cx, |fx| Ok((fx.vsel(sc, &actual)?.pos, false))) {
-                    Ok(V::K(pos)) => Some(Sig { off: pos as u32, w, left: w as i64 - 1, right: 0, ..s }),
-                    _ => None,
-                },
+                Ok((s, w)) if s.elems == 0 => {
+                    match scratch(cx, |fx| Ok((fx.vsel(sc, &actual)?.pos, false))) {
+                        Ok(V::K(pos)) => Some(Sig {
+                            off: pos as u32,
+                            w,
+                            left: w as i64 - 1,
+                            right: 0,
+                            ..s
+                        }),
+                        _ => None,
+                    }
+                }
                 _ => None,
             };
             let sig = match direct {
@@ -1155,12 +2010,19 @@ fn instantiate(cx: &mut Cx, sc: &Scope, n: &VNode) -> R<()> {
                         fx.jump_to_new(start);
                         let v = fx.vev(sc, &actual, w, signed)?;
                         let k = &mut fx.cx.k;
-                        let drv = *fx.drv.entry(sig.net).or_insert_with(|| k.add_driver(sig.net));
+                        let drv = *fx
+                            .drv
+                            .entry(sig.net)
+                            .or_insert_with(|| k.add_driver(sig.net));
                         k.drivers[drv as usize].mask.fill(true);
-                        fx.call(rt::rt_assign as *const () as usize, &[V::K(drv as i64), V::K(0), v, V::K(w as i64), V::K(0), V::K(0)]);
+                        fx.call(
+                            rt::rt_vl_set as *const () as usize,
+                            &[V::K(drv as i64), V::K(0), v, V::K(w as i64)],
+                        );
                         let reads = std::mem::take(&mut fx.reads);
                         fx.wait(Some(reads), None, V::K(-1))
                     });
+                    cx.k.procs.last_mut().unwrap().first = true;
                     cx.path = saved;
                     done?;
                     sig

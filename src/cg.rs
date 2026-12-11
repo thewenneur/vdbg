@@ -673,6 +673,8 @@ fn instance(
     path: String,
     mut generics: HashMap<String, Obj>,
     mut ports: HashMap<String, Obj>,
+    // The ports that an instantiation in Verilog connects: net, offset and bytes of each wire.
+    mut wires: HashMap<String, (u32, u32, u32)>,
 ) -> R<()> {
     let saved = (
         cx.scope.clone(),
@@ -694,6 +696,30 @@ fn instance(
             for id in child(&decl, K::IDENT_LIST).iter().flat_map(idents) {
                 let key = identifier_key(id.text());
                 let d = fx.decl_at(&id)?;
+                if let Some((net, off, bytes)) = wires.remove(&key).filter(|_| is_port) {
+                    // A wire of Verilog is the port: it takes the range `bytes - 1 downto 0`
+                    // when the port has none.
+                    let ty = match ty.arr() {
+                        Some(a) if a.len == UNCONSTRAINED => Ty::Arr(Rc::new(Arr {
+                            base: a.base,
+                            elem: a.elem.clone(),
+                            left: bytes as i64 - 1,
+                            down: true,
+                            len: bytes / a.elem.size().max(1),
+                        })),
+                        _ => ty.clone(),
+                    };
+                    let logic =
+                        matches!(fx.cx.cls(&ty), Cls::Logic | Cls::LVec | Cls::Uns | Cls::Sgn);
+                    if !logic || ty.size() != bytes {
+                        let (path, bits) = (&fx.cx.path, ty.size());
+                        return fx.err(&decl, &format!("the port `{key}` in {path} is connected to {bytes} bits of Verilog: it must be std_logic based and of that size (it has {bits})"));
+                    }
+                    fx.cx
+                        .probe(format!("{}/{key}", fx.cx.path), net, off, &ty)?;
+                    fx.cx.define(d, Obj::Sig { net, off, ty }, false);
+                    continue;
+                }
                 let obj = match if is_port {
                     ports.remove(&key)
                 } else {
@@ -725,7 +751,12 @@ fn instance(
                 fx.cx.define(d, obj, false);
             }
         }
-        if let Some(name) = generics.keys().chain(ports.keys()).next() {
+        if let Some(name) = generics
+            .keys()
+            .chain(ports.keys())
+            .chain(wires.keys())
+            .next()
+        {
             return Err(format!(
                 "{}: entity has no generic or port `{name}`",
                 fx.cx.path
@@ -3567,7 +3598,7 @@ impl<'a> Fx<'_, 'a, '_> {
             }
         }
         let [generics, ports] = maps;
-        instance(self.cx, ent, arch, path, generics, ports)
+        instance(self.cx, ent, arch, path, generics, ports, HashMap::new())
     }
 
     /// A Verilog module instantiated from VHDL: generics are its parameters, and the signals
@@ -4609,6 +4640,7 @@ pub fn build(
         arch,
         format!("/{name}"),
         top_generics,
+        HashMap::new(),
         HashMap::new(),
     )?;
     finish(cx)

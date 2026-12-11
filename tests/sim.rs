@@ -243,6 +243,19 @@ fn verilog_include() {
     );
 }
 
+/// Names across the hierarchy (`dut.cnt`, `hier_tb.limit`): the same `$display` lines as
+/// Icarus Verilog 12.
+#[test]
+fn verilog_hierarchy() {
+    check_verilog("verilog_hier", "hier_tb", false);
+}
+
+/// A VHDL entity instantiated from a Verilog testbench; the values were checked by hand.
+#[test]
+fn vhdl_in_verilog() {
+    check_verilog("vhdl_in_verilog", "vhdl_in_verilog_tb", true);
+}
+
 /// A Verilog module instantiated from VHDL.
 #[test]
 fn mixed_language() {

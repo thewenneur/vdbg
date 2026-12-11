@@ -13,10 +13,14 @@ use super::*;
 /// Where each line of a text with its included files in place comes from: file and line.
 type Lines = Vec<(Rc<str>, u32)>;
 
+type Tree = Rc<std::cell::RefCell<HashMap<String, HashMap<String, Sym>>>>;
+
 #[derive(Default)]
 pub(super) struct State {
     /// Every module, by name, with the path of its file.
     pub modules: HashMap<String, (VNode, String, Rc<Lines>)>,
+    /// What each instance declares, by its path, for names like `tb.dut.ready`.
+    tree: Tree,
     /// What `vsim +name[=value]` gave, without the `+`.
     pub plusargs: Vec<String>,
     /// The driver that all procedural assignments to a net share: the last write wins.
@@ -69,6 +73,7 @@ struct Scope {
     ports: Vec<String>,
     file: String,
     lines: Rc<Lines>,
+    tree: Tree,
     path: String,
 }
 
@@ -364,6 +369,7 @@ fn kcall(sc: &Scope, at: &VNode, name: &str, decl: &VNode, args: &[i64]) -> R<i6
         ports: vec![],
         file: sc.file.clone(),
         lines: sc.lines.clone(),
+        tree: sc.tree.clone(),
         path: sc.path.clone(),
     };
     inner.syms.insert(name.to_string(), Sym::Param(0));
@@ -492,37 +498,48 @@ fn span(l: i64, r: i64) -> u32 {
     (l - r).unsigned_abs() as u32 + 1
 }
 
+/// What `scope.name` is, with `scope` an instance below this one, below one of those
+/// above it, or from the top: `dut.ready`, `tb.dut.core.ready`.
+/// shortcut: what is declared in the modules of Verilog, not in generate loops nor in VHDL.
+fn hierarchical(sc: &Scope, n: &VNode) -> Option<Sym> {
+    let text: String = n.text().to_string().split_whitespace().collect();
+    let (scope, name) = text.rsplit_once('.')?;
+    let scope = scope.replace('.', "/");
+    let tree = sc.tree.borrow();
+    let mut base = sc.path.as_str();
+    loop {
+        if let Some(found) = tree
+            .get(&format!("{base}/{scope}"))
+            .and_then(|s| s.get(name))
+        {
+            return Some(found.clone());
+        }
+        base = base.rsplit_once('/')?.0;
+    }
+}
+
 fn signal(sc: &Scope, n: &VNode) -> R<Sig> {
-    match sc.syms.get(n.text().to_string().trim()) {
-        Some(Sym::Sig(s)) => Ok(*s),
-        Some(Sym::Param(_)) => verr(
-            sc,
-            n,
-            &format!(
-                "`{}` is a parameter, not a signal",
-                n.text().to_string().trim()
-            ),
-        ),
+    let name = n.text().to_string().trim().to_string();
+    let found = match n.kind() {
+        VK::FIELD_EXPR => hierarchical(sc, n),
+        _ => sc.syms.get(&name).cloned(),
+    };
+    match found {
+        Some(Sym::Sig(s)) => Ok(s),
+        Some(Sym::Param(_)) => verr(sc, n, &format!("`{name}` is a parameter, not a signal")),
         Some(Sym::Sub(_)) => verr(
             sc,
             n,
-            &format!(
-                "`{}` is a task or a function, not a signal",
-                n.text().to_string().trim()
-            ),
+            &format!("`{name}` is a task or a function, not a signal"),
         ),
-        None => verr(
-            sc,
-            n,
-            &format!("`{}` is not declared", n.text().to_string().trim()),
-        ),
+        None => verr(sc, n, &format!("`{name}` is not declared")),
     }
 }
 
 /// The signal a name or select reads or writes, and the width of the selected part.
 fn shape(sc: &Scope, n: &VNode) -> R<(Sig, u32)> {
     match n.kind() {
-        VK::NAME_REF => signal(sc, n).map(|s| (s, s.w)),
+        VK::NAME_REF | VK::FIELD_EXPR => signal(sc, n).map(|s| (s, s.w)),
         VK::INDEX_EXPR => {
             let k = kids(n);
             let (s, _) = shape(sc, &k[0])?;
@@ -562,7 +579,7 @@ fn width(sc: &Scope, n: &VNode) -> R<(u32, bool)> {
         {
             Ok((64, false))
         }
-        VK::NAME_REF => match sc.syms.get(n.text().to_string().trim()) {
+        VK::NAME_REF | VK::FIELD_EXPR => match sc.syms.get(n.text().to_string().trim()) {
             Some(Sym::Param(_)) => Ok((32, true)),
             _ => {
                 let s = signal(sc, n)?;
@@ -663,7 +680,7 @@ impl Fx<'_, '_, '_> {
 
     /// Where a name or select is in its net.
     fn vsel(&mut self, sc: &Scope, n: &VNode) -> R<Sel> {
-        if n.kind() == VK::NAME_REF {
+        if matches!(n.kind(), VK::NAME_REF | VK::FIELD_EXPR) {
             let s = signal(sc, n)?;
             return Ok(Sel {
                 sig: s,
@@ -794,7 +811,7 @@ impl Fx<'_, '_, '_> {
                 );
                 Ok(self.vresize(dst, 64, w, false))
             }
-            VK::NAME_REF => match sc.syms.get(n.text().to_string().trim()) {
+            VK::NAME_REF | VK::FIELD_EXPR => match sc.syms.get(n.text().to_string().trim()) {
                 Some(Sym::Param(v)) => Ok(self.vconst(&bits_of(*v as i128, w))),
                 _ => {
                     let s = signal(sc, n)?;
@@ -1188,6 +1205,7 @@ impl Fx<'_, '_, '_> {
             ports: vec![],
             file: sc.file.clone(),
             lines: sc.lines.clone(),
+            tree: sc.tree.clone(),
             path: sc.path.clone(),
         };
         inner.syms.remove(name);
@@ -1431,6 +1449,7 @@ impl Fx<'_, '_, '_> {
                     ports: vec![],
                     file: sc.file.clone(),
                     lines: sc.lines.clone(),
+                    tree: sc.tree.clone(),
                     path: sc.path.clone(),
                 };
                 for d in &k {
@@ -1887,6 +1906,7 @@ pub(super) fn instance(
         ports: vec![],
         file,
         lines,
+        tree: cx.vl.tree.clone(),
         path,
     };
     for p in kid(&node, VK::PARAM_PORT_LIST)
@@ -1988,8 +2008,14 @@ pub(super) fn instance(
         sc.ports.push(name.clone());
         sc.syms.insert(name, Sym::Sig(sig));
     }
-    node.children()
-        .try_for_each(|i| item(cx, &mut sc, &i, params))
+    // Processes last: they may name what the instances below declare (`dut.ready`).
+    let process = |i: &VNode| matches!(i.kind(), VK::PROCEDURE | VK::CONTINUOUS_ASSIGN);
+    let (processes, others): (Vec<VNode>, Vec<VNode>) = node.children().partition(process);
+    for i in others.iter().chain(&processes) {
+        item(cx, &mut sc, i, params)?;
+    }
+    sc.tree.borrow_mut().insert(sc.path.clone(), sc.syms);
+    Ok(())
 }
 
 /// Declares parameters: `given` overrides those that are not local.
@@ -2061,6 +2087,7 @@ fn item(cx: &mut Cx, sc: &mut Scope, item: &VNode, params: &HashMap<String, i64>
                 ports: sc.ports.clone(),
                 file: sc.file.clone(),
                 lines: sc.lines.clone(),
+                tree: sc.tree.clone(),
                 path: String::new(),
             };
             let mut i = konst(sc, &init[1])?;
@@ -2180,7 +2207,12 @@ fn item(cx: &mut Cx, sc: &mut Scope, item: &VNode, params: &HashMap<String, i64>
             cx.path = saved;
             done?;
         }
-        VK::INSTANTIATION => instantiate(cx, sc, item)?,
+        VK::INSTANTIATION => {
+            // What is declared so far, for the instance to name it from below.
+            let seen = sc.syms.clone();
+            sc.tree.borrow_mut().insert(sc.path.clone(), seen);
+            instantiate(cx, sc, item)?
+        }
         other => return unsupported(sc, item, &format!("this module item ({other:?})")),
     }
     Ok(())
@@ -2250,11 +2282,18 @@ fn instantiate(cx: &mut Cx, sc: &Scope, n: &VNode) -> R<()> {
         .and_then(|c| ident(&c))
         .ok_or(())
         .or_else(|()| verr(sc, n, "an instantiation without a module name"))?;
-    if !cx.vl.modules.contains_key(&module) {
-        return verr(sc, n, &format!("no module `{module}`"));
-    }
+    // A module, or else an entity of VHDL: its name in lower case there.
+    let entity = match cx.vl.modules.contains_key(&module) {
+        true => None,
+        false => match cx.find_entity(&module.to_lowercase()) {
+            Some(entity) => Some(entity),
+            None => return verr(sc, n, &format!("no module or entity `{module}`")),
+        },
+    };
     // The parameters and the ports of the module, in order, for what is given by position.
-    let decl = cx.vl.modules[&module].0.clone();
+    // shortcut: an entity takes them by name only; read its interface for their order when needed.
+    let decl = cx.vl.modules.get(&module).map(|m| m.0.clone());
+    let decl = decl.unwrap_or_else(|| n.clone());
     let names = |n: &VNode| {
         n.children()
             .filter(|c| matches!(c.kind(), VK::DECLARATOR | VK::PORT))
@@ -2360,7 +2399,26 @@ fn instantiate(cx: &mut Cx, sc: &Scope, n: &VNode) -> R<()> {
             };
             conns.insert(port, sig);
         }
-        instance(cx, &module, format!("{}/{name}", sc.path), &params, &conns)?;
+        let path = format!("{}/{name}", sc.path);
+        let Some(entity) = entity else {
+            instance(cx, &module, path, &params, &conns)?;
+            continue;
+        };
+        let arch = cx.find_arch(entity, None)?;
+        let integer =
+            |(name, v): (&String, &i64)| (name.to_lowercase(), Obj::Const(*v, Ty::Int(0)));
+        let wire = |(name, s): (&String, &Sig)| (name.to_lowercase(), (s.net, s.off, s.w));
+        let (generics, wires) = (
+            params.iter().map(integer).collect(),
+            conns.iter().map(wire).collect(),
+        );
+        super::instance(cx, entity, arch, path, generics, HashMap::new(), wires).map_err(|e| {
+            format!(
+                "{e}\n  instantiated at {}({})",
+                place(sc, &inst).0,
+                place(sc, &inst).1
+            )
+        })?;
     }
     Ok(())
 }

@@ -50,6 +50,11 @@ the design.
   `after`, `transport` and several waveform elements; concurrent assertions.
 - `if`, `case`, `for` and `while` loops, `exit`, `next`, variables, `assert`,
   `report`, `std.env.finish` and `stop`.
+- User functions and procedures, in packages (with package bodies),
+  architectures and processes: overloading, default and named parameters,
+  unconstrained array parameters, signal and `inout` parameters, `wait` inside
+  procedures. A call in a constant or in a bound (`clog2(DEPTH) - 1 downto 0`)
+  is run at elaboration.
 - Types: enumerations, integers, `time`, one-dimensional arrays;
   `std_logic_1164` (resolution with several drivers, logical operators,
   `rising_edge`, `falling_edge`), `numeric_std` (`+ - * / rem mod`,
@@ -59,29 +64,33 @@ the design.
   string literals, `'event`, `'range`, `'length`, `'left`, `'right`, `'high`,
   `'low`, `'image`, `to_string`, `to_hstring`.
 
-`tests/features.vhd` exercises all of it. Its transcript is identical to
-GHDL 4.1's (same messages at the same simulation times); `cargo test` checks
-that it stays so.
+`tests/features.vhd` and `tests/subprograms.vhd` exercise all of it. Their
+transcripts are identical to GHDL 4.1's (same messages at the same simulation times); `cargo test` checks
+that they stay so.
 
 ## Not supported yet
 
 Anything else is refused with an error that names the construct and its line;
 nothing is silently ignored. The main gaps, in the order planned:
 
-1. User functions and procedures, records, arrays of arrays and
-   multi-dimensional arrays, `real`, access and file types, `textio`.
-2. Selected assignments, `block`, configurations, aliases, deferred constants,
-   package bodies, shared variables.
-3. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,
+1. Records, arrays of arrays and multi-dimensional arrays, `real`, access and
+   file types, `textio`.
+2. Recursive subprograms, user-defined operators, functions whose result
+   length differs from one `return` to another.
+3. Selected assignments, `block`, configurations, aliases, deferred constants,
+   shared variables.
+4. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,
    `std_logic_arith`, fixed and floating point).
-4. Verilog and SystemVerilog, and mixed-language designs.
-5. Tcl (`.do` scripts with variables or control flow), `force`, `examine`,
+5. Verilog and SystemVerilog, and mixed-language designs.
+6. Tcl (`.do` scripts with variables or control flow), `force`, `examine`,
    breakpoints, and the GUI.
 
 Known shortcuts are marked `shortcut:` in the code, each with the condition
 under which it must be replaced. The ones a user can meet:
 
 - `numeric_std` operands are limited to 127 bits.
+- A subprogram's body is compiled at each call, which is fast to run but
+  rules out recursion.
 - An inertial assignment rejects every pulse scheduled earlier on the same
   driver; the LRM keeps a pulse that ends in the new value.
 - A library stores source paths, and `vsim` re-analyzes them at start-up.

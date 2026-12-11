@@ -40,6 +40,10 @@ pub struct Net {
     pub waits: Vec<u32>,
     pub resolved: bool,
     dirty: bool,
+    /// The bytes that the current batch of transactions touches.
+    touched: (usize, usize),
+    /// The bytes where `prev` still differs from `cur` since the last event.
+    stale: (usize, usize),
 }
 
 pub struct Driver {
@@ -47,6 +51,10 @@ pub struct Driver {
     pub val: Vec<u8>,
     /// The bytes of the net this driver drives.
     pub mask: Vec<bool>,
+    /// The value after the transactions of the current batch; `val` takes it over the bytes they name.
+    next: Vec<u8>,
+    /// Whether the driver drives every byte of the net.
+    full: bool,
     pending: VecDeque<(u64, u32, Vec<u8>)>,
 }
 
@@ -65,6 +73,8 @@ pub struct Wait {
     pub proc: u32,
     /// `(net, byte offset, byte length)`.
     pub sens: Vec<(u32, u32, u32)>,
+    /// Entries of `sens` that wake the process on one edge only: net, offset, whether rising.
+    pub edges: Vec<(u32, u32, bool)>,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -89,7 +99,8 @@ pub struct Kernel {
     pub inits: Vec<usize>,
     pub enums: Vec<Vec<String>>,
     pub locs: Vec<String>,
-    delta_q: Vec<(u32, u32, Vec<u8>)>,
+    /// Transactions for the next delta cycle: driver, offset, length. The bytes are in the driver's `next`.
+    delta_q: Vec<(u32, u32, u32)>,
     timed: BinaryHeap<Reverse<(u64, u64, Ev)>>,
     seq: u64,
     runnable: Vec<u32>,
@@ -168,6 +179,8 @@ impl Kernel {
             waits: vec![],
             resolved,
             dirty: false,
+            touched: (0, 0),
+            stale: (0, 0),
         });
         self.nets.len() as u32 - 1
     }
@@ -178,6 +191,8 @@ impl Kernel {
             net,
             val: vec![0; len],
             mask: vec![false; len],
+            next: vec![0; len],
+            full: false,
             pending: VecDeque::new(),
         });
         self.nets[net as usize].drivers.push(self.drivers.len() as u32 - 1);
@@ -198,7 +213,7 @@ impl Kernel {
     }
 
     pub fn add_wait(&mut self, proc: u32) -> u32 {
-        self.waits.push(Wait { proc, sens: vec![] });
+        self.waits.push(Wait { proc, sens: vec![], edges: vec![] });
         self.waits.len() as u32 - 1
     }
 
@@ -318,6 +333,8 @@ impl Kernel {
             let n = &self.nets[d.net as usize];
             // SAFETY: as in `net_bytes`.
             d.val.copy_from_slice(unsafe { std::slice::from_raw_parts(n.cur, n.len) });
+            d.next.copy_from_slice(&d.val);
+            d.full = d.mask.iter().all(|&m| m);
         }
     }
 
@@ -352,10 +369,11 @@ impl Kernel {
             while self.timed.peek().is_some_and(|Reverse((t, _, _))| *t == self.now) {
                 match self.timed.pop().unwrap().0.2 {
                     Ev::Drv(d) => {
-                        let pending = &mut self.drivers[d as usize].pending;
-                        while pending.front().is_some_and(|p| p.0 <= self.now) {
+                        while self.drivers[d as usize].pending.front().is_some_and(|p| p.0 <= self.now) {
+                            let pending = &mut self.drivers[d as usize].pending;
                             let (_, off, bytes) = pending.pop_front().unwrap();
-                            updates.push((d, off, bytes));
+                            self.drivers[d as usize].next[off as usize..off as usize + bytes.len()].copy_from_slice(&bytes);
+                            updates.push((d, off, bytes.len() as u32));
                         }
                     }
                     Ev::Proc(p, token) => {
@@ -380,38 +398,55 @@ impl Kernel {
         }
     }
 
-    fn update(&mut self, updates: Vec<(u32, u32, Vec<u8>)>) {
+    /// Applies a batch of transactions, then wakes the processes that wait
+    /// on what changed. Only the bytes the batch touches are looked at: a
+    /// memory held in a signal costs what is written, not its size.
+    fn update(&mut self, updates: Vec<(u32, u32, u32)>) {
         let mut dirty = vec![];
-        for (d, off, bytes) in updates {
+        for (d, off, len) in updates {
             let drv = &mut self.drivers[d as usize];
-            drv.val[off as usize..off as usize + bytes.len()].copy_from_slice(&bytes);
+            let r = off as usize..(off + len) as usize;
+            drv.val[r.clone()].copy_from_slice(&drv.next[r.clone()]);
             let net = &mut self.nets[drv.net as usize];
             if !net.dirty {
                 net.dirty = true;
+                net.touched = (r.start, r.end);
                 dirty.push(drv.net as usize);
+            } else {
+                net.touched = (net.touched.0.min(r.start), net.touched.1.max(r.end));
             }
         }
         let mut new = vec![];
         for i in dirty {
             let (cur, prev) = self.net_bytes(i);
             let net = &self.nets[i];
+            let (lo, hi) = net.touched;
             new.clear();
-            new.extend_from_slice(cur);
-            for (b, out) in new.iter_mut().enumerate() {
-                let mut driven = net.drivers.iter().map(|&d| &self.drivers[d as usize]).filter(|d| d.mask[b]);
-                if let Some(first) = driven.next() {
-                    *out = first.val[b];
-                    if net.resolved {
-                        *out = driven.fold(*out, |acc, d| RESOLVE[acc as usize * 9 + d.val[b] as usize]);
+            new.extend_from_slice(&cur[lo..hi]);
+            match net.drivers.as_slice() {
+                [d] if self.drivers[*d as usize].full => new.copy_from_slice(&self.drivers[*d as usize].val[lo..hi]),
+                drivers => {
+                    for (b, out) in (lo..hi).zip(new.iter_mut()) {
+                        let mut driven = drivers.iter().map(|&d| &self.drivers[d as usize]).filter(|d| d.mask[b]);
+                        if let Some(first) = driven.next() {
+                            *out = first.val[b];
+                            if net.resolved {
+                                *out = driven.fold(*out, |acc, d| RESOLVE[acc as usize * 9 + d.val[b] as usize]);
+                            }
+                        }
                     }
                 }
             }
             self.nets[i].dirty = false;
-            if new[..] == cur[..] {
+            if new[..] == cur[lo..hi] {
                 continue;
             }
-            prev.copy_from_slice(cur);
-            cur.copy_from_slice(&new);
+            // `prev` equals `cur` except where the last event changed it: bring that part up to date first.
+            let (slo, shi) = self.nets[i].stale;
+            prev[slo..shi].copy_from_slice(&cur[slo..shi]);
+            prev[lo..hi].copy_from_slice(&cur[lo..hi]);
+            cur[lo..hi].copy_from_slice(&new);
+            self.nets[i].stale = (lo, hi);
             self.nets[i].stamp = self.cycle;
             self.dump(i, false);
             for &w in &self.nets[i].waits {
@@ -419,7 +454,13 @@ impl Kernel {
                 let proc = &mut self.procs[wait.proc as usize];
                 let changed = |&(n, off, len): &(u32, u32, u32)| {
                     let r = off as usize..(off + len) as usize;
-                    n as usize == i && cur[r.clone()] != prev[r]
+                    if n as usize != i || r.start >= hi || lo >= r.end || cur[r.clone()] == prev[r] {
+                        return false;
+                    }
+                    match wait.edges.iter().find(|e| len == 1 && e.0 == n && e.1 == off) {
+                        Some(&(_, _, rising)) => x01(cur[off as usize]) == rising as u8 && x01(prev[off as usize]) == !rising as u8,
+                        None => true,
+                    }
                 };
                 if proc.waiting == w && !proc.queued && wait.sens.iter().any(changed) {
                     proc.queued = true;
@@ -522,11 +563,19 @@ pub extern "C" fn rt_assign(drv: i64, off: i64, src: i64, len: i64, delay: i64, 
         d.pending.retain(|p| !overlaps(p) || (flags & 1 != 0 && p.0 < at));
     }
     // SAFETY: compiled code passes a buffer of `len` bytes.
-    let value = unsafe { bytes(src, len) }.to_vec();
+    let value = unsafe { bytes(src, len) };
+    let r = off as usize..(off + len) as usize;
+    if delay <= 0 && d.pending.is_empty() && d.val[r.clone()] == *value && d.next[r] == *value {
+        // The driver already has this value and nothing is on its way: no event can come of it.
+        // shortcut: the delta cycle such a transaction would cause alone is skipped, so iteration
+        // counts can be lower than ModelSim's; schedule an empty delta here if a script depends on them.
+        return 0;
+    }
     if delay <= 0 {
-        k.delta_q.push((drv as u32, off as u32, value));
+        d.next[off as usize..(off + len) as usize].copy_from_slice(value);
+        k.delta_q.push((drv as u32, off as u32, len as u32));
     } else {
-        d.pending.push_back((at, off as u32, value));
+        d.pending.push_back((at, off as u32, value.to_vec()));
         k.seq += 1;
         k.timed.push(Reverse((at, k.seq, Ev::Drv(drv as u32))));
     }
@@ -562,16 +611,20 @@ pub extern "C" fn rt_event(net: i64, off: i64, len: i64) -> i64 {
     (k.nets[net as usize].stamp == k.cycle && cur[r.clone()] != prev[r]) as i64
 }
 
+/// A std_ulogic as 0, 1, or 2 for the other values.
+fn x01(b: u8) -> u8 {
+    match b {
+        2 | 6 => 0,
+        3 | 7 => 1,
+        _ => 2,
+    }
+}
+
 /// `rising_edge` (`rising` 1) or `falling_edge` (0) of a std_ulogic.
 pub extern "C" fn rt_edge(net: i64, off: i64, rising: i64) -> i64 {
     let k = k();
     let (cur, prev) = k.net_bytes(net as usize);
-    let x01 = |b: u8| match b {
-        2 | 6 => 0,
-        3 | 7 => 1,
-        _ => 2,
-    };
-    let (new, old) = (x01(cur[off as usize]), x01(prev[off as usize]));
+    let (new, old) = (x01(cur[off as usize]) as i64, x01(prev[off as usize]) as i64);
     (k.nets[net as usize].stamp == k.cycle && new == rising && old == 1 - rising) as i64
 }
 

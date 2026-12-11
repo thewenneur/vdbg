@@ -23,7 +23,7 @@ fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().collect();
     let invoked = Path::new(&args.remove(0)).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let command = match invoked.as_str() {
-        "vlib" | "vmap" | "vcom" | "vsim" | "vdel" => invoked,
+        "vlib" | "vmap" | "vcom" | "vlog" | "vsim" | "vdel" => invoked,
         _ if !args.is_empty() => args.remove(0),
         _ => String::new(),
     };
@@ -31,11 +31,12 @@ fn main() -> ExitCode {
         "vlib" => vlib(&args),
         "vmap" => vmap(&args),
         "vcom" => vcom(&args),
+        "vlog" => vlog(&args),
         "vsim" => vsim(&args),
         "run" => run_project(&args),
         "vdel" => vdel(&args),
         "clean" => clean(libraries().into_iter().map(|(_, dir)| dir)),
-        _ => Err("usage: vdbg <run|vlib|vmap|vcom|vsim|vdel|clean> [arguments]".into()),
+        _ => Err("usage: vdbg <run|vlib|vmap|vcom|vlog|vsim|vdel|clean> [arguments]".into()),
     };
     match result {
         Ok(code) => code,
@@ -68,13 +69,62 @@ fn library_dir(name: &str) -> PathBuf {
     libraries().into_iter().find(|(n, _)| *n == name).map_or(PathBuf::from(name), |(_, p)| p)
 }
 
-fn sources(dir: &Path) -> Vec<(Standard, PathBuf)> {
+/// The sources of a library: the VHDL standard of each, or `verilog`, and its path.
+fn source_lines(dir: &Path) -> Vec<(String, PathBuf)> {
     let text = std::fs::read_to_string(dir.join(SOURCES)).unwrap_or_default();
-    let parse_line = |l: &str| {
-        let (std, path) = l.split_once('\t')?;
-        Some((Standard::ALL.into_iter().find(|s| s.as_str() == std)?, PathBuf::from(path)))
-    };
-    text.lines().filter_map(parse_line).collect()
+    text.lines().filter_map(|l| l.split_once('\t')).map(|(tag, path)| (tag.to_string(), PathBuf::from(path))).collect()
+}
+
+fn sources(dir: &Path) -> Vec<(Standard, PathBuf)> {
+    let vhdl = |(tag, path): (String, PathBuf)| Some((Standard::ALL.into_iter().find(|s| s.as_str() == tag)?, path));
+    source_lines(dir).into_iter().filter_map(vhdl).collect()
+}
+
+/// Adds `files` to the sources of a library, in place of their previous compilation.
+fn record(lib: &str, tag: &str, files: Vec<PathBuf>) -> Result<(), String> {
+    let dir = library_dir(lib);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create library `{lib}`: {e}"))?;
+    let mut list = source_lines(&dir);
+    list.retain(|(_, p)| !files.contains(p));
+    list.extend(files.into_iter().map(|p| (tag.to_string(), p)));
+    let text: String = list.iter().map(|(t, p)| format!("{t}\t{}\n", p.display())).collect();
+    std::fs::write(dir.join(SOURCES), text).map_err(|e| format!("cannot write library `{lib}`: {e}"))
+}
+
+/// `vlog [-work <library>] <file>...`: checks Verilog files and adds them to a library.
+fn vlog(args: &[String]) -> Result<ExitCode, String> {
+    let (mut lib, mut files) = ("work".to_string(), vec![]);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-work" => lib = it.next().ok_or("vlog: -work needs a library")?.to_ascii_lowercase(),
+            a if a.starts_with('-') || a.starts_with('+') => {}
+            path => files.push(std::fs::canonicalize(path).map_err(|e| format!("vlog: cannot open `{path}`: {e}"))?),
+        }
+    }
+    if files.is_empty() {
+        return Err("usage: vlog [-work <library>] <file>...".into());
+    }
+    let mut errors = 0;
+    for path in &files {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("vlog: cannot read `{}`: {e}", path.display()))?;
+        let standard = vfl_verilog_syntax::default_standard_for_extension(path.extension().and_then(|e| e.to_str()).unwrap_or("v")).unwrap_or_default();
+        let parsed = vfl_verilog_syntax::parse(&text, standard);
+        let lines = vfl_syntax::LineIndex::new(&text);
+        for e in parsed.errors() {
+            println!("** Error: {}({}): {}", path.display(), lines.line(e.range.start()) + 1, e.message);
+            errors += 1;
+        }
+        for m in vfl_verilog_syntax::summary::modules_of(&parsed) {
+            println!("-- Compiling module {}", m.name);
+        }
+    }
+    if errors > 0 {
+        println!("** Error: vlog failed with {errors} error(s).");
+        return Ok(ExitCode::from(2));
+    }
+    record(&lib, "verilog", files)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn vlib(args: &[String]) -> Result<ExitCode, String> {
@@ -195,8 +245,6 @@ fn vcom(args: &[String]) -> Result<ExitCode, String> {
     if files.is_empty() {
         return Err("usage: vcom [-work <library>] [-93|-2008|-2019] <file>...".into());
     }
-    let dir = library_dir(&lib);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("vcom: cannot create library `{lib}`: {e}"))?;
     let new: Vec<_> = files.iter().map(|p| (lib.clone(), std, p.clone())).collect();
     let (analysis, errors) = analyze(&library_files(&new), |p| files.iter().any(|f| f == p))?;
     for unit in analysis.units() {
@@ -208,11 +256,7 @@ fn vcom(args: &[String]) -> Result<ExitCode, String> {
         println!("** Error: vcom failed with {errors} error(s).");
         return Ok(ExitCode::from(2));
     }
-    let mut list = sources(&dir);
-    list.retain(|(_, p)| !files.contains(p));
-    list.extend(files.into_iter().map(|p| (std, p)));
-    let text: String = list.iter().map(|(s, p)| format!("{}\t{}\n", s.as_str(), p.display())).collect();
-    std::fs::write(dir.join(SOURCES), text).map_err(|e| format!("vcom: cannot write library `{lib}`: {e}"))?;
+    record(&lib, std.as_str(), files)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -256,7 +300,9 @@ fn vsim(args: &[String]) -> Result<ExitCode, String> {
     if !console {
         println!("# The graphical interface is not available yet: running as with -c.");
     }
-    simulate(&library_files(&[]), &top, &generics, &script)
+    let is_verilog = |(tag, path): (String, PathBuf)| (tag == "verilog").then_some(path);
+    let verilog: Vec<PathBuf> = libraries().iter().flat_map(|(_, dir)| source_lines(dir)).filter_map(is_verilog).collect();
+    simulate(&library_files(&[]), &verilog, &top, &generics, &script)
 }
 
 /// `vdbg run <top>`: simulates a top of the vfl project around the current directory. vfl finds
@@ -294,22 +340,20 @@ fn run_project(args: &[String]) -> Result<ExitCode, String> {
     // the entities that components bind to by default; propose that to vfl when projects get large.
     let order = vfl_project::compile_order(&project, None).map_err(|e| format!("run: {e}"))?;
     let (vhdl, verilog): (Vec<_>, Vec<_>) = order.steps.into_iter().partition(|s| s.language == vfl_project::Language::Vhdl);
-    if !verilog.is_empty() {
-        println!("# ** Warning: {} Verilog files left out: Verilog is not supported yet.", verilog.len());
-    }
+    let verilog: Vec<PathBuf> = verilog.into_iter().map(|s| s.path).collect();
     let standard = project.config.standard();
     let files: Vec<_> = vhdl.into_iter().map(|s| (s.library.to_ascii_lowercase(), standard, s.path)).collect();
     println!("# vdbg run {}: {} files of the project at {}", args.join(" "), files.len(), project.root.dir.display());
-    simulate(&files, top.rsplit('.').next().unwrap_or(&top), &generics, &script)
+    simulate(&files, &verilog, top.rsplit('.').next().unwrap_or(&top), &generics, &script)
 }
 
 /// Elaborates `top` from `files` and runs the commands of `script`, then those of the standard input.
-fn simulate(files: &[(String, Standard, PathBuf)], top: &str, generics: &[(String, String)], script: &[String]) -> Result<ExitCode, String> {
+fn simulate(files: &[(String, Standard, PathBuf)], verilog: &[PathBuf], top: &str, generics: &[(String, String)], script: &[String]) -> Result<ExitCode, String> {
     let (analysis, errors) = analyze(files, |_| true)?;
     if errors > 0 {
         return Err("vsim: the design has errors".into());
     }
-    let mut design = cg::build(&analysis, top, generics).map_err(|e| format!("(vsim) {e}"))?;
+    let mut design = cg::build(&analysis, verilog, top, generics).map_err(|e| format!("(vsim) {e}"))?;
     let k = &mut design.k;
     println!("# Loading {top}");
 

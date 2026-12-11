@@ -25,6 +25,8 @@ use vfl_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken, identifier_key};
 
 use crate::rt::{self, Kernel, Kind, NONE};
 
+mod vl;
+
 pub type R<T> = Result<T, String>;
 
 const UNCONSTRAINED: u32 = u32::MAX;
@@ -209,6 +211,7 @@ struct Cx<'a> {
     probe: Option<(HashSet<DeclId>, bool)>,
     /// String parameters given a text of run-time length: the actual, written out where the parameter is.
     texts: HashMap<DeclId, (FileId, SyntaxNode)>,
+    vl: vl::State,
     boolean: DeclId,
     string: DeclId,
     character: DeclId,
@@ -2542,7 +2545,13 @@ impl<'a> Fx<'_, 'a, '_> {
             Some((_, decl)) if decl.kind == DeclKind::Component => self.cx.find_entity(&decl.name),
             _ => None,
         };
-        let Some(ent) = ent else { return self.err(n, &format!("no entity found for `{}`", unit.text())) };
+        let Some(ent) = ent else {
+            // Not VHDL: a Verilog module of that name, whatever its case.
+            let wanted = last_ident(&unit).map(|t| identifier_key(t.text())).unwrap_or_default();
+            let module = self.cx.vl.modules.keys().find(|m| m.to_lowercase() == wanted).cloned();
+            let Some(module) = module else { return self.err(n, &format!("no entity found for `{}`", unit.text())) };
+            return self.instantiate_verilog(n, name, &module);
+        };
         let arch = self.cx.find_arch(ent, arch.as_deref())?;
         let entity = self.cx.unit_node(ent)?;
         let formals = |clause: K| -> Vec<String> {
@@ -2613,6 +2622,38 @@ impl<'a> Fx<'_, 'a, '_> {
         }
         let [generics, ports] = maps;
         instance(self.cx, ent, arch, path, generics, ports)
+    }
+
+    /// A Verilog module instantiated from VHDL: generics are its parameters, and the signals
+    /// of the port map are its ports.
+    fn instantiate_verilog(&mut self, n: &SyntaxNode, name: &str, module: &str) -> R<()> {
+        let (mut params, mut conns) = (HashMap::new(), HashMap::new());
+        for aspect in [K::GENERIC_MAP_ASPECT, K::PORT_MAP_ASPECT] {
+            for el in child(n, aspect).and_then(|a| child(&a, K::ASSOCIATION_LIST)).into_iter().flat_map(|l| l.children()) {
+                let formal = el.children().next().filter(|f| f.kind() == K::NAME && has(&el, K::ARROW));
+                // shortcut: by name only, as the order of a module's ports is not looked up; add when needed.
+                let Some(formal) = formal else { return self.unsupported(&el, "an association by position with a Verilog module") };
+                let formal = identifier_key(&formal.text().to_string());
+                if has(&el, K::OPEN_KW) {
+                    continue;
+                }
+                let Some(actual) = el.children().last() else { return self.err(&el, "association without an actual") };
+                if aspect == K::GENERIC_MAP_ASPECT {
+                    params.insert(formal, self.kint(&actual)?);
+                    continue;
+                }
+                let is_signal = matches!(actual.kind(), K::NAME | K::SELECTED_NAME | K::CALL_EXPR);
+                // shortcut: a signal or a part of one; give expressions a net of their own as for entities when needed.
+                let (p, net) = if is_signal { self.signal(&actual)? } else { return self.unsupported(&actual, "an expression connected to a Verilog port") };
+                let V::K(off) = p.noff else { return self.unsupported(&actual, "a port actual indexed by a signal") };
+                if !matches!(self.cx.cls(&p.ty), Cls::Logic | Cls::LVec | Cls::Uns | Cls::Sgn) {
+                    return self.unsupported(&actual, "connecting a Verilog port to a signal that is not std_logic based");
+                }
+                conns.insert(formal, vl::Sig::port(net, off as u32, p.ty.size()));
+            }
+        }
+        let path = format!("{}/{name}", self.cx.path);
+        vl::instance(self.cx, module, path, &params, &conns).map_err(|e| format!("{e}\n  instantiated at {}", self.loc_text(n)))
     }
 
     /// The clock edge a process waits for, when running it at any other event of
@@ -3242,7 +3283,7 @@ fn bit_string(text: &str) -> Option<Vec<char>> {
 }
 
 /// Elaborates and compiles `top` (`[lib.]entity[(arch)]`).
-pub fn build(an: &Analysis, top: &str, generics: &[(String, String)]) -> R<Design> {
+pub fn build(an: &Analysis, verilog: &[std::path::PathBuf], top: &str, generics: &[(String, String)]) -> R<Design> {
     let mut flags = settings::builder();
     flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
     // The verifier checks the code this file builds: worth its time in debug builds only.
@@ -3281,6 +3322,7 @@ pub fn build(an: &Analysis, top: &str, generics: &[(String, String)]) -> R<Desig
         enum_tables: HashMap::new(),
         globals: HashMap::new(),
         texts: HashMap::new(),
+        vl: vl::State::default(),
         vars: HashSet::new(),
         probe: None,
         boolean: standard("boolean")?,
@@ -3288,6 +3330,17 @@ pub fn build(an: &Analysis, top: &str, generics: &[(String, String)]) -> R<Desig
         character: standard("character")?,
     };
 
+    for path in verilog {
+        vl::load(&mut cx, path)?;
+    }
+    if cx.vl.modules.contains_key(top) {
+        let mut params = HashMap::new();
+        for (key, value) in generics {
+            params.insert(key.clone(), value.parse().map_err(|_| format!("parameter {key}={value}: only integer values are supported yet"))?);
+        }
+        vl::instance(&mut cx, top, format!("/{top}"), &params, &HashMap::new())?;
+        return finish(cx);
+    }
     let (name, arch) = match top.split_once('(') {
         Some((n, a)) => (n, Some(identifier_key(a.trim_end_matches(')')))),
         None => (top, None),
@@ -3305,7 +3358,11 @@ pub fn build(an: &Analysis, top: &str, generics: &[(String, String)]) -> R<Desig
         top_generics.insert(identifier_key(key), obj);
     }
     instance(&mut cx, ent, arch, format!("/{name}"), top_generics, HashMap::new())?;
+    finish(cx)
+}
 
+/// Links the compiled code to the processes it belongs to.
+fn finish(mut cx: Cx) -> R<Design> {
     cx.module.finalize_definitions().map_err(|e| e.to_string())?;
     for (id, proc) in &cx.funcs {
         let f = cx.module.get_finalized_function(*id) as usize;

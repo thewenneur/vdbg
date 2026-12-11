@@ -1,0 +1,13 @@
+# vsim -c -do run -all; quit mix_tb
+# Loading mix_tb
+# ** Note: sum = 5 odd = '1'
+#    Time: 16 ns  Iteration: 0  Process: /mix_tb/line__21 File: <tests>/mixed_lang.vhd(29)
+# ** Note: sum = 10 odd = '0'
+#    Time: 26 ns  Iteration: 0  Process: /mix_tb/line__21 File: <tests>/mixed_lang.vhd(29)
+# ** Note: sum = 15 odd = '1'
+#    Time: 36 ns  Iteration: 0  Process: /mix_tb/line__21 File: <tests>/mixed_lang.vhd(29)
+# ** Note: sum = 20 odd = '0'
+#    Time: 46 ns  Iteration: 0  Process: /mix_tb/line__21 File: <tests>/mixed_lang.vhd(29)
+# ** Note: finish called
+#    Time: 46 ns  Process: /mix_tb/line__21
+# End time: 46 ns  Errors: 0

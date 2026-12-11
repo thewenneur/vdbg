@@ -10,6 +10,7 @@ repository = "https://github.com/thewenneur/vdbg"
 [dependencies]
 vfl-syntax = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "842f62ee38fe5cb844e653c2a73917f28b091847" }
 vfl-sema = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "842f62ee38fe5cb844e653c2a73917f28b091847" }
+vfl-verilog-syntax = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "842f62ee38fe5cb844e653c2a73917f28b091847" }
 vfl-project = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "842f62ee38fe5cb844e653c2a73917f28b091847" }
 cranelift-codegen = "0.131"
 cranelift-frontend = "0.131"

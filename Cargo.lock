@@ -720,6 +720,7 @@ dependencies = [
  "vfl-project",
  "vfl-sema",
  "vfl-syntax",
+ "vfl-verilog-syntax",
 ]
 
 [[package]]

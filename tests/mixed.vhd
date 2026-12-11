@@ -90,6 +90,14 @@ architecture sim of mixed_tb is
   signal flags : std_ulogic_vector(2 downto 0) := "000";
   signal as_bit : bit;
   signal rst : std_ulogic := '1';
+  -- A result whose length depends on the value.
+  function describe(n : integer) return string is
+  begin
+    if n = 0 then
+      return "zero";
+    end if;
+    return "n=" & integer'image(n);
+  end function;
   signal ticks : unsigned(3 downto 0) := "1010";
 begin
   clk <= not clk after 5 ns;
@@ -133,6 +141,7 @@ begin
     variable period : time;
   begin
     report "count starts at " & integer'image(count) & ", mask " & to_hstring(mask(16)) & " " & to_hstring(mask(0));
+    report describe(0) & ", " & string'(describe(count + 1)) & ".";
     report pick(en_c(0), "first", "second one") & " / " & pick(en_c(1), "first", "second one");
     wait until rising_edge(clk);
     wait until rising_edge(clk);

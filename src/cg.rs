@@ -225,6 +225,8 @@ struct Frame {
     ret: Option<Ty>,
     /// Where `return` stores the result, once its type is known.
     result: Option<(usize, Ty)>,
+    /// `return` appends its string to the message buffer instead: the length is free.
+    text: bool,
 }
 
 struct Fx<'c, 'a, 'b> {
@@ -239,6 +241,8 @@ struct Fx<'c, 'a, 'b> {
     /// The statement being compiled, for run-time error messages.
     loc: i64,
     frames: Vec<Frame>,
+    /// The call whose string result goes to the message buffer.
+    text_call: Option<vfl_syntax::TextRange>,
 }
 
 fn tokens(n: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> + use<> {
@@ -486,7 +490,7 @@ fn function<T>(cx: &mut Cx, proc: u32, body: impl FnOnce(&mut Fx) -> R<(T, bool)
     let entry = b.create_block();
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
-    let mut fx = Fx { cx, b, proc, reads: vec![], drv: HashMap::new(), resumes: vec![], loops: vec![], loc: 0, frames: vec![] };
+    let mut fx = Fx { cx, b, proc, reads: vec![], drv: HashMap::new(), resumes: vec![], loops: vec![], loc: 0, frames: vec![], text_call: None };
     let (out, keep) = body(&mut fx)?;
     fx.b.seal_all_blocks();
     fx.b.finalize();
@@ -1965,7 +1969,8 @@ impl<'a> Fx<'_, 'a, '_> {
             None => None,
         };
         let exit = self.b.create_block();
-        self.frames.push(Frame { file, body: body.text_range(), exit, ret, result: None });
+        let text = self.text_call.take_if(|r| *r == n.text_range()).is_some();
+        self.frames.push(Frame { file, body: body.text_range(), exit, ret, result: None, text });
         let (loops, loc) = (std::mem::take(&mut self.loops), self.loc);
         let compiled = self.in_file(file, |fx| {
             let mut statements = false;
@@ -1985,6 +1990,10 @@ impl<'a> Fx<'_, 'a, '_> {
         self.jump_to_new(exit);
         if spec.kind() != K::FUNCTION_SPEC {
             return Ok(None);
+        }
+        if frame.text {
+            // The result is in the message buffer; this value is never looked at.
+            return Ok(Some((Ty::Int(0), V::K(0))));
         }
         let Some((addr, ty)) = frame.result else { return self.err(n, "the function has no return statement with a value") };
         let v = if ty.composite() { V::K(addr as i64) } else { self.load_at(V::K(addr as i64), &ty) };
@@ -2054,6 +2063,17 @@ impl<'a> Fx<'_, 'a, '_> {
             self.call(rt::rt_msg_line as *const () as usize, &[l.addr]);
             return Ok(());
         }
+        if n.kind() == K::QUALIFIED_EXPR && n.children().count() == 2 {
+            return self.msg(&n.children().last().unwrap());
+        }
+        if self.string_fn(n) {
+            // shortcut: the function writes its result straight into the message, whatever its
+            // length; a report inside such a function would mix with it. Needs dynamic strings.
+            self.text_call = Some(n.text_range());
+            let done = self.expr(n, None);
+            self.text_call = None;
+            return done.map(|_| ());
+        }
         let (ty, v) = self.expr(n, None)?;
         match (self.cx.cls(&ty), &ty) {
             (Cls::Str, _) => self.call(rt::rt_msg_str as *const () as usize, &[v, V::K(ty.size() as i64)]),
@@ -2064,6 +2084,19 @@ impl<'a> Fx<'_, 'a, '_> {
             _ => return self.err(n, "expected a string"),
         };
         Ok(())
+    }
+
+    /// Whether `n` calls a user function declared to return `string`.
+    fn string_fn(&self, n: &SyntaxNode) -> bool {
+        let head = if n.kind() == K::CALL_EXPR { n.children().next() } else { Some(n.clone()) };
+        let named = head.filter(|h| matches!(n.kind(), K::CALL_EXPR | K::NAME) && matches!(h.kind(), K::NAME | K::SELECTED_NAME));
+        let ids = named.as_ref().and_then(last_ident).map(|t| self.targets(&t)).unwrap_or_default();
+        !ids.is_empty()
+            && ids.iter().all(|d| {
+                let user = self.cx.an.decl(*d).is_some_and(|x| x.kind == DeclKind::Function) && self.cx.std_name(*d).is_none();
+                let mark = self.body_of(*d).ok().filter(|_| user).and_then(|(_, body)| after(&body.children().next()?, K::RETURN_KW));
+                mark.is_some_and(|m| identifier_key(&m.text().to_string()) == "string")
+            })
     }
 
     // std.textio.
@@ -2085,6 +2118,9 @@ impl<'a> Fx<'_, 'a, '_> {
     fn text(&mut self, n: &SyntaxNode, hex: bool) -> R<()> {
         // A bare character literal is a character.
         let character = Ty::Enum(self.cx.character);
+        if self.string_fn(n) || n.kind() == K::QUALIFIED_EXPR && n.children().next().is_some_and(|m| identifier_key(&m.text().to_string()) == "string") {
+            return self.msg(n);
+        }
         let (ty, v) = self.expr(n, needs_ctx(n).then_some(&character))?;
         let len = V::K(ty.size() as i64);
         match (self.cx.cls(&ty), &ty) {
@@ -2956,7 +2992,9 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             K::RETURN_STMT => {
                 let Some(i) = self.frames.len().checked_sub(1) else { return self.err(n, "return outside of a subprogram") };
-                if let Some(value) = parts(n).next() {
+                if let Some(value) = parts(n).next().filter(|_| self.frames[i].text) {
+                    self.msg(&value)?;
+                } else if let Some(value) = parts(n).next() {
                     let want = self.frames[i].result.as_ref().map(|r| r.1.clone()).or(self.frames[i].ret.clone());
                     let (t, v) = self.expr(&value, want.as_ref())?;
                     let (addr, ty) = match self.frames[i].result.clone() {

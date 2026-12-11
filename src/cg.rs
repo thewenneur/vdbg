@@ -207,6 +207,8 @@ struct Cx<'a> {
     /// While code that must run at elaboration is compiled: what it declares itself, and
     /// whether it read something whose value is only known when the simulation runs.
     probe: Option<(HashSet<DeclId>, bool)>,
+    /// String parameters given a text of run-time length: the actual, written out where the parameter is.
+    texts: HashMap<DeclId, (FileId, SyntaxNode)>,
     boolean: DeclId,
     string: DeclId,
     character: DeclId,
@@ -1003,6 +1005,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         obj
                     }
                     None if self.cx.std_name(d) == Some("output") => Obj::Const(-1, Ty::File),
+                    None if self.cx.texts.contains_key(&d) => return self.unsupported(n, &format!("the string `{}`, whose length is only known at run time, outside of a message", n.text())),
                     None => return self.unsupported(n, &format!("`{}` ({})", n.text(), decl.kind.describe())),
                 };
                 let run_time = matches!(obj, Obj::Sig { .. } | Obj::At(..)) || matches!(obj, Obj::Mem(..)) && self.cx.vars.contains(&d);
@@ -1876,6 +1879,10 @@ impl<'a> Fx<'_, 'a, '_> {
                 let mut ok = true;
                 for (a, fty) in actuals.iter().zip(types) {
                     if let Some(a) = a.as_ref().filter(|a| !needs_ctx(a)) {
+                        if self.dynamic_text(a) {
+                            ok &= self.cx.cls(fty) == Cls::Str;
+                            continue;
+                        }
                         let aty = scratch(self.cx, |fx| Ok((fx.expr(a, None)?.0, false)))?;
                         ok &= self.compatible(fty, &aty);
                     }
@@ -1931,6 +1938,14 @@ impl<'a> Fx<'_, 'a, '_> {
                     // procedure; copy in and out when a procedure that waits takes an indexed variable.
                     Obj::At(p.addr, fits(self, &a, &p.ty)?)
                 }
+                // Only when the actual cannot be computed as a string of a known length.
+                Some(a) if self.cx.cls(fty) == Cls::Str && !fty.constrained() && self.dynamic_text(&a) && scratch(self.cx, |fx| Ok((fx.expr(&a, None)?.0, false))).is_err() => {
+                    // shortcut: the text is built where the parameter is used, and only a message or a
+                    // `write` can use it; a variable changed in between shows its new value. Needs dynamic strings.
+                    let d = self.in_file(file, |fx| fx.decl_at(id))?;
+                    self.cx.texts.insert(d, (self.cx.file, a));
+                    continue;
+                }
                 Some(a) => {
                     let (t, v) = self.expr(&a, Some(fty))?;
                     let ty = fits(self, &a, &t)?;
@@ -1960,6 +1975,7 @@ impl<'a> Fx<'_, 'a, '_> {
             bound.push((self.in_file(file, |fx| fx.decl_at(id))?, obj, variable));
         }
         for (d, obj, variable) in bound {
+            self.cx.texts.remove(&d);
             self.cx.define(d, obj, variable);
         }
 
@@ -2012,6 +2028,9 @@ impl<'a> Fx<'_, 'a, '_> {
 
     /// Appends the text of a report message to the kernel's message buffer.
     fn msg(&mut self, n: &SyntaxNode) -> R<()> {
+        if let Some((file, actual)) = self.text_param(n) {
+            return self.in_file(file, |fx| fx.msg(&actual));
+        }
         match n.kind() {
             K::PAREN_EXPR => return self.msg(&n.children().next().ok_or("internal: empty parentheses")?),
             K::BINARY_EXPR if has(n, K::AMP) => {
@@ -2086,6 +2105,24 @@ impl<'a> Fx<'_, 'a, '_> {
         Ok(())
     }
 
+    /// The text a string parameter stands for, when its length is only known at run time.
+    fn text_param(&self, n: &SyntaxNode) -> Option<(FileId, SyntaxNode)> {
+        self.target(n).filter(|_| n.kind() == K::NAME).and_then(|(d, _)| self.cx.texts.get(&d).cloned())
+    }
+
+    /// Whether the length of the string `n` is only known when the simulation runs.
+    fn dynamic_text(&self, n: &SyntaxNode) -> bool {
+        n.descendants().any(|d| {
+            let head = d.children().next().filter(|_| d.kind() == K::CALL_EXPR);
+            let name = last_ident(head.as_ref().unwrap_or(&d)).map(|t| identifier_key(t.text())).unwrap_or_default();
+            (d.kind() == K::ATTRIBUTE_NAME && name == "image")
+                || (head.is_some() && matches!(name.as_str(), "to_string" | "to_hstring"))
+                || (d.kind() == K::SELECTED_NAME && has(&d, K::ALL_KW))
+                || self.text_param(&d).is_some()
+                || self.string_fn(&d)
+        })
+    }
+
     /// Whether `n` calls a user function declared to return `string`.
     fn string_fn(&self, n: &SyntaxNode) -> bool {
         let head = if n.kind() == K::CALL_EXPR { n.children().next() } else { Some(n.clone()) };
@@ -2118,7 +2155,7 @@ impl<'a> Fx<'_, 'a, '_> {
     fn text(&mut self, n: &SyntaxNode, hex: bool) -> R<()> {
         // A bare character literal is a character.
         let character = Ty::Enum(self.cx.character);
-        if self.string_fn(n) || n.kind() == K::QUALIFIED_EXPR && n.children().next().is_some_and(|m| identifier_key(&m.text().to_string()) == "string") {
+        if self.text_param(n).is_some() || self.string_fn(n) || n.kind() == K::QUALIFIED_EXPR && n.children().next().is_some_and(|m| identifier_key(&m.text().to_string()) == "string") {
             return self.msg(n);
         }
         let (ty, v) = self.expr(n, needs_ctx(n).then_some(&character))?;
@@ -3243,6 +3280,7 @@ pub fn build(an: &Analysis, top: &str, generics: &[(String, String)]) -> R<Desig
         funcs: vec![],
         enum_tables: HashMap::new(),
         globals: HashMap::new(),
+        texts: HashMap::new(),
         vars: HashSet::new(),
         probe: None,
         boolean: standard("boolean")?,

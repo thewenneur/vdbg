@@ -99,7 +99,8 @@ nothing is silently ignored. The main gaps, in the order planned:
 
 1. Strings and arrays whose length is only known when the simulation runs,
    outside of a message or of a `write` to a line (there, a function may
-   return strings of any length; `l.all` works in messages only),
+   return strings of any length, and such a text can be passed on through
+   `string` parameters; `l.all` works in messages only),
    access types other than `line`, binary files, multi-dimensional arrays,
    record elements of an unconstrained type.
 2. Recursive subprograms, user-defined operators, functions whose result

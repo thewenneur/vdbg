@@ -98,6 +98,15 @@ architecture sim of mixed_tb is
     end if;
     return "n=" & integer'image(n);
   end function;
+  -- A message whose length is only known when the call is made.
+  procedure log(prefix : string; msg : string) is
+  begin
+    report prefix & ": " & msg;
+  end procedure;
+  procedure log(msg : string) is
+  begin
+    log("tb", msg & "!");
+  end procedure;
   signal ticks : unsigned(3 downto 0) := "1010";
 begin
   clk <= not clk after 5 ns;
@@ -142,6 +151,8 @@ begin
   begin
     report "count starts at " & integer'image(count) & ", mask " & to_hstring(mask(16)) & " " & to_hstring(mask(0));
     report describe(0) & ", " & string'(describe(count + 1)) & ".";
+    log("count+2 is " & integer'image(count + 2) & " or " & describe(0));
+    log("plain");
     report pick(en_c(0), "first", "second one") & " / " & pick(en_c(1), "first", "second one");
     wait until rising_edge(clk);
     wait until rising_edge(clk);

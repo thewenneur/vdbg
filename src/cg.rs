@@ -38,6 +38,14 @@ enum Ty {
     /// Femtoseconds.
     Time,
     Arr(Rc<Arr>),
+    Rec(Rc<Rec>),
+}
+
+#[derive(Debug, PartialEq)]
+struct Rec {
+    base: DeclId,
+    /// Name, byte offset and type of each element.
+    fields: Vec<(String, u32, Ty)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -55,6 +63,7 @@ impl Ty {
             Ty::Enum(_) => 1,
             Ty::Int(_) | Ty::Time => 8,
             Ty::Arr(a) => a.len * a.elem.size(),
+            Ty::Rec(r) => r.fields.iter().map(|(_, _, t)| t.size()).sum(),
         }
     }
 
@@ -63,6 +72,11 @@ impl Ty {
             Ty::Arr(a) => Some(a),
             _ => None,
         }
+    }
+
+    /// An array or a record: handled by address.
+    fn composite(&self) -> bool {
+        matches!(self, Ty::Arr(_) | Ty::Rec(_))
     }
 
     fn constrained(&self) -> bool {
@@ -75,6 +89,7 @@ impl Ty {
             Ty::Int(left) => buf.copy_from_slice(&left.to_le_bytes()),
             Ty::Time => buf.copy_from_slice(&i64::MIN.to_le_bytes()),
             Ty::Arr(a) => buf.chunks_mut(a.elem.size().max(1) as usize).for_each(|c| a.elem.default_init(c)),
+            Ty::Rec(r) => r.fields.iter().for_each(|(_, off, t)| t.default_init(&mut buf[*off as usize..(*off + t.size()) as usize])),
         }
     }
 }
@@ -325,6 +340,7 @@ impl<'a> Cx<'a> {
                 Some("std_ulogic") => Cls::Logic,
                 _ => Cls::Enum,
             },
+            Ty::Rec(_) => Cls::Arr,
             Ty::Arr(a) => match self.std_name(a.base) {
                 Some("std_ulogic_vector" | "std_logic_vector") => Cls::LVec,
                 Some("unresolved_unsigned" | "unsigned") => Cls::Uns,
@@ -352,7 +368,10 @@ impl<'a> Cx<'a> {
     }
 
     fn new_net(&mut self, name: String, ty: &Ty) -> R<u32> {
-        let scalar = ty.arr().map_or(ty, |a| &a.elem);
+        let mut scalar = ty;
+        while let Ty::Arr(a) = scalar {
+            scalar = &a.elem;
+        }
         let kind = match (self.cls(ty), ty) {
             (Cls::Logic | Cls::LVec | Cls::Uns | Cls::Sgn, _) => Kind::Logic,
             (Cls::Int, _) => Kind::Int,
@@ -664,7 +683,7 @@ impl<'a> Fx<'_, 'a, '_> {
     /// Stores a value of type `ty` at `addr + off`.
     fn store(&mut self, addr: V, off: i64, ty: &Ty, v: V) {
         let addr = self.ibin(Op::Add, addr, V::K(off));
-        if ty.arr().is_some() {
+        if ty.composite() {
             self.call(rt::rt_copy as *const () as usize, &[addr, v, V::K(ty.size() as i64)]);
             return;
         }
@@ -677,7 +696,7 @@ impl<'a> Fx<'_, 'a, '_> {
 
     /// The address of a value: an array is one already, a scalar is spilled.
     fn addr_of(&mut self, ty: &Ty, v: V) -> V {
-        if ty.arr().is_some() {
+        if ty.composite() {
             return v;
         }
         let slot = self.temp(8);
@@ -735,6 +754,21 @@ impl<'a> Fx<'_, 'a, '_> {
                     };
                     Ok(Ty::Arr(Rc::new(Arr { base: d, elem, left, down, len })))
                 }
+                K::RECORD_TYPE_DEF => {
+                    let (mut fields, mut off) = (vec![], 0);
+                    for el in def.children().filter(|c| c.kind() == K::ELEMENT_DECL) {
+                        let ind = child(&el, K::SUBTYPE_INDICATION).ok_or("internal: element without a subtype")?;
+                        let ty = fx.subtype(&ind)?;
+                        if !ty.constrained() {
+                            return fx.unsupported(&el, "a record element of an unconstrained type");
+                        }
+                        for id in child(&el, K::IDENT_LIST).iter().flat_map(idents) {
+                            fields.push((identifier_key(id.text()).to_string(), off, ty.clone()));
+                            off += ty.size();
+                        }
+                    }
+                    Ok(Ty::Rec(Rc::new(Rec { base: d, fields })))
+                }
                 _ => fx.unsupported(&def, "this kind of type"),
             }
         })
@@ -790,6 +824,18 @@ impl<'a> Fx<'_, 'a, '_> {
                     _ => self.err(n, "expected a range"),
                 }
             }
+            K::SUBTYPE_INDICATION => {
+                // `natural range 0 to 7` or a type mark.
+                let inner = n.descendants().find(|c| c.kind() == K::RANGE_EXPR).or(n.children().next());
+                let Some(inner) = inner else { return self.err(n, "empty range") };
+                self.range(&inner)
+            }
+            K::NAME | K::SELECTED_NAME => match self.prefix_ty(n)? {
+                // shortcut: positions stand for the literals, so a loop over an enumeration type has an
+                // integer parameter; give the parameter the enumeration type when its 'image is needed.
+                Ty::Enum(d) => Ok((V::K(0), false, V::K(self.cx.literals(d)?.len() as i64 - 1))),
+                _ => self.unsupported(n, "a range given by this type"),
+            },
             _ => self.unsupported(n, "this kind of range"),
         }
     }
@@ -846,6 +892,20 @@ impl<'a> Fx<'_, 'a, '_> {
                 let inner = n.children().next().ok_or("internal: empty parentheses")?;
                 self.place(&inner)
             }
+            K::SELECTED_NAME if self.target(n).is_none() => {
+                // An element of a record.
+                let (Some(prefix), Some(field)) = (n.children().next(), last_ident(n)) else { return self.err(n, "malformed name") };
+                let mut p = self.place(&prefix)?;
+                let Ty::Rec(r) = &p.ty else { return self.err(n, &format!("`{}` is not a record", prefix.text())) };
+                let key = identifier_key(field.text());
+                let Some((_, off, ty)) = r.fields.iter().find(|f| f.0 == *key).cloned() else {
+                    return self.err(n, &format!("no element `{}` in this record", field.text()));
+                };
+                p.addr = self.ibin(Op::Add, p.addr, V::K(off as i64));
+                p.noff = self.ibin(Op::Add, p.noff, V::K(off as i64));
+                p.ty = ty;
+                Ok(p)
+            }
             K::NAME | K::SELECTED_NAME => {
                 let Some((d, decl)) = self.target(n) else { return self.err(n, &format!("unresolved name `{}`", n.text())) };
                 let at = |addr: usize, ty: &Ty| Place { sig: None, addr: V::K(addr as i64), noff: V::K(0), ty: ty.clone(), konst: None };
@@ -884,7 +944,24 @@ impl<'a> Fx<'_, 'a, '_> {
                     return self.err(n, &format!("`{}` is not an array", head.text()));
                 };
                 let (left, down, len, esize) = (a.left, a.down, a.len as i64, a.elem.size() as i64);
-                let (off, ty) = if arg.kind() == K::RANGE_EXPR || arg.kind() == K::ATTRIBUTE_NAME && self.range(arg).is_ok() {
+                // A slice that moves with a value the code computes; a static one keeps its exact bounds below.
+                let moving = match sliding(arg).zip(arg.children().next()) {
+                    Some((diff, first)) => Some((diff, self.expr(&first, None)?.1)).filter(|(_, l)| matches!(l, V::S(_))),
+                    None => None,
+                };
+                let (off, ty) = if let Some((diff, l)) = moving {
+                    // `x(i+7 downto i)`: the position is computed by the code, the length is static.
+                    let sdown = has(arg, K::DOWNTO_KW);
+                    let slen = if sdown { diff } else { -diff } + 1;
+                    if sdown != down || slen < 1 || slen > len {
+                        return self.err(n, "slice out of the array's range");
+                    }
+                    let pos = if down { self.ibin(Op::Sub, V::K(left), l) } else { self.ibin(Op::Sub, l, V::K(left)) };
+                    let pos = self.call(rt::rt_index as *const () as usize, &[pos, V::K(len - slen + 1), V::K(self.loc)]);
+                    // shortcut: the slice's own bounds are renumbered from 0; carry bounds computed by the
+                    // code in the type when 'left or 'range of such a slice is needed.
+                    (self.ibin(Op::Mul, pos, V::K(esize)), a.with(if down { slen - 1 } else { 0 }, down, slen as u32))
+                } else if arg.kind() == K::RANGE_EXPR || arg.kind() == K::ATTRIBUTE_NAME && self.range(arg).is_ok() {
                     let (l, sdown, slen) = self.krange(arg)?;
                     let pos = if down { left - l } else { l - left };
                     if slen > 0 && (sdown != down || pos < 0 || pos + slen as i64 > len) {
@@ -937,7 +1014,7 @@ impl<'a> Fx<'_, 'a, '_> {
         if let Some(net) = p.sig {
             self.reads.push(self.span(p, net));
         }
-        let v = if p.ty.arr().is_some() { p.addr } else { self.load_at(p.addr, &p.ty) };
+        let v = if p.ty.composite() { p.addr } else { self.load_at(p.addr, &p.ty) };
         (p.ty.clone(), v)
     }
 
@@ -961,7 +1038,10 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             K::NAME | K::SELECTED_NAME => {
                 let ids = last_ident(n).map(|t| self.targets(&t)).unwrap_or_default();
-                let Some(&first) = ids.first() else { return self.err(n, &format!("unresolved name `{}`", n.text())) };
+                let Some(&first) = ids.first() else {
+                    let p = self.place(n)?;
+                    return Ok(self.load(&p));
+                };
                 let decl = self.cx.decl(first)?;
                 match decl.kind {
                     DeclKind::EnumLiteral => {
@@ -1004,6 +1084,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         match (&to, &from) {
                             (Ty::Arr(t), Ty::Arr(f)) if t.elem == f.elem => Ok((t.with(f.left, f.down, f.len), v)),
                             (Ty::Int(_), Ty::Int(_)) | (Ty::Time, Ty::Time) => Ok((to, v)),
+                            _ if to == from => Ok((to, v)),
                             _ => self.unsupported(n, "this type conversion"),
                         }
                     }
@@ -1066,7 +1147,12 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                 };
                 let string = Arr { base: self.cx.string, elem: Ty::Enum(self.cx.character), left: 1, down: false, len: 0 };
-                let a = want.and_then(|w| w.arr()).unwrap_or(&string);
+                // Next to a lone element, as in `"00" & bit`: an array of that element, of a type not known yet.
+                let lone = match want {
+                    Some(Ty::Enum(e)) => Some(Arr { base: *e, elem: Ty::Enum(*e), left: 0, down: false, len: 0 }),
+                    _ => None,
+                };
+                let a = want.and_then(|w| w.arr()).or(lone.as_ref()).unwrap_or(&string);
                 let Ty::Enum(e) = a.elem else { return self.err(n, "a string literal for an array whose elements are not characters") };
                 let lits = self.cx.literals(e)?;
                 let mut bytes = Vec::with_capacity(chars.len());
@@ -1148,13 +1234,27 @@ impl<'a> Fx<'_, 'a, '_> {
         let (lt, lv, rt_, rv);
         if needs_ctx(&ln) && !needs_ctx(&rn) {
             (rt_, rv) = self.expr(&rn, hint)?;
-            (lt, lv) = self.expr(&ln, Some(&rt_))?;
+            // In `"00" & bit`, the literal is of the array type the context wants.
+            let lhint = if opk == K::AMP && !rt_.composite() { hint.or(Some(&rt_)) } else { Some(&rt_) };
+            (lt, lv) = self.expr(&ln, lhint)?;
         } else {
             (lt, lv) = self.expr(&ln, hint)?;
             let lc = self.cx.cls(&lt);
             if lc == Cls::Bool && matches!(opk, K::AND_KW | K::OR_KW | K::NAND_KW | K::NOR_KW) {
                 // `and` and `or` of booleans do not evaluate the right operand when the left decides.
                 let decides = matches!(opk, K::OR_KW | K::NOR_KW) as i64;
+                let negate = matches!(opk, K::NAND_KW | K::NOR_KW) as i64;
+                if let V::K(k) = lv {
+                    // Known now: the result, or the right operand alone.
+                    if k == decides {
+                        return Ok((lt, V::K(k ^ negate)));
+                    }
+                    let (rt_, rv) = self.expr(&rn, Some(&lt))?;
+                    if self.cx.cls(&rt_) != Cls::Bool {
+                        return self.err(&rn, "expected a boolean");
+                    }
+                    return Ok((lt, self.ibin(Op::Xor, rv, V::K(negate))));
+                }
                 let slot = self.temp(8);
                 self.store(slot, 0, &Ty::Int(0), lv);
                 let (right, done) = (self.b.create_block(), self.b.create_block());
@@ -1168,15 +1268,15 @@ impl<'a> Fx<'_, 'a, '_> {
                 self.store(slot, 0, &Ty::Int(0), rv);
                 self.jump_to_new(done);
                 let v = self.load_at(slot, &Ty::Int(0));
-                let negate = matches!(opk, K::NAND_KW | K::NOR_KW) as i64;
                 return Ok((lt, self.ibin(Op::Xor, v, V::K(negate))));
             }
-            (rt_, rv) = self.expr(&rn, Some(&lt))?;
+            let rhint = if opk == K::AMP && !lt.composite() && needs_ctx(&rn) { hint.or(Some(&lt)) } else { Some(&lt) };
+            (rt_, rv) = self.expr(&rn, rhint)?;
         }
         let (lc, rc) = (self.cx.cls(&lt), self.cx.cls(&rt_));
         let numeric = |c: Cls| matches!(c, Cls::Uns | Cls::Sgn);
         let is_num = (numeric(lc) && (numeric(rc) || rc == Cls::Int)) || (lc == Cls::Int && numeric(rc));
-        let scalar = lt.arr().is_none() && rt_.arr().is_none();
+        let scalar = !lt.composite() && !rt_.composite();
         let (ls, rs) = (lt.size(), rt_.size());
         let op = match opk {
             K::PLUS => Op::Add,
@@ -1216,7 +1316,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 self.call(rt::rt_num_cmp as *const () as usize, &[V::K(code as i64), a[0], a[1], a[2], b[0], b[1], b[2]])
             } else if scalar && lc == rc {
                 self.ibin(op, lv, rv)
-            } else if !scalar && matches!(op, Op::Eq | Op::Ne) && lt.arr().map(|a| &a.elem) == rt_.arr().map(|a| &a.elem) {
+            } else if !scalar && matches!(op, Op::Eq | Op::Ne) && (lt == rt_ || lt.arr().zip(rt_.arr()).is_some_and(|(a, b)| a.elem == b.elem)) {
                 let eq = if ls == rs { self.call(rt::rt_mem_eq as *const () as usize, &[lv, rv, V::K(ls as i64)]) } else { V::K(0) };
                 self.ibin(Op::Xor, eq, V::K((op == Op::Ne) as i64))
             } else {
@@ -1289,7 +1389,9 @@ impl<'a> Fx<'_, 'a, '_> {
     fn concat(&mut self, n: &SyntaxNode, want: Option<&Ty>, l: (Ty, V), r: (Ty, V)) -> R<(Ty, V)> {
         // The array type: an operand's, unless both are elements.
         let arrays: Vec<&Arr> = [&l.0, &r.0].into_iter().filter_map(|t| t.arr()).collect();
-        let Some(a) = arrays.first().copied().or(want.and_then(|w| w.arr())) else {
+        // A literal typed from a lone element (its base is the element type) yields to a real array type.
+        let known = arrays.iter().find(|a| Ty::Enum(a.base) != a.elem).or(arrays.first());
+        let Some(a) = known.copied().or(want.and_then(|w| w.arr())) else {
             return self.err(n, "cannot tell the type of this concatenation");
         };
         let fits = |t: &Ty| t.arr().map_or(*t == a.elem, |o| o.elem == a.elem);
@@ -1306,6 +1408,50 @@ impl<'a> Fx<'_, 'a, '_> {
     }
 
     fn aggregate(&mut self, n: &SyntaxNode, want: Option<&Ty>) -> R<(Ty, V)> {
+        if let Some(Ty::Rec(r)) = want {
+            let out = self.temp(want.unwrap().size());
+            let mut done = vec![false; r.fields.len()];
+            let set = |fx: &mut Self, i: usize, value: &SyntaxNode| {
+                let (_, off, fty) = &r.fields[i];
+                let (t, v) = fx.expr(value, Some(fty))?;
+                if t.size() != fty.size() || t.composite() != fty.composite() {
+                    return fx.err(value, "the value does not fit the record element");
+                }
+                fx.store(out, *off as i64, fty, v);
+                Ok(())
+            };
+            for (pos, assoc) in n.children().filter(|c| c.kind() == K::ELEMENT_ASSOCIATION).enumerate() {
+                let Some(value) = assoc.children().last() else { continue };
+                match child(&assoc, K::CHOICES) {
+                    None if pos < r.fields.len() => {
+                        set(self, pos, &value)?;
+                        done[pos] = true;
+                    }
+                    None => return self.err(&assoc, "too many elements for the record"),
+                    Some(c) if has(&c, K::OTHERS_KW) => {
+                        for (i, was) in done.iter_mut().enumerate() {
+                            if !std::mem::replace(was, true) {
+                                set(self, i, &value)?;
+                            }
+                        }
+                    }
+                    Some(c) => {
+                        for choice in c.children() {
+                            let key = identifier_key(&choice.text().to_string());
+                            let Some(i) = r.fields.iter().position(|f| f.0 == *key) else {
+                                return self.err(&choice, "no such element in the record");
+                            };
+                            set(self, i, &value)?;
+                            done[i] = true;
+                        }
+                    }
+                }
+            }
+            if done.contains(&false) {
+                return self.err(n, "the aggregate does not give every element of the record");
+            }
+            return Ok((want.unwrap().clone(), out));
+        }
         let Some(a) = want.and_then(|w| w.arr()).filter(|a| a.len != UNCONSTRAINED) else {
             return self.unsupported(n, "an aggregate where the array bounds are not known from the context");
         };
@@ -1435,13 +1581,13 @@ impl<'a> Fx<'_, 'a, '_> {
                 self.call(rt::rt_num_resize as *const () as usize, &[out, V::K(len as i64), v, V::K(ty.size() as i64), V::K(signed)]);
                 Ok((ty.arr().unwrap().with(len as i64 - 1, true, len), out))
             }
-            "shift_left" | "shift_right" => {
+            "shift_left" | "shift_right" | "rotate_left" | "rotate_right" => {
                 argc(self, 2)?;
                 let (ty, v) = self.expr(&args[0], None)?;
                 let signed = vector(self, &ty)?;
                 let (_, count) = self.expr(&args[1], None)?;
                 let out = self.temp(ty.size());
-                let right = V::K((name == "shift_right") as i64);
+                let right = V::K(["shift_left", "shift_right", "rotate_left", "rotate_right"].iter().position(|f| *f == name).unwrap() as i64);
                 self.call(rt::rt_num_shift as *const () as usize, &[right, out, v, V::K(ty.size() as i64), V::K(signed), count]);
                 Ok((ty, out))
             }
@@ -1573,7 +1719,7 @@ impl<'a> Fx<'_, 'a, '_> {
 
         let mut bound = vec![];
         for (((id, decl), actual), fty) in formals.iter().zip(actuals).zip(&types) {
-            let fits = |fx: &Self, at: &SyntaxNode, ty: &Ty| match fty.constrained() && fty.size() != ty.size() || fty.arr().is_some() != ty.arr().is_some() {
+            let fits = |fx: &Self, at: &SyntaxNode, ty: &Ty| match fty.constrained() && fty.size() != ty.size() || fty.composite() != ty.composite() {
                 true => fx.err(at, &format!("the value does not fit the parameter `{}`", id.text())),
                 false => Ok(if fty.constrained() { fty.clone() } else { ty.clone() }),
             };
@@ -1600,7 +1746,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     let (t, v) = self.expr(&a, Some(fty))?;
                     let ty = fits(self, &a, &t)?;
                     match v {
-                        V::K(k) if ty.arr().is_none() => Obj::Const(k, ty),
+                        V::K(k) if !ty.composite() => Obj::Const(k, ty),
                         _ => {
                             // A copy: the parameter keeps its value whatever happens to the actual.
                             let addr = self.cx.k.alloc(ty.size() as usize) as usize;
@@ -1636,13 +1782,13 @@ impl<'a> Fx<'_, 'a, '_> {
         });
         (self.loops, self.loc) = (loops, loc);
         let frame = self.frames.pop().unwrap();
-        compiled?;
+        compiled.map_err(|e| format!("{e}\n  called from {}", self.loc_text(n)))?;
         self.jump_to_new(exit);
         if spec.kind() != K::FUNCTION_SPEC {
             return Ok(None);
         }
         let Some((addr, ty)) = frame.result else { return self.err(n, "the function has no return statement with a value") };
-        let v = if ty.arr().is_some() { V::K(addr as i64) } else { self.load_at(V::K(addr as i64), &ty) };
+        let v = if ty.composite() { V::K(addr as i64) } else { self.load_at(V::K(addr as i64), &ty) };
         Ok(Some((ty, v)))
     }
 
@@ -1729,7 +1875,7 @@ impl<'a> Fx<'_, 'a, '_> {
         Ok(match obj {
             // SAFETY: the code that just ran stored the scalar at `addr`.
             Obj::Mem(addr, Ty::Enum(d)) => Obj::Const(unsafe { *(addr as *const u8) } as i64, Ty::Enum(d)),
-            Obj::Mem(addr, ty) if ty.arr().is_none() => Obj::Const(unsafe { *(addr as *const i64) }, ty),
+            Obj::Mem(addr, ty) if !ty.composite() => Obj::Const(unsafe { *(addr as *const i64) }, ty),
             obj => obj,
         })
     }
@@ -1738,11 +1884,11 @@ impl<'a> Fx<'_, 'a, '_> {
     fn constant_inline(&mut self, ty: Option<&Ty>, init: &SyntaxNode) -> R<Obj> {
         let (t, v) = self.expr(init, ty)?;
         let ty = ty.filter(|ty| ty.constrained()).unwrap_or(&t).clone();
-        if t.size() != ty.size() || t.arr().is_some() != ty.arr().is_some() {
+        if t.size() != ty.size() || t.composite() != ty.composite() {
             return self.err(init, "the value does not fit the type");
         }
         match v {
-            V::K(k) if ty.arr().is_none() => Ok(Obj::Const(k, ty)),
+            V::K(k) if !ty.composite() => Ok(Obj::Const(k, ty)),
             _ => {
                 let addr = self.cx.k.alloc(ty.size() as usize) as usize;
                 self.store(V::K(addr as i64), 0, &ty, v);
@@ -1808,7 +1954,7 @@ impl<'a> Fx<'_, 'a, '_> {
         let aty = match &actual {
             Obj::Const(_, t) | Obj::Mem(_, t) | Obj::At(_, t) | Obj::Sig { ty: t, .. } => t,
         };
-        let same_shape = ty.arr().is_some() == aty.arr().is_some();
+        let same_shape = ty.composite() == aty.composite();
         if !same_shape || ty.constrained() && ty.size() != aty.size() {
             return self.err(formal, &format!("the value given to `{name}` in {} does not fit its type", self.cx.path));
         }
@@ -1881,7 +2027,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 }
             }),
             // A concurrent statement is a process sensitive to what it reads.
-            K::SIGNAL_ASSIGN_STMT | K::ASSERT_STMT | K::PROCEDURE_CALL_STMT => process(self.cx, &name, |fx, start| {
+            K::SIGNAL_ASSIGN_STMT | K::SELECTED_ASSIGN_STMT | K::ASSERT_STMT | K::PROCEDURE_CALL_STMT => process(self.cx, &name, |fx, start| {
                 fx.jump_to_new(start);
                 fx.stmt(n)?;
                 let reads = std::mem::take(&mut fx.reads);
@@ -1978,14 +2124,14 @@ impl<'a> Fx<'_, 'a, '_> {
                     let (p, net) = self.signal(&actual)?;
                     let V::K(off) = p.noff else { return self.unsupported(&actual, "a port actual indexed by a signal") };
                     Obj::Sig { net, off: off as u32, ty: p.ty }
-                } else if needs_ctx(&actual) && !tokens(&actual).any(|t| t.kind() == K::STRING_LITERAL) {
-                    return self.unsupported(&actual, "an actual whose type comes from the formal");
                 } else if i == 0 {
-                    self.constant(None, &actual)?
+                    let want = if needs_ctx(&actual) { Some(self.formal_ty(&entity, ent, &formal, &maps[0])?) } else { None };
+                    self.constant(want.as_ref(), &actual)?
                 } else {
                     // An expression as actual: a signal driven by an implied process.
+                    let want = if needs_ctx(&actual) { Some(self.formal_ty(&entity, ent, &formal, &maps[0])?) } else { None };
                     let mark = self.reads.len();
-                    let (ty, _) = self.expr(&actual, None)?;
+                    let (ty, _) = self.expr(&actual, want.as_ref())?;
                     self.reads.truncate(mark);
                     let net = self.cx.new_net(format!("{path}/{formal}"), &ty)?;
                     let target = Obj::Sig { net, off: 0, ty: ty.clone() };
@@ -2005,6 +2151,33 @@ impl<'a> Fx<'_, 'a, '_> {
         }
         let [generics, ports] = maps;
         instance(self.cx, ent, arch, path, generics, ports)
+    }
+
+    /// The type of a generic or port of an entity being instantiated, given the generics bound so far.
+    fn formal_ty(&mut self, entity: &SyntaxNode, ent: UnitId, key: &str, generics: &HashMap<String, Obj>) -> R<Ty> {
+        let file = self.cx.an.units()[ent as usize].file;
+        let saved = self.cx.scope.clone();
+        let ty = self.in_file(file, |fx| {
+            let mut found = None;
+            for decl in entity.descendants().filter(|d| d.kind() == K::INTERFACE_OBJECT_DECL) {
+                for id in child(&decl, K::IDENT_LIST).iter().flat_map(idents) {
+                    let name = identifier_key(id.text());
+                    if let Some(obj) = generics.get(&*name) {
+                        let d = fx.decl_at(&id)?;
+                        fx.cx.scope.insert(d, obj.clone());
+                    }
+                    if *name == *key {
+                        found = child(&decl, K::SUBTYPE_INDICATION);
+                    }
+                }
+            }
+            match found {
+                Some(ind) => fx.subtype(&ind),
+                None => Err(format!("{}: entity has no generic or port `{key}`", fx.cx.path)),
+            }
+        });
+        self.cx.scope = saved;
+        ty
     }
 
     // Sequential statements.
@@ -2050,6 +2223,27 @@ impl<'a> Fx<'_, 'a, '_> {
                 self.jump_to_new(end);
                 Ok(())
             }
+            K::SELECTED_ASSIGN_STMT => {
+                let (Some(selector), Some(target), Some(sw)) = (parts(n).next(), parts(n).nth(1), child(n, K::SELECTED_WAVEFORMS)) else {
+                    return self.err(n, "malformed selected assignment");
+                };
+                let (sty, sv) = self.expr(&selector, None)?;
+                let p = self.place(&target)?;
+                let transport = n.descendants().any(|d| d.kind() == K::DELAY_MECHANISM && has(&d, K::TRANSPORT_KW)) as i64;
+                let end = self.b.create_block();
+                let items: Vec<SyntaxNode> = sw.children().collect();
+                for pair in items.chunks(2) {
+                    let [w, c] = pair else { return self.err(n, "malformed selected assignment") };
+                    let (body, next) = (self.b.create_block(), self.b.create_block());
+                    self.choices(&sty, sv, c, body, next)?;
+                    self.b.switch_to_block(body);
+                    self.waveform(&p, w, transport)?;
+                    self.b.ins().jump(end, &[]);
+                    self.b.switch_to_block(next);
+                }
+                self.jump_to_new(end);
+                Ok(())
+            }
             K::VARIABLE_ASSIGN_STMT => {
                 let (Some(target), Some(value)) = (parts(n).next(), after(n, K::COLON_EQ)) else {
                     return self.err(n, "malformed assignment");
@@ -2069,28 +2263,49 @@ impl<'a> Fx<'_, 'a, '_> {
                 Ok(())
             }
             K::IF_STMT => {
+                // A condition known now (a generic, say) leaves only the branch that is taken.
                 let end = self.b.create_block();
                 let mut other: Option<Block> = None;
+                let (mut live, mut decided, mut open) = (true, false, true);
                 for el in n.children_with_tokens() {
                     match (el.kind(), el.as_node()) {
                         (K::LABEL, _) => {}
                         (K::ELSIF_KW | K::ELSE_KW, _) => {
-                            self.b.ins().jump(end, &[]);
-                            self.b.switch_to_block(other.take().ok_or("internal: else without if")?);
+                            if open && live {
+                                self.b.ins().jump(end, &[]);
+                                open = false;
+                            }
+                            if let Some(o) = other.take() {
+                                self.b.switch_to_block(o);
+                                open = true;
+                            }
+                            live = !decided;
                         }
                         // The node after `if` or `elsif` is the condition.
                         (_, Some(c)) if c.prev_sibling_or_token().and_then(prev_token_kind).is_some_and(|k| matches!(k, K::IF_KW | K::ELSIF_KW)) => {
-                            let (then, next) = (self.b.create_block(), self.b.create_block());
-                            let c = self.cond(c)?;
-                            self.branch(c, then, next);
-                            self.b.switch_to_block(then);
-                            other = Some(next);
+                            if decided {
+                                live = false;
+                                continue;
+                            }
+                            match self.cond(c)? {
+                                V::K(0) => live = false,
+                                V::K(_) => (live, decided) = (true, true),
+                                c => {
+                                    let (then, next) = (self.b.create_block(), self.b.create_block());
+                                    self.branch(c, then, next);
+                                    self.b.switch_to_block(then);
+                                    other = Some(next);
+                                    live = true;
+                                }
+                            }
                         }
-                        (_, Some(s)) => self.stmt(s)?,
+                        (_, Some(s)) if live => self.stmt(s)?,
                         _ => {}
                     }
                 }
-                self.b.ins().jump(end, &[]);
+                if open {
+                    self.b.ins().jump(end, &[]);
+                }
                 if let Some(o) = other {
                     self.b.switch_to_block(o);
                     self.b.ins().jump(end, &[]);
@@ -2105,32 +2320,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 for alt in n.children().filter(|c| c.kind() == K::CASE_ALTERNATIVE) {
                     let Some(choices) = child(&alt, K::CHOICES) else { continue };
                     let (body, next) = (self.b.create_block(), self.b.create_block());
-                    if has(&choices, K::OTHERS_KW) {
-                        self.b.ins().jump(body, &[]);
-                    } else {
-                        // shortcut: a chain of compares; use a jump table when large case statements show up in profiles.
-                        for choice in choices.children() {
-                            let hit = if choice.kind() == K::RANGE_EXPR {
-                                let (l, down, r) = self.range(&choice)?;
-                                let (lo, hi) = if down { (r, l) } else { (l, r) };
-                                let (a, b) = (self.ibin(Op::Ge, sv, lo), self.ibin(Op::Le, sv, hi));
-                                self.ibin(Op::And, a, b)
-                            } else {
-                                let (cty, cv) = self.expr(&choice, Some(&sty))?;
-                                if cty.size() != sty.size() {
-                                    return self.err(&choice, "choice of the wrong length");
-                                }
-                                match sty.arr() {
-                                    Some(_) => self.call(rt::rt_mem_eq as *const () as usize, &[sv, cv, V::K(sty.size() as i64)]),
-                                    None => self.ibin(Op::Eq, sv, cv),
-                                }
-                            };
-                            let miss = self.b.create_block();
-                            self.branch(hit, body, miss);
-                            self.b.switch_to_block(miss);
-                        }
-                        self.b.ins().jump(next, &[]);
-                    }
+                    self.choices(&sty, sv, &choices, body, next)?;
                     self.b.switch_to_block(body);
                     self.stmts(alt.children().filter(|c| c.kind() != K::CHOICES))?;
                     self.b.ins().jump(end, &[]);
@@ -2296,6 +2486,37 @@ impl<'a> Fx<'_, 'a, '_> {
         }
     }
 
+    /// Jumps to `body` when the selector equals one of the choices, else to `next`.
+    fn choices(&mut self, sty: &Ty, sv: V, choices: &SyntaxNode, body: Block, next: Block) -> R<()> {
+        if has(choices, K::OTHERS_KW) {
+            self.b.ins().jump(body, &[]);
+            return Ok(());
+        }
+        // shortcut: a chain of compares; use a jump table when large case statements show up in profiles.
+        for choice in choices.children() {
+            let hit = if choice.kind() == K::RANGE_EXPR {
+                let (l, down, r) = self.range(&choice)?;
+                let (lo, hi) = if down { (r, l) } else { (l, r) };
+                let (a, b) = (self.ibin(Op::Ge, sv, lo), self.ibin(Op::Le, sv, hi));
+                self.ibin(Op::And, a, b)
+            } else {
+                let (cty, cv) = self.expr(&choice, Some(sty))?;
+                if cty.size() != sty.size() {
+                    return self.err(&choice, "choice of the wrong length");
+                }
+                match sty.arr() {
+                    Some(_) => self.call(rt::rt_mem_eq as *const () as usize, &[sv, cv, V::K(sty.size() as i64)]),
+                    None => self.ibin(Op::Eq, sv, cv),
+                }
+            };
+            let miss = self.b.create_block();
+            self.branch(hit, body, miss);
+            self.b.switch_to_block(miss);
+        }
+        self.b.ins().jump(next, &[]);
+        Ok(())
+    }
+
     fn waveform(&mut self, p: &Place, w: &SyntaxNode, transport: i64) -> R<()> {
         for (i, el) in w.children().filter(|c| c.kind() == K::WAVEFORM_ELEMENT).enumerate() {
             let Some(value) = el.children().next() else { continue };
@@ -2314,7 +2535,7 @@ impl<'a> Fx<'_, 'a, '_> {
 
     fn assign(&mut self, n: &SyntaxNode, p: &Place, (ty, v): (Ty, V), delay: V, flags: i64) -> R<()> {
         let Some(net) = p.sig else { return self.err(n, "the target is not a signal") };
-        if ty.size() != p.ty.size() || ty.arr().is_some() != p.ty.arr().is_some() {
+        if ty.size() != p.ty.size() || ty.composite() != p.ty.composite() {
             return self.err(n, "the value does not fit the target");
         }
         let k = &mut self.cx.k;
@@ -2377,6 +2598,35 @@ fn prev_token_kind(mut el: vfl_syntax::SyntaxElement) -> Option<K> {
 }
 
 /// The designator of an attribute name; `range` is a keyword, not an identifier.
+/// `left - right` for a range whose bounds are the same expression plus or
+/// minus a literal, as in `i*8+7 downto i*8`; `None` for any other range.
+fn sliding(range: &SyntaxNode) -> Option<i64> {
+    fn strip(mut n: SyntaxNode) -> SyntaxNode {
+        while n.kind() == K::PAREN_EXPR && n.children().count() == 1 {
+            n = n.children().next().unwrap();
+        }
+        n
+    }
+    let norm = |n: &SyntaxNode| n.text().to_string().split_whitespace().collect::<String>().to_ascii_lowercase();
+    let split = |n: &SyntaxNode| -> Option<(String, i64)> {
+        let sign = if has(n, K::PLUS) { 1 } else if has(n, K::MINUS) { -1 } else { return None };
+        let (mut kids, _) = (n.children(), (n.kind() == K::BINARY_EXPR).then_some(())?);
+        let (base, k) = (kids.next()?, kids.next()?);
+        Some((norm(&strip(base)), sign * k.text().to_string().trim().parse::<i64>().ok()?))
+    };
+    if range.kind() != K::RANGE_EXPR {
+        return None;
+    }
+    let mut bounds = range.children().map(strip);
+    let (l, r) = (bounds.next()?, bounds.next()?);
+    match (split(&l), split(&r)) {
+        (Some((b, k)), _) if b == norm(&r) => Some(k),
+        (_, Some((b, k))) if b == norm(&l) => Some(-k),
+        (Some((bl, kl)), Some((br, kr))) if bl == br => Some(kl - kr),
+        _ => None,
+    }
+}
+
 fn attr_name(n: &SyntaxNode) -> String {
     tokens(n).last().map(|t| t.text().to_ascii_lowercase()).unwrap_or_default()
 }

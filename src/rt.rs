@@ -769,6 +769,15 @@ pub extern "C" fn rt_num_resize(dst: i64, dlen: i64, a: i64, alen: i64, signed: 
 pub extern "C" fn rt_num_shift(op: i64, dst: i64, a: i64, len: i64, signed: i64, n: i64) -> i64 {
     // SAFETY: compiled code passes two buffers of `len` bytes.
     let (dst, a) = unsafe { (bytes_mut(dst, len), bytes(a, len)) };
+    if op >= 2 {
+        // Rotation: 2 to the left, 3 to the right. The leftmost element is first.
+        let len = a.len().max(1) as i64;
+        let n = (if op == 2 { n } else { -n }).rem_euclid(len) as usize;
+        for (i, d) in dst.iter_mut().enumerate() {
+            *d = a[(i + n) % a.len()];
+        }
+        return 0;
+    }
     let n = (n.max(0) as usize).min(a.len());
     if op == 0 {
         dst.fill(2);

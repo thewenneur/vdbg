@@ -1,0 +1,47 @@
+# vsim -c -do vcd file out.vcd; run -all; quit records
+# Loading records
+# ** Note: o.data = 0
+#    Time: 0 ns  Iteration: 0  Process: /records/watch File: <tests>/records.vhd(117)
+# ** Note: nibble 0 = 8 78
+#    Time: 1 ns  Iteration: 0  Process: /records/slices File: <tests>/records.vhd(87)
+# ** Note: nibble 1 = 6 56
+#    Time: 1 ns  Iteration: 0  Process: /records/slices File: <tests>/records.vhd(87)
+# ** Note: nibble 2 = 4 34
+#    Time: 1 ns  Iteration: 0  Process: /records/slices File: <tests>/records.vhd(87)
+# ** Note: nibble 3 = 2 12
+#    Time: 1 ns  Iteration: 0  Process: /records/slices File: <tests>/records.vhd(87)
+# ** Note: rol 23456781 ror 78123456
+#    Time: 1 ns  Iteration: 0  Process: /records/slices File: <tests>/records.vhd(89)
+# ** Note: picked 78 level 8
+#    Time: 1 ns  Iteration: 0  Process: /records/slices File: <tests>/records.vhd(91)
+# ** Note: picked 56
+#    Time: 2 ns  Iteration: 0  Process: /records/slices File: <tests>/records.vhd(94)
+# ** Note: picked 0F
+#    Time: 3 ns  Iteration: 0  Process: /records/slices File: <tests>/records.vhd(97)
+# ** Note: wide
+#    Time: 3 ns  Iteration: 0  Process: /records/slices File: <tests>/records.vhd(99)
+# ** Note: addr 00 data 0 we '0'
+#    Time: 5 ns  Iteration: 0  Process: /records/stim File: <tests>/records.vhd(125)
+# ** Note: o.data = 1
+#    Time: 5 ns  Iteration: 1  Process: /records/watch File: <tests>/records.vhd(117)
+# ** Note: o.data = 8
+#    Time: 15 ns  Iteration: 1  Process: /records/watch File: <tests>/records.vhd(117)
+# ** Note: addr 42 data 8 we '1'
+#    Time: 25 ns  Iteration: 0  Process: /records/stim File: <tests>/records.vhd(132)
+# ** Note: mem AA4155
+#    Time: 25 ns  Iteration: 0  Process: /records/stim File: <tests>/records.vhd(133)
+# ** Note: grid 4100 arr 16
+#    Time: 25 ns  Iteration: 0  Process: /records/stim File: <tests>/records.vhd(134)
+# ** Error: o is not bump(v)
+#    Time: 25 ns  Iteration: 0  Process: /records/stim File: <tests>/records.vhd(135)
+# ** Note: o.data = 101
+#    Time: 35 ns  Iteration: 1  Process: /records/watch File: <tests>/records.vhd(117)
+# ** Note: data 101 mem3 55 arr 202
+#    Time: 45 ns  Iteration: 0  Process: /records/stim File: <tests>/records.vhd(141)
+# ** Note: p 4 5 9
+#    Time: 46 ns  Iteration: 0  Process: /records/stim File: <tests>/records.vhd(145)
+# ** Note: q 9 9
+#    Time: 46 ns  Iteration: 0  Process: /records/stim File: <tests>/records.vhd(147)
+# ** Note: finish called
+#    Time: 46 ns  Process: /records/stim
+# End time: 46 ns  Errors: 1

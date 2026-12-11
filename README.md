@@ -55,16 +55,21 @@ the design.
   unconstrained array parameters, signal and `inout` parameters, `wait` inside
   procedures. A call in a constant or in a bound (`clog2(DEPTH) - 1 downto 0`)
   is run at elaboration.
-- Types: enumerations, integers, `time`, one-dimensional arrays;
+- Types: enumerations, integers, `time`, records, arrays (of scalars, arrays or
+  records, also indexed by an enumeration type);
   `std_logic_1164` (resolution with several drivers, logical operators,
   `rising_edge`, `falling_edge`), `numeric_std` (`+ - * / rem mod`,
   comparisons, `to_integer`, `to_unsigned`, `to_signed`, `resize`,
-  `shift_left`, `shift_right`), constants in packages.
+  `shift_left`, `shift_right`, `rotate_left`, `rotate_right`), constants in
+  packages.
+- Selected assignments (`with ... select`), concurrent and in processes.
+- Slices whose position is computed while the length is fixed
+  (`word(i*8+7 downto i*8)`).
 - Aggregates, slices, indexing (checked at run time), concatenation, bit
   string literals, `'event`, `'range`, `'length`, `'left`, `'right`, `'high`,
   `'low`, `'image`, `to_string`, `to_hstring`.
 
-`tests/features.vhd` and `tests/subprograms.vhd` exercise all of it. Their
+`tests/features.vhd`, `tests/subprograms.vhd` and `tests/records.vhd` exercise all of it. Their
 transcripts are identical to GHDL 4.1's (same messages at the same simulation times); `cargo test` checks
 that they stay so.
 
@@ -73,11 +78,11 @@ that they stay so.
 Anything else is refused with an error that names the construct and its line;
 nothing is silently ignored. The main gaps, in the order planned:
 
-1. Records, arrays of arrays and multi-dimensional arrays, `real`, access and
-   file types, `textio`.
+1. `real`, access and file types, `textio`, multi-dimensional arrays, record
+   elements of an unconstrained type.
 2. Recursive subprograms, user-defined operators, functions whose result
    length differs from one `return` to another.
-3. Selected assignments, `block`, configurations, aliases, deferred constants,
+3. `block`, configurations, aliases, deferred constants,
    shared variables.
 4. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,
    `std_logic_arith`, fixed and floating point).
@@ -91,6 +96,10 @@ under which it must be replaced. The ones a user can meet:
 - `numeric_std` operands are limited to 127 bits.
 - A subprogram's body is compiled at each call, which is fast to run but
   rules out recursion.
+- A record signal is not written to the VCD file, and its `std_logic` elements
+  are not resolved between several drivers.
+- A slice with a computed position needs bounds written as the same
+  expression plus or minus a number.
 - An inertial assignment rejects every pulse scheduled earlier on the same
   driver; the LRM keeps a pulse that ends in the new value.
 - A library stores source paths, and `vsim` re-analyzes them at start-up.

@@ -1938,7 +1938,8 @@ impl<'a> Fx<'_, 'a, '_> {
                     // procedure; copy in and out when a procedure that waits takes an indexed variable.
                     Obj::At(p.addr, fits(self, &a, &p.ty)?)
                 }
-                Some(a) if self.cx.cls(fty) == Cls::Str && !fty.constrained() && self.dynamic_text(&a) => {
+                // Only when the actual cannot be computed as a string of a known length.
+                Some(a) if self.cx.cls(fty) == Cls::Str && !fty.constrained() && self.dynamic_text(&a) && scratch(self.cx, |fx| Ok((fx.expr(&a, None)?.0, false))).is_err() => {
                     // shortcut: the text is built where the parameter is used, and only a message or a
                     // `write` can use it; a variable changed in between shows its new value. Needs dynamic strings.
                     let d = self.in_file(file, |fx| fx.decl_at(id))?;

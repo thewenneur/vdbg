@@ -94,9 +94,12 @@ that they stay so.
 
 ## Verilog
 
-A subset of Verilog is simulated, alone or instantiated from VHDL (the
-ports of the module connected to `std_logic` and `std_logic_vector` signals,
-its parameters set by the generic map):
+A subset of Verilog is simulated, alone or mixed with VHDL. A module
+instantiated from VHDL has its ports connected to `std_logic` and
+`std_logic_vector` signals and its parameters set by the generic map. An
+entity instantiated from Verilog (by its name, ports and generics by name) has
+its `std_logic` based ports connected to wires and its integer and boolean
+generics set by the parameters; a port without a range takes that of its wire.
 
 - modules with ports declared in the header or in the body, parameters, `localparam`, `wire`/`reg`/`logic`/
   `integer`, signed vectors, memories (`reg [7:0] mem [0:3]`);
@@ -115,7 +118,9 @@ its parameters set by the generic map):
   the `include_dirs` and `defines` of `vfl.toml`);
 - functions in constant expressions (`localparam AW = log2(DEPTH);`), variables
   declared in a `begin ... end` block;
-- `$readmemh`/`$readmemb`, `$test$plusargs`, `$value$plusargs`.
+- `$readmemh`/`$readmemb`, `$test$plusargs`, `$value$plusargs`;
+- names across the hierarchy, to read, assign or wait on: `dut.ready` from a
+  testbench, `tb.limit` from an instance, `tb.dut.core.state` from the top.
 
 Nonblocking assignments take effect once everything that blocking and
 continuous assignments wake has run, as Verilog orders them: a clock made from
@@ -123,8 +128,8 @@ another one (`assign gated = clk & en;`) still reads what the registers held
 before the edge. In a `.v` file, the initial value of a variable (`reg clk = 0;`)
 is an event at time 0; in a `.sv` file it is not.
 
-`tests/verilog.v`, `tests/verilog_gen.v` and `tests/verilog_inc.v` give the same
-`$display` lines as Icarus Verilog 12.
+`tests/verilog.v`, `tests/verilog_gen.v`, `tests/verilog_inc.v` and
+`tests/verilog_hier.v` give the same `$display` lines as Icarus Verilog 12.
 
 ### A real design: PicoRV32
 
@@ -137,9 +142,9 @@ files hold, at every time after 0 except the one where `$finish` is called
 (Icarus finishes that time step, vdbg stops at once). 200 000 clock cycles
 take 2.3 s (Icarus: 3.2 s).
 
-Not yet: VHDL entities instantiated from Verilog, SystemVerilog types
-(`struct`, `enum`, interfaces, packages), recursive tasks and functions, names
-into another scope (`block.name`), string parameters (the file name of
+Not yet: SystemVerilog types (`struct`, `enum`, interfaces, packages),
+recursive tasks and functions, names into a generate block or into VHDL
+(`block.name`, a signal of an entity), string parameters (the file name of
 `$readmemh` is a literal), strengths, delays on assignments, vectors wider
 than 127 bits in arithmetic. One `` `timescale `` serves the whole design.
 

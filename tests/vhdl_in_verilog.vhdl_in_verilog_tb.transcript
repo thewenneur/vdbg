@@ -1,0 +1,10 @@
+# vsim -c -do run -all; quit vhdl_in_verilog_tb
+# Loading vhdl_in_verilog_tb
+# 0 wrapped
+# 26000 count 15 wrap 0
+# 36000 count 1 wrap 0
+# 46000 count 3 wrap 0
+# 56000 count 5 wrap 0
+# ** Note: finish called
+#    Time: 56 ns  Process: /vhdl_in_verilog_tb/initial__22
+# End time: 56 ns  Errors: 0

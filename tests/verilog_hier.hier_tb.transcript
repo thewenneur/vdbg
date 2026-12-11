@@ -1,0 +1,8 @@
+# vsim -c -do run -all; quit hier_tb
+# Loading hier_tb
+# 35000 limit 2 reached
+# 35000 tick, cnt 3, leaf saw 4
+# bits 11 0
+# ** Note: finish called
+#    Time: 35 ns  Process: /hier_tb/initial__28
+# End time: 35 ns  Errors: 0

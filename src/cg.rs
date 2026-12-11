@@ -30,7 +30,7 @@ pub type R<T> = Result<T, String>;
 const UNCONSTRAINED: u32 = u32::MAX;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Ty {
+enum Ty {
     /// An enumeration type, by its declaration. One byte: the position.
     Enum(DeclId),
     /// An integer type, with the left bound of the subtype (the default value).
@@ -41,7 +41,7 @@ pub enum Ty {
 }
 
 #[derive(Debug, PartialEq)]
-pub struct Arr {
+struct Arr {
     base: DeclId,
     elem: Ty,
     left: i64,
@@ -99,10 +99,12 @@ enum V {
 }
 
 #[derive(Clone)]
-pub enum Obj {
+enum Obj {
     Const(i64, Ty),
     /// A variable, or a constant that is not a scalar: its address.
     Mem(usize, Ty),
+    /// An `out` or `inout` parameter: the address of the actual, computed by the calling code.
+    At(V, Ty),
     Sig { net: u32, off: u32, ty: Ty },
 }
 
@@ -169,9 +171,26 @@ struct Cx<'a> {
     path: String,
     funcs: Vec<(FuncId, u32)>,
     enum_tables: HashMap<DeclId, u32>,
+    /// Package constants, computed at their first use.
+    globals: HashMap<DeclId, Obj>,
     boolean: DeclId,
     string: DeclId,
     character: DeclId,
+}
+
+type Formal = (SyntaxToken, SyntaxNode);
+/// A subprogram that fits a call: file, body, formals, the actual of each, and their types.
+type Candidate = (FileId, SyntaxNode, Vec<Formal>, Vec<Option<SyntaxNode>>, Vec<Ty>);
+
+/// A subprogram whose body is being expanded at a call.
+struct Frame {
+    file: FileId,
+    body: vfl_syntax::TextRange,
+    exit: Block,
+    /// The declared result type of a function.
+    ret: Option<Ty>,
+    /// Where `return` stores the result, once its type is known.
+    result: Option<(usize, Ty)>,
 }
 
 struct Fx<'c, 'a, 'b> {
@@ -185,6 +204,7 @@ struct Fx<'c, 'a, 'b> {
     loops: Vec<(Option<String>, Block, Block)>,
     /// The statement being compiled, for run-time error messages.
     loc: i64,
+    frames: Vec<Frame>,
 }
 
 fn tokens(n: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> + use<> {
@@ -227,6 +247,17 @@ fn label(n: &SyntaxNode) -> Option<String> {
 fn args(n: &SyntaxNode) -> Vec<SyntaxNode> {
     let Some(list) = child(n, K::ASSOCIATION_LIST) else { return vec![] };
     list.children().filter_map(|e| e.children().last()).collect()
+}
+
+/// The association elements of a call.
+fn elements(call: &SyntaxNode) -> Vec<SyntaxNode> {
+    child(call, K::ASSOCIATION_LIST).map(|l| l.children().collect()).unwrap_or_default()
+}
+
+/// A subprogram specification, to match a declaration with its body.
+fn spec_key(subprogram: &SyntaxNode) -> String {
+    let spec = subprogram.children().next().map(|s| s.text().to_string()).unwrap_or_default();
+    spec.to_ascii_lowercase().split_whitespace().collect()
 }
 
 /// Expressions whose type comes from where they are used.
@@ -366,9 +397,9 @@ impl<'a> Cx<'a> {
     }
 }
 
-/// Compiles one function: a process (`proc` is its id) or an instance's
-/// initialization (`NONE`).
-fn compile(cx: &mut Cx, proc: u32, body: impl FnOnce(&mut Fx) -> R<()>) -> R<()> {
+/// Builds one function: a process (`proc` is its id) or, with `NONE`, one
+/// without parameters. It is kept only if `body` says so.
+fn function<T>(cx: &mut Cx, proc: u32, body: impl FnOnce(&mut Fx) -> R<(T, bool)>) -> R<(T, Option<FuncId>)> {
     let mut ctx = cx.module.make_context();
     let mut fbc = FunctionBuilderContext::new();
     ctx.func.signature.call_conv = cx.call_conv;
@@ -380,14 +411,42 @@ fn compile(cx: &mut Cx, proc: u32, body: impl FnOnce(&mut Fx) -> R<()>) -> R<()>
     let entry = b.create_block();
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
-    let mut fx = Fx { cx, b, proc, reads: vec![], drv: HashMap::new(), resumes: vec![], loops: vec![], loc: 0 };
-    body(&mut fx)?;
+    let mut fx = Fx { cx, b, proc, reads: vec![], drv: HashMap::new(), resumes: vec![], loops: vec![], loc: 0, frames: vec![] };
+    let (out, keep) = body(&mut fx)?;
     fx.b.seal_all_blocks();
     fx.b.finalize();
+    if !keep {
+        return Ok((out, None));
+    }
     let id = cx.module.declare_anonymous_function(&ctx.func.signature).map_err(|e| e.to_string())?;
     cx.module.define_function(id, &mut ctx).map_err(|e| format!("internal: code generation failed: {e:?}"))?;
-    cx.funcs.push((id, proc));
+    Ok((out, Some(id)))
+}
+
+/// Compiles a process, or an instance's initialization (`NONE`), to run during the simulation.
+fn compile(cx: &mut Cx, proc: u32, body: impl FnOnce(&mut Fx) -> R<()>) -> R<()> {
+    let (_, id) = function(cx, proc, |fx| body(fx).map(|()| ((), true)))?;
+    cx.funcs.extend(id.map(|id| (id, proc)));
     Ok(())
+}
+
+/// Evaluates at elaboration: compiles `body` apart and, if it says that
+/// its code must run (its result is not known otherwise), runs it now.
+fn scratch<T>(cx: &mut Cx, body: impl FnOnce(&mut Fx) -> R<(T, bool)>) -> R<T> {
+    let (out, id) = function(cx, NONE, |fx| {
+        let result = body(fx)?;
+        let zero = fx.b.ins().iconst(I64, 0);
+        fx.b.ins().return_(&[zero]);
+        Ok(result)
+    })?;
+    if let Some(id) = id {
+        cx.module.finalize_definitions().map_err(|e| e.to_string())?;
+        let f = cx.module.get_finalized_function(id);
+        rt::attach(&mut cx.k);
+        // SAFETY: `f` is a finalized function of this signature.
+        unsafe { std::mem::transmute::<*const u8, extern "C" fn() -> i64>(f)() };
+    }
+    Ok(out)
 }
 
 /// Compiles a process. `body` receives the block the process loops back
@@ -444,7 +503,7 @@ fn instance(cx: &mut Cx, ent: UnitId, arch: UnitId, path: String, mut generics: 
                         Obj::Sig { net, off: 0, ty: ty.clone() }
                     }
                     None => match &default {
-                        Some(init) => fx.constant(&ty, init)?,
+                        Some(init) => fx.constant(Some(&ty), init)?,
                         None => return fx.err(&decl, &format!("generic `{key}` has no value")),
                     },
                 };
@@ -737,17 +796,46 @@ impl<'a> Fx<'_, 'a, '_> {
 
     /// A static range: left bound, direction, length.
     fn krange(&mut self, n: &SyntaxNode) -> R<(i64, bool, u32)> {
-        match self.range(n)? {
-            (V::K(l), down, V::K(r)) => Ok((l, down, (if down { l - r } else { r - l } + 1).max(0) as u32)),
-            _ => self.err(n, "this range must be known at elaboration"),
-        }
+        let (l, down, r) = self.statics(n, |fx| {
+            let (l, down, r) = fx.range(n)?;
+            Ok((down, [l, r]))
+        })
+        .map(|(down, [l, r])| (l, down, r))?;
+        Ok((l, down, (if down { l - r } else { r - l } + 1).max(0) as u32))
     }
 
     fn kint(&mut self, n: &SyntaxNode) -> R<i64> {
-        match self.expr(n, None)?.1 {
-            V::K(k) => Ok(k),
-            V::S(_) => self.err(n, "this value must be known at elaboration"),
+        self.statics(n, |fx| Ok(((), [fx.expr(n, None)?.1]))).map(|((), [k])| k)
+    }
+
+    /// Values that must be known at elaboration. What is not a constant of
+    /// the code (a function call, say) is computed by running it now.
+    fn statics<T, const N: usize>(&mut self, n: &SyntaxNode, values: impl FnOnce(&mut Fx) -> R<(T, [V; N])>) -> R<(T, [i64; N])> {
+        let known = |vals: [V; N]| match vals.map(|v| if let V::K(k) = v { Some(k) } else { None }) {
+            ks if ks.iter().all(|k| k.is_some()) => Some(ks.map(|k| k.unwrap())),
+            _ => None,
+        };
+        if !self.frames.is_empty() {
+            // Inside a subprogram, values may depend on its parameters: nothing can run now.
+            let (out, vals) = values(self)?;
+            return match known(vals) {
+                Some(ks) => Ok((out, ks)),
+                None => self.unsupported(n, "a bound or length that depends on a subprogram's parameters"),
+            };
         }
+        let (out, ks, slot) = scratch(self.cx, |fx| {
+            let (out, vals) = values(fx)?;
+            if let Some(ks) = known(vals) {
+                return Ok(((out, ks, 0), false));
+            }
+            let slot = fx.cx.k.alloc(8 * N) as i64;
+            for (i, v) in vals.into_iter().enumerate() {
+                fx.store(V::K(slot), 8 * i as i64, &Ty::Int(0), v);
+            }
+            Ok(((out, [0; N], slot), true))
+        })?;
+        // SAFETY: when not null, `slot` holds the N values the code just stored.
+        Ok((out, if slot == 0 { ks } else { std::array::from_fn(|i| unsafe { *(slot as *const i64).add(i) }) }))
     }
 
     // Names.
@@ -761,32 +849,30 @@ impl<'a> Fx<'_, 'a, '_> {
             K::NAME | K::SELECTED_NAME => {
                 let Some((d, decl)) = self.target(n) else { return self.err(n, &format!("unresolved name `{}`", n.text())) };
                 let at = |addr: usize, ty: &Ty| Place { sig: None, addr: V::K(addr as i64), noff: V::K(0), ty: ty.clone(), konst: None };
-                match self.cx.scope.get(&d).cloned() {
-                    Some(Obj::Const(k, ty)) => Ok(Place { konst: Some(k), ..at(0, &ty) }),
-                    Some(Obj::Mem(addr, ty)) => Ok(at(addr, &ty)),
-                    Some(Obj::Sig { net, off, ty }) => {
+                let obj = match self.cx.scope.get(&d).or(self.cx.globals.get(&d)).cloned() {
+                    Some(obj) => obj,
+                    None if decl.kind == DeclKind::Constant => {
+                        // A package constant: computed once, at its first use.
+                        let node = self.decl_node(decl, &[K::CONSTANT_DECL])?;
+                        let Some(init) = after(&node, K::COLON_EQ) else { return self.unsupported(n, "a deferred constant") };
+                        let obj = self.in_file(decl.file, |fx| {
+                            let ind = child(&node, K::SUBTYPE_INDICATION).ok_or("internal: constant without a subtype")?;
+                            let ty = fx.subtype(&ind)?;
+                            fx.eager(Some(&ty), &init)
+                        })?;
+                        self.cx.globals.insert(d, obj.clone());
+                        obj
+                    }
+                    None => return self.unsupported(n, &format!("`{}` ({})", n.text(), decl.kind.describe())),
+                };
+                match obj {
+                    Obj::Const(k, ty) => Ok(Place { konst: Some(k), ..at(0, &ty) }),
+                    Obj::Mem(addr, ty) => Ok(at(addr, &ty)),
+                    Obj::At(addr, ty) => Ok(Place { addr, ..at(0, &ty) }),
+                    Obj::Sig { net, off, ty } => {
                         let cur = self.cx.k.nets[net as usize].cur as usize;
                         Ok(Place { sig: Some(net), noff: V::K(off as i64), ..at(cur + off as usize, &ty) })
                     }
-                    None if decl.kind == DeclKind::Constant => {
-                        // A package constant: its value is computed where it is used.
-                        let node = self.decl_node(decl, &[K::CONSTANT_DECL])?;
-                        let Some(init) = after(&node, K::COLON_EQ) else { return self.unsupported(n, "a deferred constant") };
-                        let (ty, v) = self.in_file(decl.file, |fx| {
-                            let ind = child(&node, K::SUBTYPE_INDICATION).ok_or("internal: constant without a subtype")?;
-                            let ty = fx.subtype(&ind)?;
-                            fx.expr(&init, Some(&ty))
-                        })?;
-                        match v {
-                            V::K(k) if ty.arr().is_none() => {
-                                self.cx.scope.insert(d, Obj::Const(k, ty.clone()));
-                                Ok(Place { konst: Some(k), ..at(0, &ty) })
-                            }
-                            _ if ty.arr().is_some() => Ok(Place { addr: v, ..at(0, &ty) }),
-                            _ => self.unsupported(n, "a package constant computed at run time"),
-                        }
-                    }
-                    None => self.unsupported(n, &format!("`{}` ({})", n.text(), decl.kind.describe())),
                 }
             }
             K::CALL_EXPR => {
@@ -891,7 +977,9 @@ impl<'a> Fx<'_, 'a, '_> {
                         Some(f) => Ok((Ty::Time, V::K(f))),
                         None => self.unsupported(n, "this physical unit"),
                     },
-                    DeclKind::Function => self.builtin(n, decl, &[]),
+                    DeclKind::Function | DeclKind::Alias if ids.iter().any(|d| self.cx.an.decl(*d).is_some_and(|d| d.kind == DeclKind::Function)) => {
+                        self.call_fn(n, &ids, None)
+                    }
                     _ => {
                         let p = self.place(n)?;
                         Ok(self.load(&p))
@@ -903,7 +991,12 @@ impl<'a> Fx<'_, 'a, '_> {
                 if head.kind() == K::ATTRIBUTE_NAME {
                     return self.attribute(&head, &args(n));
                 }
-                match self.target(&head).filter(|_| matches!(head.kind(), K::NAME | K::SELECTED_NAME)) {
+                let named = matches!(head.kind(), K::NAME | K::SELECTED_NAME);
+                let ids = last_ident(&head).filter(|_| named).map(|t| self.targets(&t)).unwrap_or_default();
+                if ids.iter().any(|d| self.cx.an.decl(*d).is_some_and(|d| d.kind == DeclKind::Function)) {
+                    return self.call_fn(n, &ids, Some(n));
+                }
+                match self.target(&head).filter(|_| named) {
                     Some((d, decl)) if matches!(decl.kind, DeclKind::Type | DeclKind::Subtype) => {
                         let to = self.mark(d)?;
                         let [arg] = args(n).try_into().map_err(|_| self.loc_text(n) + ": a type conversion takes one value")?;
@@ -914,7 +1007,6 @@ impl<'a> Fx<'_, 'a, '_> {
                             _ => self.unsupported(n, "this type conversion"),
                         }
                     }
-                    Some((_, decl)) if decl.kind == DeclKind::Function => self.builtin(n, decl, &args(n)),
                     _ => {
                         let p = self.place(n)?;
                         Ok(self.load(&p))
@@ -1293,9 +1385,6 @@ impl<'a> Fx<'_, 'a, '_> {
     /// The functions of `std` and `ieee` that the kernel implements.
     fn builtin(&mut self, n: &SyntaxNode, decl: &Decl, args: &[SyntaxNode]) -> R<(Ty, V)> {
         let name = decl.name.as_str();
-        if self.cx.std_name(DeclId { unit: decl.parent.map_or(u32::MAX, |p| p.unit), index: 0 }).is_none() {
-            return self.unsupported(n, &format!("a call to the user function `{name}`"));
-        }
         let argc = |fx: &Self, count: usize| if args.len() == count { Ok(()) } else { fx.err(n, &format!("`{name}` takes {count} argument(s)")) };
         // The length of the result: a number, or the length of a vector.
         let length = |fx: &mut Self, arg: &SyntaxNode| -> R<u32> {
@@ -1358,6 +1447,203 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             _ => self.unsupported(n, &format!("the function `{name}`")),
         }
+    }
+
+    /// A function call: the user's function that accepts the arguments, else one of `std` or `ieee`.
+    fn call_fn(&mut self, n: &SyntaxNode, ids: &[DeclId], call: Option<&SyntaxNode>) -> R<(Ty, V)> {
+        let is_fn = |d: &&DeclId| self.cx.an.decl(**d).is_some_and(|d| d.kind == DeclKind::Function);
+        let (std, user): (Vec<DeclId>, Vec<DeclId>) = ids.iter().filter(is_fn).partition(|d| self.cx.std_name(**d).is_some());
+        match self.overload(n, &user, &call.map(elements).unwrap_or_default()) {
+            Ok(Some(candidate)) => {
+                let result = self.expand(n, candidate)?;
+                result.ok_or_else(|| format!("{}: this subprogram returns no value", self.loc_text(n)))
+            }
+            Err(e) if std.is_empty() => Err(e),
+            _ => match std.first() {
+                Some(d) => self.builtin(n, self.cx.decl(*d)?, &call.map(args).unwrap_or_default()),
+                None => self.err(n, "no function accepts these arguments"),
+            },
+        }
+    }
+
+    /// The body of a subprogram, and its file.
+    fn body_of(&self, d: DeclId) -> R<(FileId, SyntaxNode)> {
+        let decl = self.cx.decl(d)?;
+        let node = self.decl_node(decl, &[K::SUBPROGRAM_BODY, K::SUBPROGRAM_DECL])?;
+        if node.kind() == K::SUBPROGRAM_BODY {
+            return Ok((decl.file, node));
+        }
+        // A declaration: the body with the same specification, later in the region or in the package body.
+        let key = spec_key(&node);
+        let matching = |region: &SyntaxNode| region.children().find(|c| c.kind() == K::SUBPROGRAM_BODY && spec_key(c) == key);
+        if let Some(body) = node.parent().as_ref().and_then(matching) {
+            return Ok((decl.file, body));
+        }
+        let units = self.cx.an.units();
+        let package = &units[d.unit as usize];
+        let is_body = |u: &vfl_sema::UnitInfo| u.kind == DeclKind::PackageBody && u.primary.as_deref() == Some(package.name.as_str()) && u.library == package.library;
+        let found = units.iter().position(is_body).and_then(|u| Some((units[u].file, matching(&self.cx.unit_node(u as UnitId).ok()?)?)));
+        found.ok_or_else(|| format!("no body found for the subprogram `{}`", decl.name))
+    }
+
+    fn compatible(&self, formal: &Ty, actual: &Ty) -> bool {
+        match (formal, actual) {
+            (Ty::Arr(f), Ty::Arr(a)) => f.elem == a.elem && (f.base == a.base || self.cx.cls(formal) == self.cx.cls(actual)),
+            (Ty::Int(_), Ty::Int(_)) => true,
+            _ => formal == actual,
+        }
+    }
+
+    /// The user subprogram among `ids` that a call denotes, if one accepts the arguments.
+    fn overload(&mut self, n: &SyntaxNode, ids: &[DeclId], elements: &[SyntaxNode]) -> R<Option<Candidate>> {
+        let mut bodies: Vec<(FileId, SyntaxNode)> = vec![];
+        let mut missing = None;
+        for d in ids {
+            match self.body_of(*d) {
+                Ok(b) if bodies.iter().any(|x| x.0 == b.0 && x.1.text_range() == b.1.text_range()) => {}
+                Ok(b) => bodies.push(b),
+                Err(e) => missing = Some(e),
+            }
+        }
+        let formals_of = |body: &SyntaxNode| -> Vec<Formal> {
+            let decls = body.children().next().into_iter().flat_map(|spec| spec.descendants().filter(|d| d.kind() == K::INTERFACE_OBJECT_DECL));
+            decls.flat_map(|d| child(&d, K::IDENT_LIST).iter().flat_map(idents).map(|id| (id, d.clone())).collect::<Vec<_>>()).collect()
+        };
+        // The actual of each formal; `None` if the call does not fit the profile.
+        let associate = |formals: &[Formal]| -> Option<Vec<Option<SyntaxNode>>> {
+            let mut actuals = vec![None; formals.len()];
+            for (i, e) in elements.iter().enumerate() {
+                let pos = match has(e, K::ARROW) {
+                    true => {
+                        let name = identifier_key(&e.children().next()?.text().to_string());
+                        formals.iter().position(|f| identifier_key(f.0.text()) == name)?
+                    }
+                    false => i,
+                };
+                *actuals.get_mut(pos)? = if has(e, K::OPEN_KW) { None } else { Some(e.children().last()?) };
+            }
+            (formals.iter().zip(&actuals)).all(|(f, a)| a.is_some() || has(&f.1, K::COLON_EQ)).then_some(actuals)
+        };
+        let mut candidates = vec![];
+        for (file, body) in bodies {
+            let formals = formals_of(&body);
+            let Some(actuals) = associate(&formals) else { continue };
+            let mut types = vec![];
+            for (_, decl) in &formals {
+                let ind = child(decl, K::SUBTYPE_INDICATION).ok_or("internal: parameter without a subtype")?;
+                types.push(self.in_file(file, |fx| fx.subtype(&ind))?);
+            }
+            candidates.push((file, body, formals, actuals, types));
+        }
+        if candidates.len() > 1 {
+            // Overloads: keep those whose parameter types accept the actuals that have a type of their own.
+            let mut fits = vec![];
+            for (_, _, _, actuals, types) in &candidates {
+                let mut ok = true;
+                for (a, fty) in actuals.iter().zip(types) {
+                    if let Some(a) = a.as_ref().filter(|a| !needs_ctx(a)) {
+                        let aty = scratch(self.cx, |fx| Ok((fx.expr(a, None)?.0, false)))?;
+                        ok &= self.compatible(fty, &aty);
+                    }
+                }
+                fits.push(ok);
+            }
+            let mut fits = fits.into_iter();
+            candidates.retain(|_| fits.next().unwrap());
+        }
+        if candidates.len() > 1 {
+            return self.unsupported(n, "this call: several overloads accept it, telling them apart by the result type");
+        }
+        match (candidates.pop(), missing) {
+            (None, Some(e)) => Err(format!("{}: {e}", self.loc_text(n))),
+            (candidate, _) => Ok(candidate),
+        }
+    }
+
+    /// Expands a call of a user subprogram in place: binds the parameters,
+    /// then compiles the body here. A function's result is returned.
+    fn expand(&mut self, n: &SyntaxNode, (file, body, formals, actuals, types): Candidate) -> R<Option<(Ty, V)>> {
+        if self.frames.iter().any(|f| f.file == file && f.body == body.text_range()) {
+            // shortcut: bodies are expanded at the call, so a subprogram cannot call itself; needs real calls.
+            return self.unsupported(n, "a recursive subprogram");
+        }
+        if self.frames.len() > 64 {
+            return self.err(n, "subprogram calls nested too deep");
+        }
+
+        let mut bound = vec![];
+        for (((id, decl), actual), fty) in formals.iter().zip(actuals).zip(&types) {
+            let fits = |fx: &Self, at: &SyntaxNode, ty: &Ty| match fty.constrained() && fty.size() != ty.size() || fty.arr().is_some() != ty.arr().is_some() {
+                true => fx.err(at, &format!("the value does not fit the parameter `{}`", id.text())),
+                false => Ok(if fty.constrained() { fty.clone() } else { ty.clone() }),
+            };
+            let obj = match actual {
+                None => {
+                    let init = after(decl, K::COLON_EQ).ok_or("internal: no default")?;
+                    self.in_file(file, |fx| fx.constant_inline(Some(fty), &init))?
+                }
+                Some(a) if has(decl, K::SIGNAL_KW) => {
+                    let p = self.place(&a)?;
+                    let (Some(net), V::K(off)) = (p.sig, p.noff) else { return self.err(&a, "a signal parameter needs a signal, not indexed by a signal") };
+                    Obj::Sig { net, off: off as u32, ty: fits(self, &a, &p.ty)? }
+                }
+                Some(a) if has(decl, K::OUT_KW) || has(decl, K::INOUT_KW) => {
+                    let p = self.place(&a)?;
+                    if p.sig.is_some() || p.konst.is_some() {
+                        return self.err(&a, &format!("the parameter `{}` needs a variable", id.text()));
+                    }
+                    // shortcut: an address computed by the code does not survive a wait inside the
+                    // procedure; copy in and out when a procedure that waits takes an indexed variable.
+                    Obj::At(p.addr, fits(self, &a, &p.ty)?)
+                }
+                Some(a) => {
+                    let (t, v) = self.expr(&a, Some(fty))?;
+                    let ty = fits(self, &a, &t)?;
+                    match v {
+                        V::K(k) if ty.arr().is_none() => Obj::Const(k, ty),
+                        _ => {
+                            // A copy: the parameter keeps its value whatever happens to the actual.
+                            let addr = self.cx.k.alloc(ty.size() as usize) as usize;
+                            self.store(V::K(addr as i64), 0, &ty, v);
+                            Obj::Mem(addr, ty)
+                        }
+                    }
+                }
+            };
+            bound.push((self.in_file(file, |fx| fx.decl_at(id))?, obj));
+        }
+        self.cx.scope.extend(bound);
+
+        let spec = body.children().next().ok_or("internal: body without specification")?;
+        let ret = match after(&spec, K::RETURN_KW) {
+            Some(mark) => Some(self.in_file(file, |fx| fx.prefix_ty(&mark))?),
+            None => None,
+        };
+        let exit = self.b.create_block();
+        self.frames.push(Frame { file, body: body.text_range(), exit, ret, result: None });
+        let (loops, loc) = (std::mem::take(&mut self.loops), self.loc);
+        let compiled = self.in_file(file, |fx| {
+            let mut statements = false;
+            for el in body.children_with_tokens() {
+                match el.as_node() {
+                    None => statements |= el.kind() == K::BEGIN_KW,
+                    Some(c) if matches!(c.kind(), K::FUNCTION_SPEC | K::PROCEDURE_SPEC | K::LABEL) => {}
+                    Some(c) if statements => fx.stmt(c)?,
+                    Some(c) => fx.decl(c)?,
+                }
+            }
+            Ok(())
+        });
+        (self.loops, self.loc) = (loops, loc);
+        let frame = self.frames.pop().unwrap();
+        compiled?;
+        self.jump_to_new(exit);
+        if spec.kind() != K::FUNCTION_SPEC {
+            return Ok(None);
+        }
+        let Some((addr, ty)) = frame.result else { return self.err(n, "the function has no return statement with a value") };
+        let v = if ty.arr().is_some() { V::K(addr as i64) } else { self.load_at(V::K(addr as i64), &ty) };
+        Ok(Some((ty, v)))
     }
 
     /// A condition: a boolean, or (VHDL-2008) a std_ulogic that is '1' or 'H'.
@@ -1427,12 +1713,33 @@ impl<'a> Fx<'_, 'a, '_> {
         Ok(())
     }
 
-    /// A constant or generic: folded when a static scalar, else stored.
-    fn constant(&mut self, ty: &Ty, init: &SyntaxNode) -> R<Obj> {
-        let (t, v) = self.expr(init, Some(ty))?;
-        let ty = if ty.constrained() { ty.clone() } else { t.clone() };
-        if t.size() != ty.size() {
-            return self.err(init, "value of the wrong length");
+    /// A constant or generic. Inside a subprogram it is computed by the
+    /// code, as it may depend on parameters; elsewhere, at elaboration.
+    fn constant(&mut self, ty: Option<&Ty>, init: &SyntaxNode) -> R<Obj> {
+        if self.frames.is_empty() { self.eager(ty, init) } else { self.constant_inline(ty, init) }
+    }
+
+    /// A constant computed now, so that what is elaborated next can use it.
+    fn eager(&mut self, ty: Option<&Ty>, init: &SyntaxNode) -> R<Obj> {
+        let obj = scratch(self.cx, |fx| {
+            let obj = fx.constant_inline(ty, init)?;
+            let run = matches!(obj, Obj::Mem(..));
+            Ok((obj, run))
+        })?;
+        Ok(match obj {
+            // SAFETY: the code that just ran stored the scalar at `addr`.
+            Obj::Mem(addr, Ty::Enum(d)) => Obj::Const(unsafe { *(addr as *const u8) } as i64, Ty::Enum(d)),
+            Obj::Mem(addr, ty) if ty.arr().is_none() => Obj::Const(unsafe { *(addr as *const i64) }, ty),
+            obj => obj,
+        })
+    }
+
+    /// A constant: folded when a static scalar, else stored by the code being compiled.
+    fn constant_inline(&mut self, ty: Option<&Ty>, init: &SyntaxNode) -> R<Obj> {
+        let (t, v) = self.expr(init, ty)?;
+        let ty = ty.filter(|ty| ty.constrained()).unwrap_or(&t).clone();
+        if t.size() != ty.size() || t.arr().is_some() != ty.arr().is_some() {
+            return self.err(init, "the value does not fit the type");
         }
         match v {
             V::K(k) if ty.arr().is_none() => Ok(Obj::Const(k, ty)),
@@ -1460,7 +1767,7 @@ impl<'a> Fx<'_, 'a, '_> {
         for id in child(n, K::IDENT_LIST).iter().flat_map(idents) {
             let d = self.decl_at(&id)?;
             let obj = match (kind, &init) {
-                (K::CONSTANT_DECL, Some(init)) => self.constant(&ty, init)?,
+                (K::CONSTANT_DECL, Some(init)) => self.constant(Some(&ty), init)?,
                 (K::CONSTANT_DECL, None) => return self.unsupported(n, "a deferred constant"),
                 _ if !ty.constrained() => return self.err(n, "an object needs a constrained type"),
                 (K::SIGNAL_DECL, _) => {
@@ -1474,6 +1781,13 @@ impl<'a> Fx<'_, 'a, '_> {
                     let addr = self.cx.k.alloc(ty.size() as usize);
                     // SAFETY: `addr` was just allocated with this length.
                     ty.default_init(unsafe { std::slice::from_raw_parts_mut(addr, ty.size() as usize) });
+                    if !self.frames.is_empty() {
+                        // A subprogram's variable starts from its default value at every call.
+                        let blank = self.cx.k.alloc(ty.size() as usize);
+                        // SAFETY: as above.
+                        ty.default_init(unsafe { std::slice::from_raw_parts_mut(blank, ty.size() as usize) });
+                        self.call(rt::rt_copy as *const () as usize, &[V::K(addr as i64), V::K(blank as i64), V::K(ty.size() as i64)]);
+                    }
                     if let Some(init) = &init {
                         let (t, v) = self.expr(init, Some(&ty))?;
                         if t.size() != ty.size() {
@@ -1492,7 +1806,7 @@ impl<'a> Fx<'_, 'a, '_> {
     /// An actual bound to a port or generic, seen with the formal's type.
     fn bind(&mut self, formal: &SyntaxNode, name: &str, ty: &Ty, actual: Obj, is_port: bool) -> R<Obj> {
         let aty = match &actual {
-            Obj::Const(_, t) | Obj::Mem(_, t) | Obj::Sig { ty: t, .. } => t,
+            Obj::Const(_, t) | Obj::Mem(_, t) | Obj::At(_, t) | Obj::Sig { ty: t, .. } => t,
         };
         let same_shape = ty.arr().is_some() == aty.arr().is_some();
         if !same_shape || ty.constrained() && ty.size() != aty.size() {
@@ -1508,6 +1822,7 @@ impl<'a> Fx<'_, 'a, '_> {
         Ok(match actual {
             Obj::Const(k, _) => Obj::Const(k, ty),
             Obj::Mem(a, _) => Obj::Mem(a, ty),
+            Obj::At(a, _) => Obj::At(a, ty),
             Obj::Sig { net, off, .. } => Obj::Sig { net, off, ty },
         })
     }
@@ -1566,7 +1881,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 }
             }),
             // A concurrent statement is a process sensitive to what it reads.
-            K::SIGNAL_ASSIGN_STMT | K::ASSERT_STMT => process(self.cx, &name, |fx, start| {
+            K::SIGNAL_ASSIGN_STMT | K::ASSERT_STMT | K::PROCEDURE_CALL_STMT => process(self.cx, &name, |fx, start| {
                 fx.jump_to_new(start);
                 fx.stmt(n)?;
                 let reads = std::mem::take(&mut fx.reads);
@@ -1666,16 +1981,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 } else if needs_ctx(&actual) && !tokens(&actual).any(|t| t.kind() == K::STRING_LITERAL) {
                     return self.unsupported(&actual, "an actual whose type comes from the formal");
                 } else if i == 0 {
-                    let (ty, v) = self.expr(&actual, None)?;
-                    match v {
-                        V::K(k) if ty.arr().is_none() => Obj::Const(k, ty),
-                        _ if ty.arr().is_some() => {
-                            let addr = self.cx.k.alloc(ty.size() as usize) as usize;
-                            self.store(V::K(addr as i64), 0, &ty, v);
-                            Obj::Mem(addr, ty)
-                        }
-                        _ => return self.err(&actual, "a generic's value must be known at elaboration"),
-                    }
+                    self.constant(None, &actual)?
                 } else {
                     // An expression as actual: a signal driven by an implied process.
                     let mark = self.reads.len();
@@ -1940,14 +2246,48 @@ impl<'a> Fx<'_, 'a, '_> {
                 Ok(())
             }
             K::PROCEDURE_CALL_STMT => {
-                let name = parts(n).next().map(|c| first_name(&c));
-                let name = name.and_then(|c| last_ident(&c)).map(|t| identifier_key(t.text())).unwrap_or_default();
+                let Some(callee) = parts(n).next() else { return self.err(n, "call without a name") };
+                let head = if callee.kind() == K::CALL_EXPR { callee.children().next().unwrap_or(callee.clone()) } else { callee.clone() };
+                let ids = last_ident(&head).map(|t| self.targets(&t)).unwrap_or_default();
+                if ids.first().is_some_and(|d| self.cx.std_name(*d).is_none()) {
+                    let Some(candidate) = self.overload(n, &ids, &elements(&callee))? else {
+                        return self.err(n, "no procedure accepts these arguments");
+                    };
+                    return self.expand(n, candidate).map(|_| ());
+                }
+                let name = last_ident(&head).map(|t| identifier_key(t.text())).unwrap_or_default();
                 if !matches!(name.as_str(), "finish" | "stop") {
                     return self.unsupported(n, &format!("a call to the procedure `{name}`"));
                 }
                 self.call(rt::rt_finish as *const () as usize, &[]);
                 let zero = self.b.ins().iconst(I64, 0);
                 self.b.ins().return_(&[zero]);
+                let dead = self.b.create_block();
+                self.b.switch_to_block(dead);
+                Ok(())
+            }
+            K::RETURN_STMT => {
+                let Some(i) = self.frames.len().checked_sub(1) else { return self.err(n, "return outside of a subprogram") };
+                if let Some(value) = parts(n).next() {
+                    let want = self.frames[i].result.as_ref().map(|r| r.1.clone()).or(self.frames[i].ret.clone());
+                    let (t, v) = self.expr(&value, want.as_ref())?;
+                    let (addr, ty) = match self.frames[i].result.clone() {
+                        Some(result) => result,
+                        None => {
+                            // The result of this call lives in memory of its own: calls do not nest in themselves.
+                            let ty = want.filter(|w| w.constrained()).unwrap_or(t.clone());
+                            let result = (self.cx.k.alloc(ty.size() as usize) as usize, ty);
+                            self.frames[i].result = Some(result.clone());
+                            result
+                        }
+                    };
+                    if t.size() != ty.size() {
+                        // shortcut: one result length per call; needs results of dynamic length.
+                        return self.unsupported(n, "a function that returns arrays of different lengths");
+                    }
+                    self.store(V::K(addr as i64), 0, &ty, v);
+                }
+                self.b.ins().jump(self.frames[i].exit, &[]);
                 let dead = self.b.create_block();
                 self.b.switch_to_block(dead);
                 Ok(())
@@ -1989,6 +2329,9 @@ impl<'a> Fx<'_, 'a, '_> {
     /// Suspends the process: on `sens` (default: what the condition reads),
     /// until `cond` holds, for at most `timeout` (-1: no limit).
     fn wait(&mut self, sens: Option<Vec<(u32, u32, u32)>>, cond: Option<SyntaxNode>, timeout: V) -> R<()> {
+        if self.proc == NONE {
+            return Err("a wait statement in a subprogram called outside of a process".into());
+        }
         let wait = self.cx.k.add_wait(self.proc);
         let resume = self.b.create_block();
         self.resumes.push(resume);
@@ -2111,6 +2454,7 @@ pub fn build(an: &Analysis, top: &str, generics: &[(String, String)]) -> R<Desig
         path: String::new(),
         funcs: vec![],
         enum_tables: HashMap::new(),
+        globals: HashMap::new(),
         boolean: standard("boolean")?,
         string: standard("string")?,
         character: standard("character")?,

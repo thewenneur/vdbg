@@ -44,6 +44,11 @@ fn features() {
 }
 
 #[test]
+fn subprograms() {
+    check("subprograms", "subprograms_tb");
+}
+
+#[test]
 fn clean_up() {
     let dir = std::env::temp_dir().join(format!("vdbg-test-clean-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("other")).unwrap();

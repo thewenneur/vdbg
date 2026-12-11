@@ -32,9 +32,10 @@ fn main() -> ExitCode {
         "vmap" => vmap(&args),
         "vcom" => vcom(&args),
         "vsim" => vsim(&args),
+        "run" => run_project(&args),
         "vdel" => vdel(&args),
         "clean" => clean(libraries().into_iter().map(|(_, dir)| dir)),
-        _ => Err("usage: vdbg <vlib|vmap|vcom|vsim|vdel|clean> [arguments]".into()),
+        _ => Err("usage: vdbg <run|vlib|vmap|vcom|vsim|vdel|clean> [arguments]".into()),
     };
     match result {
         Ok(code) => code,
@@ -134,15 +135,25 @@ fn clean(dirs: impl Iterator<Item = PathBuf>) -> Result<ExitCode, String> {
 }
 
 /// Parses and analyzes the sources of every library. Returns the analysis and how many errors `report` saw.
-fn analyze(extra: &[(String, Standard, PathBuf)], report: impl Fn(&Path) -> bool) -> Result<(Analysis, usize), String> {
+/// The sources of every library, with `extra` in place of their previous compilation.
+fn library_files(extra: &[(String, Standard, PathBuf)]) -> Vec<(String, Standard, PathBuf)> {
     let mut files: Vec<(String, Standard, PathBuf)> = vec![];
     for (lib, dir) in libraries() {
         files.extend(sources(&dir).into_iter().map(|(s, p)| (lib.clone(), s, p)));
     }
     files.retain(|(_, _, p)| !extra.iter().any(|e| e.2 == *p));
     files.extend(extra.iter().cloned());
-    let (mut inputs, mut errors) = (vec![], 0);
-    for (lib, std, path) in &files {
+    files
+}
+
+fn analyze(files: &[(String, Standard, PathBuf)], report: impl Fn(&Path) -> bool) -> Result<(Analysis, usize), String> {
+    let (mut inputs, mut errors): (Vec<FileInput>, _) = (vec![], 0);
+    for (lib, std, path) in files {
+        // A file compiled into several libraries is one input.
+        if let Some(seen) = inputs.iter_mut().find(|i| i.path == *path) {
+            seen.libraries.push(lib.clone());
+            continue;
+        }
         let bytes = std::fs::read(path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
         let text: String = String::from_utf8(bytes).unwrap_or_else(|e| e.into_bytes().iter().map(|&b| b as char).collect());
         let parsed = parse(&text, *std);
@@ -187,7 +198,7 @@ fn vcom(args: &[String]) -> Result<ExitCode, String> {
     let dir = library_dir(&lib);
     std::fs::create_dir_all(&dir).map_err(|e| format!("vcom: cannot create library `{lib}`: {e}"))?;
     let new: Vec<_> = files.iter().map(|p| (lib.clone(), std, p.clone())).collect();
-    let (analysis, errors) = analyze(&new, |p| files.iter().any(|f| f == p))?;
+    let (analysis, errors) = analyze(&library_files(&new), |p| files.iter().any(|f| f == p))?;
     for unit in analysis.units() {
         if files.contains(&analysis.files()[unit.file as usize].path) {
             println!("-- Compiling {} {}", unit.kind.describe(), unit.name);
@@ -245,11 +256,60 @@ fn vsim(args: &[String]) -> Result<ExitCode, String> {
     if !console {
         println!("# The graphical interface is not available yet: running as with -c.");
     }
-    let (analysis, errors) = analyze(&[], |_| true)?;
+    simulate(&library_files(&[]), &top, &generics, &script)
+}
+
+/// `vdbg run <top>`: simulates a top of the vfl project around the current directory. vfl finds
+/// the files, their libraries and their order, so there is nothing to compile or map first.
+fn run_project(args: &[String]) -> Result<ExitCode, String> {
+    let usage = "usage: vdbg run [-g<name>=<value>] [-do <commands>] <top>";
+    let (mut top, mut script, mut generics) = (None, vec![], vec![]);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-do" => {
+                let cmd = it.next().ok_or("run: -do needs a command or a file")?;
+                script.push(std::fs::read_to_string(cmd).unwrap_or_else(|_| cmd.clone()));
+            }
+            a if a.starts_with("-g") => {
+                let (name, value) = a[2..].split_once('=').ok_or_else(|| format!("run: malformed generic `{a}`"))?;
+                generics.push((name.to_string(), value.to_string()));
+            }
+            a if a.starts_with('-') => return Err(format!("run: unknown option `{a}`\n{usage}")),
+            name => top = Some(name.to_string()),
+        }
+    }
+    let top = top.ok_or(usage)?;
+    if script.is_empty() {
+        script.push("run -all; quit".into());
+    }
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let project = vfl_project::Project::load(vfl_project::find_root(&cwd)).map_err(|e| format!("run: {e}"))?;
+    for (path, why) in &project.unreadable {
+        println!("** Warning: cannot read `{}`: {why}", path.display());
+    }
+    // With the top: checks that it exists, in one library.
+    vfl_project::compile_order(&project, Some(&top)).map_err(|e| format!("run: {e}"))?;
+    // shortcut: every file of the project is loaded, as the order vfl gives for one top leaves out
+    // the entities that components bind to by default; propose that to vfl when projects get large.
+    let order = vfl_project::compile_order(&project, None).map_err(|e| format!("run: {e}"))?;
+    let (vhdl, verilog): (Vec<_>, Vec<_>) = order.steps.into_iter().partition(|s| s.language == vfl_project::Language::Vhdl);
+    if !verilog.is_empty() {
+        println!("# ** Warning: {} Verilog files left out: Verilog is not supported yet.", verilog.len());
+    }
+    let standard = project.config.standard();
+    let files: Vec<_> = vhdl.into_iter().map(|s| (s.library.to_ascii_lowercase(), standard, s.path)).collect();
+    println!("# vdbg run {}: {} files of the project at {}", args.join(" "), files.len(), project.root.dir.display());
+    simulate(&files, top.rsplit('.').next().unwrap_or(&top), &generics, &script)
+}
+
+/// Elaborates `top` from `files` and runs the commands of `script`, then those of the standard input.
+fn simulate(files: &[(String, Standard, PathBuf)], top: &str, generics: &[(String, String)], script: &[String]) -> Result<ExitCode, String> {
+    let (analysis, errors) = analyze(files, |_| true)?;
     if errors > 0 {
         return Err("vsim: the design has errors".into());
     }
-    let mut design = cg::build(&analysis, &top, &generics).map_err(|e| format!("(vsim) {e}"))?;
+    let mut design = cg::build(&analysis, top, generics).map_err(|e| format!("(vsim) {e}"))?;
     let k = &mut design.k;
     println!("# Loading {top}");
 

@@ -86,3 +86,20 @@ fn clean_up() {
     let left: Vec<_> = std::fs::read_dir(dir.join("other")).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(left, ["keep.txt"]);
 }
+
+#[test]
+fn project() {
+    // No vlib or vcom: `run` finds the sources below the current directory.
+    let dir = std::env::temp_dir().join(format!("vdbg-test-project-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("rtl")).unwrap();
+    std::fs::write(dir.join("vfl.toml"), "").unwrap();
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/counter.vhd"), dir.join("rtl/counter.vhd")).unwrap();
+    let out = run(&dir, &["run", "counter_tb"]);
+    let golden = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/counter.transcript")).unwrap();
+    // The same messages as with vlib, vcom and vsim.
+    let messages = |t: &str| t.lines().filter(|l| l.starts_with("# ** ")).map(str::to_string).collect::<Vec<_>>();
+    assert!(!messages(&golden).is_empty() && messages(&out) == messages(&golden), "{out}");
+    assert!(!dir.join("work").exists());
+    let missing = Command::new(env!("CARGO_BIN_EXE_vdbg")).args(["run", "nothing"]).current_dir(&dir).output().unwrap();
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no entity or configuration `nothing`"));
+}

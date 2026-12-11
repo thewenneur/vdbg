@@ -88,6 +88,9 @@ off (`-gTRACE_SIMLOG_EN=false`): over the first 2 ms of simulated time the
 messages and their times are the same as GHDL's, and so are the 3329 signals
 that both simulators write to a VCD file over the first 52 us.
 
+Those 2 ms take vdbg 27 s where GHDL 4.1 (mcode) needs 135 s on the same
+machine. No comparison with ModelSim/Questa has been made yet.
+
 ## Not supported yet
 
 Anything else is refused with an error that names the construct and its line;

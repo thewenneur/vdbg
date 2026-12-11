@@ -2386,8 +2386,13 @@ impl<'a> Fx<'_, 'a, '_> {
                 }
                 match sens {
                     Some(list) => {
+                        let edge = if list.is_some() { fx.clock_edge(n) } else { None };
                         let list = list.unwrap_or_else(|| std::mem::take(&mut fx.reads));
-                        fx.wait(Some(list), None, V::K(-1))
+                        fx.wait(Some(list), None, V::K(-1))?;
+                        if let Some(edge) = edge {
+                            fx.cx.k.waits.last_mut().unwrap().edges.push(edge);
+                        }
+                        Ok(())
                     }
                     None if fx.resumes.is_empty() => fx.err(n, "a process with neither a sensitivity list nor a wait statement never suspends"),
                     None => Ok(()),
@@ -2535,6 +2540,65 @@ impl<'a> Fx<'_, 'a, '_> {
         }
         let [generics, ports] = maps;
         instance(self.cx, ent, arch, path, generics, ports)
+    }
+
+    /// The clock edge a process waits for, when running it at any other event of
+    /// the clock could do nothing: its body is `if rising_edge(clk) then ... end if;`,
+    /// or that with a first branch that only assigns constants (an asynchronous reset).
+    fn clock_edge(&mut self, process: &SyntaxNode) -> Option<(u32, u32, bool)> {
+        let body: Vec<SyntaxNode> = process.children_with_tokens().skip_while(|e| e.kind() != K::BEGIN_KW).filter_map(|e| e.into_node()).collect();
+        let [stmt] = body.as_slice() else { return None };
+        if stmt.kind() != K::IF_STMT || has(stmt, K::ELSE_KW) {
+            return None;
+        }
+        // Conditions and the statements of each branch.
+        let mut branches: Vec<(SyntaxNode, Vec<SyntaxNode>)> = vec![];
+        for c in parts(stmt) {
+            match c.prev_sibling_or_token().and_then(prev_token_kind) {
+                Some(K::IF_KW | K::ELSIF_KW) => branches.push((c, vec![])),
+                _ => branches.last_mut()?.1.push(c),
+            }
+        }
+        // Only declarations whose value cannot change while the simulation runs.
+        let fixed = |fx: &Self, t: &SyntaxToken| {
+            let kinds = fx.targets(t).into_iter().filter_map(|d| fx.cx.an.decl(d)).map(|d| d.kind);
+            let ok = |k| matches!(k, DeclKind::Constant | DeclKind::Generic { .. } | DeclKind::EnumLiteral | DeclKind::Type | DeclKind::Subtype | DeclKind::GenerateParameter);
+            kinds.into_iter().all(ok)
+        };
+        let reset_ok = |fx: &Self, s: &SyntaxNode| {
+            let all = s.descendants_with_tokens().filter_map(|e| e.into_token()).filter(|t| matches!(t.kind(), K::IDENT | K::EXT_IDENT));
+            s.kind() == K::SIGNAL_ASSIGN_STMT && child(s, K::WAVEFORM).is_some() && !s.text().to_string().to_ascii_lowercase().contains("after") && all.skip(1).all(|t| fixed(fx, &t))
+        };
+        let (cond, clocked) = match branches.as_slice() {
+            [(cond, _)] => (cond.clone(), true),
+            [(_, reset), (cond, _)] => (cond.clone(), reset.iter().all(|s| reset_ok(self, s))),
+            _ => return None,
+        };
+        // `rising_edge(clk)`, possibly `and`ed with an enable.
+        let mut call = cond;
+        loop {
+            call = match call.kind() {
+                K::PAREN_EXPR => call.children().next()?,
+                K::BINARY_EXPR if has(&call, K::AND_KW) => call.children().find(|c| c.text().to_string().to_ascii_lowercase().contains("_edge"))?,
+                _ => break,
+            };
+        }
+        let name = last_ident(&call.children().next().filter(|_| call.kind() == K::CALL_EXPR)?).map(|t| identifier_key(t.text()))?;
+        let rising = match name.as_str() {
+            "rising_edge" => true,
+            "falling_edge" => false,
+            _ => return None,
+        };
+        let [clk] = args(&call).try_into().ok()?;
+        let p = self.place(&clk).ok()?;
+        // The reset condition must not look at the clock.
+        if branches.len() == 2 && branches[0].0.text().to_string().to_ascii_lowercase().contains(&clk.text().to_string().to_ascii_lowercase()) {
+            return None;
+        }
+        match (clocked, p.sig, p.noff, self.cx.cls(&p.ty)) {
+            (true, Some(net), V::K(off), Cls::Logic) => Some((net, off as u32, rising)),
+            _ => None,
+        }
     }
 
     /// A port associated piece by piece: `data(7 downto 0) => a, data(8) => b`.
@@ -3106,6 +3170,8 @@ fn bit_string(text: &str) -> Option<Vec<char>> {
 pub fn build(an: &Analysis, top: &str, generics: &[(String, String)]) -> R<Design> {
     let mut flags = settings::builder();
     flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
+    // The verifier checks the code this file builds: worth its time in debug builds only.
+    flags.set("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" }).map_err(|e| e.to_string())?;
     let isa = cranelift_native::builder().map_err(|e| e.to_string())?;
     let isa = isa.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())?;
     let call_conv = isa.default_call_conv();

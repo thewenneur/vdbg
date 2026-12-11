@@ -89,6 +89,8 @@ architecture sim of mixed_tb is
   signal level : real := 0.25;
   signal flags : std_ulogic_vector(2 downto 0) := "000";
   signal as_bit : bit;
+  signal rst : std_ulogic := '1';
+  signal ticks : unsigned(3 downto 0) := "1010";
 begin
   clk <= not clk after 5 ns;
 
@@ -104,6 +106,17 @@ begin
       for i in 0 to 1 loop
         b.ack(i) <= lo(i);
       end loop;
+    end if;
+  end process;
+
+  -- An asynchronous reset, released between two clock edges.
+  rst <= '0' after 12 ns;
+  process (clk, rst)
+  begin
+    if rst = '1' then
+      ticks <= (others => '0');
+    elsif falling_edge(clk) then
+      ticks <= ticks + 1;
     end if;
   end process;
 
@@ -123,12 +136,12 @@ begin
     report pick(en_c(0), "first", "second one") & " / " & pick(en_c(1), "first", "second one");
     wait until rising_edge(clk);
     wait until rising_edge(clk);
-    report "data " & to_hstring(b.data) & " ack " & to_string(b.ack) & " done " & std_ulogic'image(b.done) & " flags " & to_string(flags);
+    report "data " & to_hstring(b.data) & " ack " & to_string(b.ack) & " done " & std_ulogic'image(b.done) & " flags " & to_string(flags) & " ticks " & to_string(ticks);
     report "bit " & bit'image(as_bit) & " back " & std_ulogic'image(to_stdulogic(as_bit)) & " max " & integer'image(maximum(3, 7));
     level <= round(2.5 * level * 10.0) + floor(-0.5) + sqrt(16.0);
     period := 10 ns * 1.5;
     wait for period;
-    report "level*1000 = " & integer'image(integer(level * 1000.0)) & " at " & time'image(now);
+    report "level*1000 = " & integer'image(integer(level * 1000.0)) & " at " & time'image(now) & " ticks " & to_string(ticks);
     if level >= 9.0 and level <= 9.25 then
       report "2**0.5*1e6 = " & integer'image(integer(2.0 ** 0.5 * 1.0e6)) & ", log2(1024) = " & integer'image(integer(log2(1024.0)));
     end if;

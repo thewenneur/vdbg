@@ -334,16 +334,13 @@ fn run_project(args: &[String]) -> Result<ExitCode, String> {
     for (path, why) in &project.unreadable {
         println!("** Warning: cannot read `{}`: {why}", path.display());
     }
-    // With the top: checks that it exists, in one library.
-    vfl_project::compile_order(&project, Some(&top)).map_err(|e| format!("run: {e}"))?;
-    // shortcut: every file of the project is loaded, as the order vfl gives for one top leaves out
-    // the entities that components bind to by default; propose that to vfl when projects get large.
-    let order = vfl_project::compile_order(&project, None).map_err(|e| format!("run: {e}"))?;
+    // Only what the top needs: an error in an unrelated file of the project does not matter.
+    let order = vfl_project::compile_order(&project, Some(&top)).map_err(|e| format!("run: {e}"))?;
     let (vhdl, verilog): (Vec<_>, Vec<_>) = order.steps.into_iter().partition(|s| s.language == vfl_project::Language::Vhdl);
     let verilog: Vec<PathBuf> = verilog.into_iter().map(|s| s.path).collect();
     let standard = project.config.standard();
     let files: Vec<_> = vhdl.into_iter().map(|s| (s.library.to_ascii_lowercase(), standard, s.path)).collect();
-    println!("# vdbg run {}: {} files of the project at {}", args.join(" "), files.len(), project.root.dir.display());
+    println!("# vdbg run {}: {} files of the project at {}", args.join(" "), files.len() + verilog.len(), project.root.dir.display());
     simulate(&files, &verilog, top.rsplit('.').next().unwrap_or(&top), &generics, &script)
 }
 

@@ -1,0 +1,88 @@
+# vdbg
+
+A compiled VHDL simulator and debugger in Rust, meant as an open-source
+replacement for ModelSim/Questa: the same commands for scripts and CI, and
+(later) a GUI for debugging.
+
+vdbg parses and resolves names with [vfl](https://github.com/thewenneur/vhdl-fmt-lint),
+elaborates the design, compiles every process to native code with
+[Cranelift](https://cranelift.dev), and runs it on an event-driven kernel.
+
+**Status: early.** The pipeline works end to end on a subset of VHDL. It does
+not run real projects yet; see "Not supported yet".
+
+## Usage
+
+    cargo build --release
+    alias vdbg=target/release/vdbg
+
+    vdbg vlib work
+    vdbg vcom -2008 tests/counter.vhd
+    vdbg vsim -c -do "vcd file wave.vcd; run -all; quit" counter_tb
+
+A link to the binary named `vlib`, `vmap`, `vcom` or `vsim` runs that command,
+so existing scripts work unchanged.
+
+| Command | Supported |
+|---|---|
+| `vlib <lib>` | creates the library directory |
+| `vmap <lib> <dir>` | writes the mapping to `modelsim.ini` |
+| `vcom [-work <lib>] [-93\|-2008\|-2019] <files>` | syntax and name errors are reported as `** Error: file(line): ...`; the default standard is 2008 |
+| `vsim -c [-do <commands or file>] [-g<name>=<value>] <top>` | commands: `run [-all \| <time> [unit]]`, `vcd file <path>`, `echo`, `quit [-code <n>]`; without `-do`, commands are read from standard input |
+
+Assertion and report messages follow ModelSim's transcript format
+(`# ** Note: ...` then `#    Time: ...`). `vcd file` dumps every signal of
+the design.
+
+## What works
+
+- Entities, architectures, generics, ports, component and entity
+  instantiation, `for ... generate` and `if ... generate`.
+- Processes with sensitivity lists, `process (all)`, and `wait on / until /
+  for`; concurrent, conditional and sequential signal assignments, with
+  `after`, `transport` and several waveform elements; concurrent assertions.
+- `if`, `case`, `for` and `while` loops, `exit`, `next`, variables, `assert`,
+  `report`, `std.env.finish` and `stop`.
+- Types: enumerations, integers, `time`, one-dimensional arrays;
+  `std_logic_1164` (resolution with several drivers, logical operators,
+  `rising_edge`, `falling_edge`), `numeric_std` (`+ - * / rem mod`,
+  comparisons, `to_integer`, `to_unsigned`, `to_signed`, `resize`,
+  `shift_left`, `shift_right`), constants in packages.
+- Aggregates, slices, indexing (checked at run time), concatenation, bit
+  string literals, `'event`, `'range`, `'length`, `'left`, `'right`, `'high`,
+  `'low`, `'image`, `to_string`, `to_hstring`.
+
+`tests/features.vhd` exercises all of it. Its transcript is identical to
+GHDL 4.1's (same messages at the same simulation times); `cargo test` checks
+that it stays so.
+
+## Not supported yet
+
+Anything else is refused with an error that names the construct and its line;
+nothing is silently ignored. The main gaps, in the order planned:
+
+1. User functions and procedures, records, arrays of arrays and
+   multi-dimensional arrays, `real`, access and file types, `textio`.
+2. Selected assignments, `block`, configurations, aliases, deferred constants,
+   package bodies, shared variables.
+3. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,
+   `std_logic_arith`, fixed and floating point).
+4. Verilog and SystemVerilog, and mixed-language designs.
+5. Tcl (`.do` scripts with variables or control flow), `force`, `examine`,
+   breakpoints, and the GUI.
+
+Known shortcuts are marked `shortcut:` in the code, each with the condition
+under which it must be replaced. The ones a user can meet:
+
+- `numeric_std` operands are limited to 127 bits.
+- An inertial assignment rejects every pulse scheduled earlier on the same
+  driver; the LRM keeps a pulse that ends in the new value.
+- A library stores source paths, and `vsim` re-analyzes them at start-up.
+- Enumeration signals other than two-valued ones are dumped to the VCD as
+  their position number.
+- `time'image` prints in the largest unit that is exact (`45 ns`), as ModelSim
+  does at a 1 ns resolution; there is no `-t` resolution option yet.
+
+## License
+
+MIT or Apache-2.0, at your option.

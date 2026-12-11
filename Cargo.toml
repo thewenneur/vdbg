@@ -1,0 +1,21 @@
+[package]
+name = "vdbg"
+description = "VHDL/Verilog compiled simulator and debugger, ModelSim/Questa compatible"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/thewenneur/vdbg"
+
+[dependencies]
+vfl-syntax = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "842f62ee38fe5cb844e653c2a73917f28b091847" }
+vfl-sema = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "842f62ee38fe5cb844e653c2a73917f28b091847" }
+cranelift-codegen = "0.131"
+cranelift-frontend = "0.131"
+cranelift-jit = "0.131"
+cranelift-module = "0.131"
+cranelift-native = "0.131"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

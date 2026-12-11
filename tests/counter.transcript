@@ -1,0 +1,4 @@
+# vsim -c -do vcd file out.vcd; run -all; quit counter_tb
+# Loading counter_tb
+# ** Note: count = 4
+#    Time: 216 ns  Iteration: 0  Process: /counter_tb/stim File: <tests>/counter.vhd(62)

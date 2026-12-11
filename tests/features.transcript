@@ -1,0 +1,56 @@
+# vsim -c -do vcd file out.vcd; run -all; quit features_tb
+# Loading features_tb
+# ** Note: bit '0' at 45 ns
+#    Time: 45 ns  Iteration: 0  Process: /features_tb/monitor File: <tests>/features.vhd(143)
+# ** Note: bit '1' at 55 ns
+#    Time: 55 ns  Iteration: 0  Process: /features_tb/monitor File: <tests>/features.vhd(143)
+# ** Note: bit '0' at 65 ns
+#    Time: 65 ns  Iteration: 0  Process: /features_tb/monitor File: <tests>/features.vhd(143)
+# ** Note: bit '1' at 75 ns
+#    Time: 75 ns  Iteration: 0  Process: /features_tb/monitor File: <tests>/features.vhd(143)
+# ** Note: bit '0' at 85 ns
+#    Time: 85 ns  Iteration: 0  Process: /features_tb/monitor File: <tests>/features.vhd(143)
+# ** Note: bit '0' at 95 ns
+#    Time: 95 ns  Iteration: 0  Process: /features_tb/monitor File: <tests>/features.vhd(143)
+# ** Note: bit '1' at 105 ns
+#    Time: 105 ns  Iteration: 0  Process: /features_tb/monitor File: <tests>/features.vhd(143)
+# ** Note: bit '0' at 115 ns
+#    Time: 115 ns  Iteration: 0  Process: /features_tb/monitor File: <tests>/features.vhd(143)
+# ** Note: bit '1' at 125 ns
+#    Time: 125 ns  Iteration: 0  Process: /features_tb/monitor File: <tests>/features.vhd(143)
+# ** Note: bit '0' at 135 ns
+#    Time: 135 ns  Iteration: 0  Process: /features_tb/monitor File: <tests>/features.vhd(143)
+# ** Note: serializer done, busy='0' parity=01100011
+#    Time: 135 ns  Iteration: 2  Process: /features_tb/stim File: <tests>/features.vhd(163)
+# ** Note: v + 200 = 4 hex 04
+#    Time: 135 ns  Iteration: 2  Process: /features_tb/stim File: <tests>/features.vhd(167)
+# ** Note: shifted = 00010001
+#    Time: 135 ns  Iteration: 2  Process: /features_tb/stim File: <tests>/features.vhd(169)
+# ** Note: signed = 17
+#    Time: 135 ns  Iteration: 2  Process: /features_tb/stim File: <tests>/features.vhd(170)
+# ** Note: resize = 000001 0001
+#    Time: 135 ns  Iteration: 2  Process: /features_tb/stim File: <tests>/features.vhd(171)
+# ** Note: mul = 1 len 8
+#    Time: 135 ns  Iteration: 2  Process: /features_tb/stim File: <tests>/features.vhd(172)
+# ** Note: acc = 4 div 1 mod 2 rem -1
+#    Time: 135 ns  Iteration: 4  Process: /features_tb/stim File: <tests>/features.vhd(179)
+# ** Note: total = 12 n = 5 2**10 = 1024
+#    Time: 135 ns  Iteration: 4  Process: /features_tb/stim File: <tests>/features.vhd(190)
+# ** Note: bus a = 1010 comb = 1001
+#    Time: 136 ns  Iteration: 0  Process: /features_tb/stim File: <tests>/features.vhd(195)
+# ** Error: bus contention value wrong: 1010
+#    Time: 136 ns  Iteration: 1  Process: /features_tb/line__146 File: <tests>/features.vhd(146)
+# ** Note: bus ab = XX10 comb = XX01
+#    Time: 137 ns  Iteration: 0  Process: /features_tb/stim File: <tests>/features.vhd(198)
+# ** Note: bus b = 0110 comb = 0101
+#    Time: 138 ns  Iteration: 0  Process: /features_tb/stim File: <tests>/features.vhd(201)
+# ** Note: bus z = ZZZZ comb = ----
+#    Time: 139 ns  Iteration: 0  Process: /features_tb/stim File: <tests>/features.vhd(204)
+# ** Note: slow rose: '1' at 146 ns
+#    Time: 146 ns  Iteration: 0  Process: /features_tb/stim File: <tests>/features.vhd(209)
+# ** Note: slow fell: '0' at 149 ns
+#    Time: 149 ns  Iteration: 0  Process: /features_tb/stim File: <tests>/features.vhd(211)
+# ** Note: pulse after preemption: '0'
+#    Time: 169 ns  Iteration: 0  Process: /features_tb/stim File: <tests>/features.vhd(215)
+# ** Note: timeout at 184 ns stop=false
+#    Time: 184 ns  Iteration: 0  Process: /features_tb/stim File: <tests>/features.vhd(217)

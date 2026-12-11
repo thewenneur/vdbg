@@ -6,12 +6,19 @@
 
 use vfl_verilog_syntax::{SyntaxKind as VK, SyntaxNode as VNode};
 
+use std::rc::Rc;
+
 use super::*;
+
+/// Where each line of a text with its included files in place comes from: file and line.
+type Lines = Vec<(Rc<str>, u32)>;
 
 #[derive(Default)]
 pub(super) struct State {
     /// Every module, by name, with the path of its file.
-    pub modules: HashMap<String, (VNode, String)>,
+    pub modules: HashMap<String, (VNode, String, Rc<Lines>)>,
+    /// What `vsim +name[=value]` gave, without the `+`.
+    pub plusargs: Vec<String>,
     /// The driver that all procedural assignments to a net share: the last write wins.
     drv: HashMap<u32, u32>,
 }
@@ -61,6 +68,7 @@ struct Scope {
     /// The ports of the module, in order.
     ports: Vec<String>,
     file: String,
+    lines: Rc<Lines>,
     path: String,
 }
 
@@ -108,15 +116,20 @@ fn ident(n: &VNode) -> Option<String> {
     name.map(|n| n.text().to_string().trim().to_string())
 }
 
-fn verr<T>(sc: &Scope, n: &VNode, msg: &str) -> R<T> {
+/// The file and the line where `n` starts: an included file has lines of its own.
+fn place<'s>(sc: &'s Scope, n: &VNode) -> (&'s str, u32) {
     let start = usize::from(n.text_range().start());
-    let text = n
-        .ancestors()
-        .last()
-        .map(|r| r.text().to_string())
-        .unwrap_or_default();
-    let line = text.get(..start).map_or(0, |t| t.matches('\n').count()) + 1;
-    Err(format!("{}({line}): {msg}", sc.file))
+    let text = n.ancestors().last().map(|r| r.text().to_string());
+    let line = text.map_or(0, |t| t.get(..start).map_or(0, |t| t.matches('\n').count()));
+    match sc.lines.get(line) {
+        Some((file, line)) => (file, *line),
+        None => (&sc.file, line as u32 + 1),
+    }
+}
+
+fn verr<T>(sc: &Scope, n: &VNode, msg: &str) -> R<T> {
+    let (file, line) = place(sc, n);
+    Err(format!("{file}({line}): {msg}"))
 }
 
 fn unsupported<T>(sc: &Scope, n: &VNode, what: &str) -> R<T> {
@@ -326,7 +339,141 @@ fn konst(sc: &Scope, n: &VNode) -> R<i64> {
             let v = konst(sc, &arg)?.max(1) as u64;
             Ok((64 - (v - 1).leading_zeros()) as i64)
         }
+        VK::CALL_EXPR => {
+            let name = k.first().map(|h| h.text().to_string().trim().to_string());
+            let Some(Sym::Sub(decl)) = sc.syms.get(&name.clone().unwrap_or_default()) else {
+                return verr(sc, n, "this is not a constant expression");
+            };
+            let args = kid(n, VK::ARG_LIST).map(|a| kids(&a)).unwrap_or_default();
+            let args = args.iter().map(|a| konst(sc, a)).collect::<R<Vec<_>>>()?;
+            kcall(sc, n, &name.unwrap_or_default(), decl, &args)
+        }
         _ => verr(sc, n, "this is not a constant expression"),
+    }
+}
+
+/// A function in a constant expression (`localparam W = log2(DEPTH);`), run on integers.
+/// shortcut: every variable is a 64 bit integer whatever its declaration, and only whole
+/// variables are assigned; compile the function when a design needs more.
+fn kcall(sc: &Scope, at: &VNode, name: &str, decl: &VNode, args: &[i64]) -> R<i64> {
+    if decl.kind() != VK::FUNCTION_DECL {
+        return verr(sc, at, &format!("`{name}` is a task, it has no value"));
+    }
+    let mut inner = Scope {
+        syms: sc.syms.clone(),
+        ports: vec![],
+        file: sc.file.clone(),
+        lines: sc.lines.clone(),
+        path: sc.path.clone(),
+    };
+    inner.syms.insert(name.to_string(), Sym::Param(0));
+    let names = |d: &VNode| -> Vec<String> {
+        let declared = d.children().filter(|c| c.kind() == VK::DECLARATOR);
+        declared.filter_map(|c| ident(&c)).collect()
+    };
+    let mut formals = vec![];
+    let listed = kid(decl, VK::PORT_LIST)
+        .map(|l| kids(&l))
+        .unwrap_or_default();
+    for d in listed.iter().chain(kids(decl).iter()) {
+        match d.kind() {
+            VK::PORT => formals.extend(ident(d)),
+            VK::PORT_DECL => formals.extend(names(d)),
+            VK::DATA_DECL | VK::LOCAL_DECL => {
+                inner
+                    .syms
+                    .extend(names(d).into_iter().map(|v| (v, Sym::Param(0))));
+            }
+            _ => {}
+        }
+    }
+    if formals.len() != args.len() {
+        let (takes, given) = (formals.len(), args.len());
+        return verr(
+            sc,
+            at,
+            &format!("`{name}` takes {takes} arguments, {given} are given"),
+        );
+    }
+    inner
+        .syms
+        .extend(formals.into_iter().zip(args.iter().map(|a| Sym::Param(*a))));
+    let mut steps = 0;
+    for stmt in decl.children().filter(|c| !is_declaration(c)) {
+        kstmt(&mut inner, &stmt, &mut steps)?;
+    }
+    match inner.syms.get(name) {
+        Some(Sym::Param(v)) => Ok(*v),
+        _ => verr(sc, at, "internal: the result of the function is gone"),
+    }
+}
+
+/// What a task or a function holds that is not one of its statements.
+fn is_declaration(n: &VNode) -> bool {
+    matches!(
+        n.kind(),
+        VK::NAME
+            | VK::DATA_TYPE
+            | VK::PORT_LIST
+            | VK::PORT_DECL
+            | VK::DATA_DECL
+            | VK::LOCAL_DECL
+            | VK::END_LABEL
+    )
+}
+
+/// A statement of a function in a constant expression.
+fn kstmt(sc: &mut Scope, n: &VNode, steps: &mut u32) -> R<()> {
+    let k = kids(n);
+    *steps += 1;
+    if *steps > 1_000_000 {
+        return verr(sc, n, "this constant function does not end");
+    }
+    match (n.kind(), k.as_slice()) {
+        (VK::NULL_STMT, _) => Ok(()),
+        (VK::BLOCK_STMT, _) => {
+            (k.iter().filter(|c| !is_declaration(c))).try_for_each(|c| kstmt(sc, c, steps))
+        }
+        (VK::BLOCKING_ASSIGN | VK::ASSIGN_EXPR, [target, value])
+            if target.kind() == VK::NAME_REF =>
+        {
+            let v = konst(sc, value)?;
+            match sc.syms.get_mut(target.text().to_string().trim()) {
+                Some(Sym::Param(p)) => *p = v,
+                _ => {
+                    return verr(
+                        sc,
+                        target,
+                        "a constant function assigns its own variables only",
+                    );
+                }
+            }
+            Ok(())
+        }
+        (VK::IF_STMT, [cond, then, ..]) => {
+            if konst(sc, cond)? != 0 {
+                kstmt(sc, then, steps)
+            } else if let Some(other) = k.get(2).and_then(|e| e.children().next()) {
+                kstmt(sc, &other, steps)
+            } else {
+                Ok(())
+            }
+        }
+        (VK::FOR_STMT, [init, cond, step, body]) => {
+            kstmt(sc, init, steps)?;
+            while konst(sc, cond)? != 0 {
+                kstmt(sc, body, steps)?;
+                kstmt(sc, step, steps)?;
+            }
+            Ok(())
+        }
+        (VK::WHILE_STMT, [cond, body]) => {
+            while konst(sc, cond)? != 0 {
+                kstmt(sc, body, steps)?;
+            }
+            Ok(())
+        }
+        _ => unsupported(sc, n, "this statement in a constant function"),
     }
 }
 
@@ -455,7 +602,7 @@ fn width(sc: &Scope, n: &VNode) -> R<(u32, bool)> {
             match (name.as_str(), arg) {
                 ("$signed", Some(a)) => Ok((width(sc, &a)?.0, true)),
                 ("$unsigned", Some(a)) => Ok((width(sc, &a)?.0, false)),
-                ("$clog2" | "$test$plusargs", _) => Ok((32, true)),
+                ("$clog2" | "$test$plusargs" | "$value$plusargs", _) => Ok((32, true)),
                 ("$time" | "$realtime" | "$stime", _) => Ok((64, false)),
                 _ if let Some(Sym::Sub(decl)) = sc.syms.get(&name) => {
                     let (range, signed, _) = data_type(sc, kid(decl, VK::DATA_TYPE).as_ref())?;
@@ -842,8 +989,56 @@ impl Fx<'_, '_, '_> {
                         Ok(self.vresize(v, aw, w, signed && name == "$signed"))
                     }
                     ("$clog2", _) => Ok(self.vconst(&bits_of(konst(sc, n)? as i128, w))),
-                    // shortcut: no plusargs on the command line yet, so none is ever given.
-                    ("$test$plusargs", _) => Ok(self.vconst(&vec![2; w as usize])),
+                    // Whether `vsim +name...` was given: known now.
+                    ("$test$plusargs", Some(a)) => {
+                        let prefix = unescape(&a.text().to_string());
+                        let given = self.cx.vl.plusargs.iter().any(|p| p.starts_with(&prefix));
+                        Ok(self.vconst(&bits_of(given as i128, w)))
+                    }
+                    // `$value$plusargs("NAME=%d", variable)`: the value of `vsim +NAME=...`.
+                    ("$value$plusargs", Some(a)) => {
+                        let args = kid(n, VK::ARG_LIST).map(|a| kids(&a)).unwrap_or_default();
+                        let format = unescape(&a.text().to_string());
+                        let (Some((prefix, kind)), [_, target]) =
+                            (format.split_once('%'), &args[..])
+                        else {
+                            return verr(
+                                sc,
+                                n,
+                                "expected `$value$plusargs(\"NAME=%d\", variable)`",
+                            );
+                        };
+                        let given = self
+                            .cx
+                            .vl
+                            .plusargs
+                            .iter()
+                            .find_map(|p| p.strip_prefix(prefix));
+                        let Some(text) = given.map(String::from) else {
+                            return Ok(self.vconst(&vec![2; w as usize]));
+                        };
+                        let tw = shape(sc, target)?.1;
+                        let based = |base: char| number(&format!("{tw}'{base}{text}")).map(|n| n.0);
+                        let bits = match kind.trim_start_matches('0').to_ascii_lowercase().as_str()
+                        {
+                            "d" => text.parse().ok().map(|v| bits_of(v, tw)),
+                            "h" | "x" => based('h'),
+                            "b" => based('b'),
+                            "o" => based('o'),
+                            "s" => Some(resize(&string_bits(&text), tw, false)),
+                            _ => return unsupported(sc, n, &format!("the format `%{kind}`")),
+                        };
+                        let Some(bits) = bits else {
+                            return verr(
+                                sc,
+                                n,
+                                &format!("+{prefix}{text} is not a `%{kind}` value"),
+                            );
+                        };
+                        let value = self.vconst(&bits);
+                        self.vstore(sc, target, value, 0)?;
+                        Ok(self.vconst(&bits_of(1, w)))
+                    }
                     _ if let Some(Sym::Sub(decl)) = sc.syms.get(&name).cloned() => {
                         let args = kid(n, VK::ARG_LIST).map(|a| kids(&a)).unwrap_or_default();
                         let Some(result) = self.vcall(sc, n, &name, &decl, &args)? else {
@@ -953,6 +1148,30 @@ impl Fx<'_, '_, '_> {
         );
     }
 
+    /// The variables that a block, a task or a function declares, if `decl` is a declaration:
+    /// signals of this place in the code, given their initial value each time it runs.
+    fn vlocals(&mut self, sc: &Scope, inner: &mut Scope, decl: &VNode) -> R<()> {
+        if !matches!(decl.kind(), VK::DATA_DECL | VK::LOCAL_DECL) {
+            return Ok(());
+        }
+        let (range, signed, _) = data_type(sc, kid(decl, VK::DATA_TYPE).as_ref())?;
+        for v in decl.children().filter(|c| c.kind() == VK::DECLARATOR) {
+            let Some(name) = ident(&v) else {
+                return verr(sc, &v, "a declaration without a name");
+            };
+            if let Some(dim) = kid(&v, VK::DIMENSION) {
+                return unsupported(sc, &dim, "a memory declared in a block");
+            }
+            let sig = new_signal(self.cx, sc, "", range, (0, 0, 0), signed, X);
+            if let Some(init) = v.children().filter(|c| c.kind() != VK::NAME).last() {
+                let value = self.vev(sc, &init, sig.w, signed)?;
+                self.vset(sig, value);
+            }
+            inner.syms.insert(name, Sym::Sig(sig));
+        }
+        Ok(())
+    }
+
     /// A call of a task or a function, expanded in place. Its arguments and variables are
     /// signals of this call; gives the one that holds the result of a function.
     /// shortcut: the body sees the names of the caller, and a subprogram cannot call itself.
@@ -968,6 +1187,7 @@ impl Fx<'_, '_, '_> {
             syms: sc.syms.clone(),
             ports: vec![],
             file: sc.file.clone(),
+            lines: sc.lines.clone(),
             path: sc.path.clone(),
         };
         inner.syms.remove(name);
@@ -1034,13 +1254,8 @@ impl Fx<'_, '_, '_> {
                 ),
             );
         }
-        for d in decl.children().filter(|c| c.kind() == VK::DATA_DECL) {
-            for v in d.children().filter(|c| c.kind() == VK::DECLARATOR) {
-                let var = ident(&v)
-                    .ok_or(())
-                    .or_else(|()| verr(sc, &v, "a declaration without a name"))?;
-                local(self, &mut inner, var, kid(&d, VK::DATA_TYPE).as_ref())?;
-            }
+        for d in decl.children() {
+            self.vlocals(sc, &mut inner, &d)?;
         }
         for ((dir, formal), arg) in formals.iter().zip(args) {
             if *dir != "output" {
@@ -1051,17 +1266,7 @@ impl Fx<'_, '_, '_> {
                 self.vset(*formal, v);
             }
         }
-        for stmt in decl.children().filter(|c| {
-            !matches!(
-                c.kind(),
-                VK::NAME
-                    | VK::DATA_TYPE
-                    | VK::PORT_LIST
-                    | VK::PORT_DECL
-                    | VK::DATA_DECL
-                    | VK::END_LABEL
-            )
-        }) {
+        for stmt in decl.children().filter(|c| !is_declaration(c)) {
             self.vstmt(&inner, &stmt)?;
         }
         for ((dir, formal), arg) in formals.iter().zip(args) {
@@ -1213,10 +1418,26 @@ impl Fx<'_, '_, '_> {
         let k = kids(n);
         match n.kind() {
             VK::NULL_STMT => Ok(()),
-            VK::BLOCK_STMT => k
-                .iter()
-                .filter(|c| c.kind() != VK::END_LABEL)
-                .try_for_each(|c| self.vstmt(sc, c)),
+            VK::BLOCK_STMT => {
+                let statements = k.iter().filter(|c| !is_declaration(c));
+                if !k
+                    .iter()
+                    .any(|c| matches!(c.kind(), VK::DATA_DECL | VK::LOCAL_DECL))
+                {
+                    return statements.clone().try_for_each(|c| self.vstmt(sc, c));
+                }
+                let mut inner = Scope {
+                    syms: sc.syms.clone(),
+                    ports: vec![],
+                    file: sc.file.clone(),
+                    lines: sc.lines.clone(),
+                    path: sc.path.clone(),
+                };
+                for d in &k {
+                    self.vlocals(sc, &mut inner, d)?;
+                }
+                statements.clone().try_for_each(|c| self.vstmt(&inner, c))
+            }
             VK::BLOCKING_ASSIGN | VK::NONBLOCKING_ASSIGN | VK::ASSIGN_EXPR if k.len() == 2 => {
                 self.vassign(sc, &k[0], &k[1], (n.kind() == VK::NONBLOCKING_ASSIGN) as u8)
             }
@@ -1390,6 +1611,47 @@ impl Fx<'_, '_, '_> {
                     }
                     // Every signal is in the waveform file that `vcd file` asks for.
                     "$dumpfile" | "$dumpvars" | "$timeformat" => Ok(()),
+                    "$readmemh" | "$readmemb" => {
+                        let [file, memory, range @ ..] = args.as_slice() else {
+                            return verr(sc, n, &format!("`{name}` needs a file and a memory"));
+                        };
+                        if !file.text().to_string().trim_start().starts_with('"') {
+                            // shortcut: parameters are integers, so a file name is a literal.
+                            return unsupported(sc, file, "a file name that is not a literal");
+                        }
+                        let s = signal(sc, memory)?;
+                        if s.elems == 0 {
+                            return verr(sc, memory, "this is not a memory");
+                        }
+                        let k = &mut self.cx.k;
+                        let drv = *self
+                            .cx
+                            .vl
+                            .drv
+                            .entry(s.net)
+                            .or_insert_with(|| k.add_driver(s.net));
+                        let (lo, hi) = (s.off as usize, (s.off + s.w * s.elems) as usize);
+                        k.drivers[drv as usize].mask[lo..hi].fill(true);
+                        k.mems.push(rt::Mem {
+                            drv,
+                            off: s.off,
+                            w: s.w,
+                            bounds: (s.aleft, s.aright),
+                            file: unescape(&file.text().to_string()),
+                            hex: name == "$readmemh",
+                        });
+                        let mem = V::K(k.mems.len() as i64 - 1);
+                        // The first and last address, when given.
+                        let mut ends = [V::K(i64::MIN); 2];
+                        for (end, given) in ends.iter_mut().zip(range) {
+                            *end = self.vint(sc, given)?;
+                        }
+                        self.call(
+                            rt::rt_vl_readmem as *const () as usize,
+                            &[mem, ends[0], ends[1]],
+                        );
+                        Ok(())
+                    }
                     _ if let Some(Sym::Sub(decl)) = sc.syms.get(&name).cloned() => {
                         self.vcall(sc, n, &name, &decl, &args).map(|_| ())
                     }
@@ -1401,30 +1663,105 @@ impl Fx<'_, '_, '_> {
     }
 }
 
-/// Reads the modules of a file and its `timescale.
-pub(super) fn load(cx: &mut Cx, path: &std::path::Path) -> R<()> {
-    let text = std::fs::read_to_string(path)
+/// The text of a file with the files it includes in place of each `` `include ``.
+/// shortcut: an `` `include `` is one at the start of a line, even in a comment or where an
+/// `` `ifdef `` is off; lex the file to find them when that bites.
+fn splice(
+    path: &std::path::Path,
+    dirs: &[std::path::PathBuf],
+    depth: u32,
+    text: &mut String,
+    lines: &mut Lines,
+) -> R<()> {
+    let source = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
-    let standard = vfl_verilog_syntax::default_standard_for_extension(
-        path.extension().and_then(|e| e.to_str()).unwrap_or("v"),
-    )
-    .unwrap_or_default();
-    // shortcut: no `include and no +define+; give them through `Options` when a design needs them.
+    let name: Rc<str> = path.display().to_string().into();
+    for (i, line) in source.lines().enumerate() {
+        let quoted = line.trim_start().strip_prefix("`include");
+        let file = quoted
+            .and_then(|r| r.trim_start().strip_prefix('"'))
+            .and_then(|r| r.split_once('"'))
+            .and_then(|(file, _)| {
+                // Next to the including file first, then in the directories of +incdir+.
+                let here = path.parent().map(|d| d.to_path_buf());
+                let places = here.into_iter().chain(dirs.iter().cloned());
+                places.map(|d| d.join(file)).find(|p| p.is_file())
+            });
+        match file {
+            Some(file) if depth < 16 => splice(&file, dirs, depth + 1, text, lines)?,
+            _ => {
+                text.push_str(line);
+                text.push('\n');
+                lines.push((name.clone(), i as u32 + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses a file as it is simulated: `options` are the `+incdir+` and `+define+` of `vlog`.
+/// Gives the tree with its macros expanded, or the errors.
+pub(super) fn read(
+    path: &std::path::Path,
+    options: &[String],
+) -> Result<(VNode, Rc<Lines>), Vec<String>> {
+    let (mut dirs, mut defines) = (vec![], vec![]);
+    for o in options {
+        if let Some(d) = o.strip_prefix("+incdir+") {
+            dirs.extend(d.split('+').map(std::path::PathBuf::from));
+        } else if let Some(d) = o.strip_prefix("+define+") {
+            defines.extend(d.split('+').map(String::from));
+        }
+    }
+    let (mut text, mut lines) = (String::new(), vec![]);
+    splice(path, &dirs, 0, &mut text, &mut lines).map_err(|e| vec![e])?;
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("v");
+    let standard =
+        vfl_verilog_syntax::default_standard_for_extension(extension).unwrap_or_default();
+    // What is still an `include here was not found.
+    let missing = |_: &str| None;
     let parsed = vfl_verilog_syntax::parse_expanded(
         &text,
         &vfl_verilog_syntax::Options {
             standard,
-            ..Default::default()
+            defines: &defines,
+            include: Some(&missing),
+            predefined: None,
         },
     );
-    if let Some(e) = parsed.errors().first() {
-        let line = text[..usize::from(e.range.start()).min(text.len())]
-            .matches('\n')
-            .count()
-            + 1;
-        return Err(format!("{}({line}): {}", path.display(), e.message));
+    // Each line of the file is one line of the expanded text.
+    let seen = parsed.expanded().map_or(text.as_str(), |e| e.text());
+    let at = |offset: usize| {
+        let line = seen[..offset.min(seen.len())].matches('\n').count();
+        match lines.get(line) {
+            Some((file, line)) => format!("{file}({line})"),
+            None => format!("{}({})", path.display(), line + 1),
+        }
+    };
+    let mut errors: Vec<String> = (parsed.errors().iter())
+        .map(|e| format!("{}: {}", at(e.range.start().into()), e.message))
+        .collect();
+    errors.extend(parsed.missing_includes().iter().map(|(name, r)| {
+        format!(
+            "{}: cannot find the included file `{name}`",
+            at(r.start().into())
+        )
+    }));
+    match errors.is_empty() {
+        true => Ok((parsed.expanded_syntax(), Rc::new(lines))),
+        false => Err(errors),
     }
-    let root = parsed.expanded_syntax();
+}
+
+/// The names of the modules of a file.
+pub(super) fn modules_of(root: &VNode) -> Vec<String> {
+    let modules = root.descendants().filter(|n| n.kind() == VK::MODULE_DECL);
+    modules.filter_map(|m| ident(&m)).collect()
+}
+
+/// Reads the modules of a file and its `timescale.
+pub(super) fn load(cx: &mut Cx, path: &std::path::Path, options: &[String]) -> R<()> {
+    let (root, lines) = read(path, options).map_err(|mut e| e.remove(0))?;
     let unit = |t: &str| -> Option<u64> {
         let t = t.trim();
         let digits = t.trim_end_matches(|c: char| c.is_ascii_alphabetic());
@@ -1457,7 +1794,8 @@ pub(super) fn load(cx: &mut Cx, path: &std::path::Path) -> R<()> {
     }
     for m in root.descendants().filter(|n| n.kind() == VK::MODULE_DECL) {
         if let Some(name) = ident(&m) {
-            cx.vl.modules.insert(name, (m, path.display().to_string()));
+            let file = path.display().to_string();
+            cx.vl.modules.insert(name, (m, file, lines.clone()));
         }
     }
     Ok(())
@@ -1535,7 +1873,7 @@ pub(super) fn instance(
     params: &HashMap<String, i64>,
     conns: &HashMap<String, Sig>,
 ) -> R<()> {
-    let (node, file) = cx
+    let (node, file, lines) = cx
         .vl
         .modules
         .get(module)
@@ -1548,6 +1886,7 @@ pub(super) fn instance(
         syms: HashMap::new(),
         ports: vec![],
         file,
+        lines,
         path,
     };
     for p in kid(&node, VK::PARAM_PORT_LIST)
@@ -1556,6 +1895,15 @@ pub(super) fn instance(
         .filter(|c| c.kind() == VK::PARAM_DECL)
     {
         param(&mut sc, &p, params)?;
+    }
+    // A task or a function may be used before its declaration, and in a parameter.
+    for sub in node
+        .children()
+        .filter(|c| matches!(c.kind(), VK::TASK_DECL | VK::FUNCTION_DECL))
+    {
+        if let Some(name) = ident(&sub) {
+            sc.syms.insert(name, Sym::Sub(sub));
+        }
     }
     // The parameters of the body come first too: `input [W-1:0] d;` may need them.
     for p in node.children().filter(|c| c.kind() == VK::PARAM_DECL) {
@@ -1640,15 +1988,6 @@ pub(super) fn instance(
         sc.ports.push(name.clone());
         sc.syms.insert(name, Sym::Sig(sig));
     }
-    // A task or a function may be used before its declaration.
-    for sub in node
-        .children()
-        .filter(|c| matches!(c.kind(), VK::TASK_DECL | VK::FUNCTION_DECL))
-    {
-        if let Some(name) = ident(&sub) {
-            sc.syms.insert(name, Sym::Sub(sub));
-        }
-    }
     node.children()
         .try_for_each(|i| item(cx, &mut sc, &i, params))
 }
@@ -1721,6 +2060,7 @@ fn item(cx: &mut Cx, sc: &mut Scope, item: &VNode, params: &HashMap<String, i64>
                 syms: sc.syms.clone(),
                 ports: sc.ports.clone(),
                 file: sc.file.clone(),
+                lines: sc.lines.clone(),
                 path: String::new(),
             };
             let mut i = konst(sc, &init[1])?;
@@ -1796,7 +2136,7 @@ fn item(cx: &mut Cx, sc: &mut Scope, item: &VNode, params: &HashMap<String, i64>
         }
         VK::CONTINUOUS_ASSIGN => {
             for a in item.children().filter(|c| c.kind() == VK::ASSIGN_EXPR) {
-                let (label, k) = (format!("assign__{}", line_of(&a)), kids(&a));
+                let (label, k) = (format!("assign__{}", place(sc, &a).1), kids(&a));
                 if k.len() != 2 {
                     return unsupported(sc, &a, "this assignment");
                 }
@@ -1811,7 +2151,7 @@ fn item(cx: &mut Cx, sc: &mut Scope, item: &VNode, params: &HashMap<String, i64>
                 .into_iter()
                 .find(|t| !t.starts_with("(*"))
                 .unwrap_or_default();
-            let label = format!("{kind}__{}", line_of(item));
+            let label = format!("{kind}__{}", place(sc, item).1);
             let sc = &*sc;
             if kind == "initial" {
                 return late(cx, sc, &label, 2, |fx| fx.vstmt(sc, &body));
@@ -1864,16 +2204,6 @@ fn late(
     });
     cx.path = saved;
     done
-}
-
-fn line_of(n: &VNode) -> usize {
-    let start = usize::from(n.text_range().start());
-    n.ancestors().last().map_or(0, |r| {
-        r.text()
-            .to_string()
-            .get(..start)
-            .map_or(0, |t| t.matches('\n').count())
-    }) + 1
 }
 
 enum Lhs<'n> {

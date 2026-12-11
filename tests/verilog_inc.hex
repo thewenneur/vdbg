@@ -1,0 +1,4 @@
+// Two words, then one at address 3.
+01 0_2
+@3 f  /* address 2
+is not given */

@@ -72,6 +72,17 @@ pub struct Proc {
     pub first: bool,
 }
 
+/// A memory of Verilog and the file `$readmemh` or `$readmemb` fills it from: words of `w`
+/// bytes from `off` of the net of `drv`, declared `[bounds.0:bounds.1]`.
+pub struct Mem {
+    pub drv: u32,
+    pub off: u32,
+    pub w: u32,
+    pub bounds: (i64, i64),
+    pub file: String,
+    pub hex: bool,
+}
+
 pub struct Wait {
     pub proc: u32,
     /// `(net, byte offset, byte length)`.
@@ -114,6 +125,8 @@ pub struct Kernel {
     /// Processes that start after the others, lowest rank first: in Verilog, the initial
     /// values of variables, then the `initial` blocks, once every `always` waits.
     pub late: std::collections::HashMap<u32, u8>,
+    /// The memories that `$readmemh` and `$readmemb` fill.
+    pub mems: Vec<Mem>,
     /// Assertions of severity error or failure.
     pub errors: u32,
     msg: String,
@@ -1452,6 +1465,95 @@ pub extern "C" fn rt_vl_set(drv: i64, off: i64, src: i64, len: i64) -> i64 {
     0
 }
 
+/// `$readmemh` and `$readmemb`: words separated by blanks, `@address` in hexadecimal, comments.
+/// `first` and `last` are the addresses given, or `i64::MIN`.
+pub extern "C" fn rt_vl_readmem(mem: i64, first: i64, last: i64) -> i64 {
+    let k = k();
+    let m = &k.mems[mem as usize];
+    let (drv, off, w, hex) = (m.drv as usize, m.off as usize, m.w as usize, m.hex);
+    let (left, lo, hi) = (
+        m.bounds.0,
+        m.bounds.0.min(m.bounds.1),
+        m.bounds.0.max(m.bounds.1),
+    );
+    let text = match std::fs::read_to_string(&m.file) {
+        Ok(text) => text,
+        Err(e) => {
+            k.transcript(&format!("** Error: cannot read `{}`: {e}", m.file));
+            k.errors += 1;
+            return 0;
+        }
+    };
+    // Comments are blanks.
+    let mut clean = String::new();
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("//").into_iter().chain(rest.find("/*")).min() {
+        clean.push_str(&rest[..at]);
+        clean.push(' ');
+        let end = if rest[at..].starts_with("//") {
+            "\n"
+        } else {
+            "*/"
+        };
+        rest = rest[at..]
+            .find(end)
+            .map_or("", |e| &rest[at + e + end.len()..]);
+    }
+    clean.push_str(rest);
+    // Without addresses, from the lowest one up; from `first` towards `last` otherwise.
+    let mut address = if first == i64::MIN { lo } else { first };
+    let step = if last != i64::MIN && last < address {
+        -1
+    } else {
+        1
+    };
+    let stop = if last == i64::MIN {
+        None
+    } else {
+        Some(last + step)
+    };
+    let per = if hex { 4 } else { 1 };
+    for word in clean.split_whitespace() {
+        if let Some(a) = word.strip_prefix('@') {
+            address = i64::from_str_radix(a, 16).unwrap_or(address);
+            continue;
+        }
+        let mut bits = vec![];
+        for c in word.chars().filter(|c| *c != '_') {
+            match c.to_ascii_lowercase() {
+                'x' => bits.extend(std::iter::repeat_n(1, per)),
+                'z' => bits.extend(std::iter::repeat_n(4, per)),
+                c => match c.to_digit(1 << per) {
+                    Some(v) => bits.extend((0..per).rev().map(|i| 2 + ((v >> i) & 1) as u8)),
+                    None => {
+                        k.transcript(&format!(
+                            "** Error: `{word}` in `{}` is not a number",
+                            m.file
+                        ));
+                        k.errors += 1;
+                        return 0;
+                    }
+                },
+            }
+        }
+        if Some(address) == stop {
+            break;
+        }
+        if (lo..=hi).contains(&address) {
+            // A word shorter than the memory's is extended with 0, a longer one loses its left.
+            let mut value = vec![2; w.saturating_sub(bits.len())];
+            value.extend_from_slice(&bits[bits.len().saturating_sub(w)..]);
+            let at = off + (address - left).unsigned_abs() as usize * w;
+            k.drivers[drv].next[at..at + w].copy_from_slice(&value);
+        }
+        address += step;
+    }
+    let len = ((hi - lo + 1) as usize * w) as u32;
+    let next = k.cycle + 1;
+    k.update(vec![(drv as u32, off as u32, len)], next);
+    0
+}
+
 /// Whether `len` bytes at `pos` lie within `lo..hi`: a select with an index out of range.
 pub extern "C" fn rt_vl_in(pos: i64, len: i64, lo: i64, hi: i64) -> i64 {
     (pos >= lo && pos + len <= hi) as i64
@@ -1609,16 +1711,20 @@ pub extern "C" fn rt_vl_msg(kind: i64, p: i64, len: i64, signed: i64, plain: i64
     let v = unsafe { bytes(p, len) };
     let digit = |group: &[u8], radix: u32| match decode(group, false) {
         Some(n) => char::from_digit(n as u32, radix).unwrap(),
+        // In lower case when every bit of the digit is unknown, in upper case when some are.
         None if group.iter().all(|&b| b == 4) => 'z',
-        None => 'x',
+        None if group.iter().all(|&b| b == 1) => 'x',
+        None if group.contains(&1) => 'X',
+        None => 'Z',
     };
     let text = match kind as u8 {
         b'b' => v.iter().map(|b| digit(&[*b], 2)).collect(),
         b'h' | b'x' | b'o' => {
             let (bits, radix) = if kind as u8 == b'o' { (3, 8) } else { (4, 16) };
-            let mut padded = vec![2u8; (bits - v.len() % bits) % bits];
-            padded.extend_from_slice(v);
-            padded.chunks(bits).map(|g| digit(g, radix)).collect()
+            // The leftmost digit may have fewer bits.
+            let mut digits: Vec<char> = v.rchunks(bits).map(|g| digit(g, radix)).collect();
+            digits.reverse();
+            digits.into_iter().collect()
         }
         b'c' => decode(v, false)
             .map_or('?', |n| n as u8 as char)

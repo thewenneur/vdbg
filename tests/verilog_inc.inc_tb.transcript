@@ -1,0 +1,14 @@
+# vsim -c -do run -all; quit inc_tb +LIMIT=3 +verbose
+# Loading inc_tb
+# mem[0] = 01
+# mem[1] = 02
+# mem[2] = xx
+# sum xx, last address 11, at the end 0f
+# verbose
+# defined as 7
+# mem[1] = aa
+# mem[2] = 0X
+# magic at line 8 of extra.vh
+# ** Note: finish called
+#    Time: 0 ns  Process: /inc_tb/initial__26
+# End time: 0 ns  Errors: 0

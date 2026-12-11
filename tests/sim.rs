@@ -35,7 +35,7 @@ fn counter() {
     // The port `count` of the instance and the signal it is connected to are one net.
     assert_eq!(vcd.matches(" count $end").count(), 2, "{vcd}");
     // The counter wrapped to 4 at the 20th rising edge, 215 ns.
-    assert!(vcd.contains("#215000000\n1n0\nb0100 "), "{vcd}");
+    assert!(vcd.contains("#215000000\n1p0\n") && vcd.contains("b0100 p3\nb0100 p8\n#216"), "{vcd}");
 }
 
 #[test]
@@ -51,6 +51,19 @@ fn subprograms() {
 #[test]
 fn records() {
     check("records", "records");
+}
+
+#[test]
+fn mixed() {
+    check("mixed", "mixed_tb");
+}
+
+#[test]
+fn textio() {
+    let dir = check("textio", "textio_tb");
+    // The file the testbench wrote, then appended to.
+    let text = std::fs::read_to_string(dir.join("textio_tmp.txt")).unwrap();
+    assert_eq!(text, "BEEF\n00ff\n12 abc true 1 0101 rest\ncount=42    7|ab  |Ztrue10 nsC0DE\n");
 }
 
 #[test]

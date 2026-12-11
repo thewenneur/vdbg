@@ -1,0 +1,19 @@
+# vsim -c -do vcd file out.vcd; run -all; quit textio_tb
+# Loading textio_tb
+# ** Note: mem BEEF 00FF 0000
+#    Time: 0 ns  Iteration: 0  Process: /textio_tb/line__45 File: <tests>/textio.vhd(60)
+# ** Note: 12/ /abc/true/'1'/0101
+#    Time: 0 ns  Iteration: 0  Process: /textio_tb/line__45 File: <tests>/textio.vhd(72)
+# ** Note: number there: false, end of file: true
+#    Time: 0 ns  Iteration: 0  Process: /textio_tb/line__45 File: <tests>/textio.vhd(74)
+# ** Note: status name_error
+#    Time: 0 ns  Iteration: 0  Process: /textio_tb/line__45 File: <tests>/textio.vhd(78)
+# ** Note: line: BEEF
+#    Time: 0 ns  Iteration: 0  Process: /textio_tb/line__45 File: <tests>/textio.vhd(98)
+# ** Note: line: 00ff
+#    Time: 0 ns  Iteration: 0  Process: /textio_tb/line__45 File: <tests>/textio.vhd(98)
+# ** Note: line: 12 abc true 1 0101 rest
+#    Time: 0 ns  Iteration: 0  Process: /textio_tb/line__45 File: <tests>/textio.vhd(98)
+# ** Note: line: count=42    7|ab  |Ztrue10 nsC0DE
+#    Time: 0 ns  Iteration: 0  Process: /textio_tb/line__45 File: <tests>/textio.vhd(98)
+# to the transcript

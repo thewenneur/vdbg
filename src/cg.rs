@@ -9,7 +9,7 @@
 //! in; share code between instances (and cache it on disk) when compile time
 //! or code size of a large design calls for it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -37,8 +37,14 @@ enum Ty {
     Int(i64),
     /// Femtoseconds.
     Time,
+    /// A floating point number: the bits of an `f64`.
+    Real,
     Arr(Rc<Arr>),
     Rec(Rc<Rec>),
+    /// A textio `line`: a handle the kernel gives at the first use.
+    Line,
+    /// A text file: a handle, 0 when closed.
+    File,
 }
 
 #[derive(Debug, PartialEq)]
@@ -61,7 +67,7 @@ impl Ty {
     fn size(&self) -> u32 {
         match self {
             Ty::Enum(_) => 1,
-            Ty::Int(_) | Ty::Time => 8,
+            Ty::Int(_) | Ty::Time | Ty::Real | Ty::Line | Ty::File => 8,
             Ty::Arr(a) => a.len * a.elem.size(),
             Ty::Rec(r) => r.fields.iter().map(|(_, _, t)| t.size()).sum(),
         }
@@ -88,6 +94,8 @@ impl Ty {
             Ty::Enum(_) => buf[0] = 0,
             Ty::Int(left) => buf.copy_from_slice(&left.to_le_bytes()),
             Ty::Time => buf.copy_from_slice(&i64::MIN.to_le_bytes()),
+            Ty::Line | Ty::File => buf.fill(0),
+            Ty::Real => buf.copy_from_slice(&f64::MIN.to_le_bytes()),
             Ty::Arr(a) => buf.chunks_mut(a.elem.size().max(1) as usize).for_each(|c| a.elem.default_init(c)),
             Ty::Rec(r) => r.fields.iter().for_each(|(_, off, t)| t.default_init(&mut buf[*off as usize..(*off + t.size()) as usize])),
         }
@@ -131,6 +139,11 @@ struct Place {
     noff: V,
     ty: Ty,
     konst: Option<i64>,
+    /// The bytes of the net that the longest static prefix of the name covers,
+    /// offset and length: what a driver or a sensitivity list is for.
+    fixed: (u32, u32),
+    /// In a constant whose value was computed at elaboration: its elements can be read now.
+    frozen: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -141,6 +154,7 @@ enum Cls {
     Enum,
     Int,
     Time,
+    Real,
     LVec,
     Uns,
     Sgn,
@@ -188,6 +202,11 @@ struct Cx<'a> {
     enum_tables: HashMap<DeclId, u32>,
     /// Package constants, computed at their first use.
     globals: HashMap<DeclId, Obj>,
+    /// Objects in memory whose value is only known when the simulation runs.
+    vars: HashSet<DeclId>,
+    /// While code that must run at elaboration is compiled: what it declares itself, and
+    /// whether it read something whose value is only known when the simulation runs.
+    probe: Option<(HashSet<DeclId>, bool)>,
     boolean: DeclId,
     string: DeclId,
     character: DeclId,
@@ -334,13 +353,14 @@ impl<'a> Cx<'a> {
         match ty {
             Ty::Int(_) => Cls::Int,
             Ty::Time => Cls::Time,
+            Ty::Real => Cls::Real,
             Ty::Enum(d) => match self.std_name(*d) {
                 Some("boolean") => Cls::Bool,
                 Some("bit") => Cls::Bit,
                 Some("std_ulogic") => Cls::Logic,
                 _ => Cls::Enum,
             },
-            Ty::Rec(_) => Cls::Arr,
+            Ty::Rec(_) | Ty::Line | Ty::File => Cls::Arr,
             Ty::Arr(a) => match self.std_name(a.base) {
                 Some("std_ulogic_vector" | "std_logic_vector") => Cls::LVec,
                 Some("unresolved_unsigned" | "unsigned") => Cls::Uns,
@@ -349,6 +369,19 @@ impl<'a> Cx<'a> {
                 _ => Cls::Arr,
             },
         }
+    }
+
+    /// Binds a name; `variable` when its value is only known when the simulation runs.
+    fn define(&mut self, d: DeclId, obj: Obj, variable: bool) {
+        if variable {
+            self.vars.insert(d);
+        } else {
+            self.vars.remove(&d);
+        }
+        if let Some((local, _)) = &mut self.probe {
+            local.insert(d);
+        }
+        self.scope.insert(d, obj);
     }
 
     fn literals(&self, d: DeclId) -> R<&'a [String]> {
@@ -372,19 +405,42 @@ impl<'a> Cx<'a> {
         while let Ty::Arr(a) = scalar {
             scalar = &a.elem;
         }
+        // shortcut: every std_ulogic based net is resolved, also an unresolved std_ulogic one;
+        // carry the subtype's resolution when multiple-driver errors on std_ulogic are wanted.
+        // The std_ulogic elements of a record are not resolved.
+        let net = self.k.add_net(ty.size() as usize, self.cls(scalar) == Cls::Logic);
+        let n = &self.k.nets[net as usize];
+        // SAFETY: `cur` was just allocated with this length.
+        ty.default_init(unsafe { std::slice::from_raw_parts_mut(n.cur, n.len) });
+        self.probe(name, net, 0, ty)?;
+        Ok(net)
+    }
+
+    /// Names a signal, or part of one, for the waveform file. Records and
+    /// small arrays are split into their elements.
+    fn probe(&mut self, name: String, net: u32, off: u32, ty: &Ty) -> R<()> {
         let kind = match (self.cls(ty), ty) {
             (Cls::Logic | Cls::LVec | Cls::Uns | Cls::Sgn, _) => Kind::Logic,
             (Cls::Int, _) => Kind::Int,
             (_, Ty::Enum(d)) => Kind::Enum(self.enum_table(*d)?),
-            _ => Kind::Other,
+            (_, Ty::Rec(r)) => {
+                for (field, foff, fty) in &r.fields {
+                    self.probe(format!("{name}.{field}"), net, off + foff, fty)?;
+                }
+                return Ok(());
+            }
+            // shortcut: memories are not dumped; give them a format of their own when they are wanted.
+            (_, Ty::Arr(a)) if a.elem.composite() && a.len <= 64 => {
+                for i in 0..a.len {
+                    let index = if a.down { a.left - i as i64 } else { a.left + i as i64 };
+                    self.probe(format!("{name}({index})"), net, off + i * a.elem.size(), &a.elem)?;
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
         };
-        // shortcut: every std_ulogic based net is resolved, also an unresolved std_ulogic one;
-        // carry the subtype's resolution when multiple-driver errors on std_ulogic are wanted.
-        let net = self.k.add_net(name, ty.size() as usize, kind, self.cls(scalar) == Cls::Logic);
-        let n = &self.k.nets[net as usize];
-        // SAFETY: `cur` was just allocated with this length.
-        ty.default_init(unsafe { std::slice::from_raw_parts_mut(n.cur, n.len) });
-        Ok(net)
+        self.k.add_probe(rt::Probe { name, net, off: off as usize, len: ty.size() as usize, kind });
+        Ok(())
     }
 
     /// The entity, architecture, ... node of a design unit.
@@ -526,7 +582,7 @@ fn instance(cx: &mut Cx, ent: UnitId, arch: UnitId, path: String, mut generics: 
                         None => return fx.err(&decl, &format!("generic `{key}` has no value")),
                     },
                 };
-                fx.cx.scope.insert(d, obj);
+                fx.cx.define(d, obj, false);
             }
         }
         if let Some(name) = generics.keys().chain(ports.keys()).next() {
@@ -667,6 +723,16 @@ impl<'a> Fx<'_, 'a, '_> {
         V::S(self.b.ins().uextend(I64, c))
     }
 
+    /// An operation on real numbers, done now when the operands are known.
+    // shortcut: a call for each operation; emit floating point instructions when a
+    // design that computes with reals shows up in profiles.
+    fn real(&mut self, op: i64, a: V, b: V) -> V {
+        match (a, b) {
+            (V::K(x), V::K(y)) => V::K(rt::rt_real(op, x, y)),
+            _ => self.call(rt::rt_real as *const () as usize, &[V::K(op), a, b]),
+        }
+    }
+
     fn temp(&mut self, bytes: u32) -> V {
         let slot = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes.max(1), 3));
         V::S(self.b.ins().stack_addr(I64, slot, 0))
@@ -739,8 +805,13 @@ impl<'a> Fx<'_, 'a, '_> {
                     };
                     let Some(left) = range.children().next() else { return fx.err(&def, "empty range") };
                     match fx.expr(&left, None) {
+                        // `integer` is 32 bits wide, as in ModelSim, whatever the bundled package says.
+                        // shortcut: arithmetic is done on 64 bits without an overflow check.
+                        Ok((Ty::Int(_), _)) if fx.cx.std_name(d) == Some("integer") => Ok(Ty::Int(i32::MIN as i64)),
                         Ok((Ty::Int(_), V::K(left))) => Ok(Ty::Int(left)),
-                        _ => fx.unsupported(&def, "a floating point type"),
+                        // shortcut: every floating point type is `real`, without its range.
+                        Ok((Ty::Real, _)) => Ok(Ty::Real),
+                        _ => fx.unsupported(&def, "this range type"),
                     }
                 }
                 K::ARRAY_TYPE_DEF => {
@@ -754,6 +825,9 @@ impl<'a> Fx<'_, 'a, '_> {
                     };
                     Ok(Ty::Arr(Rc::new(Arr { base: d, elem, left, down, len })))
                 }
+                K::ACCESS_TYPE_DEF if fx.cx.std_name(d) == Some("line") => Ok(Ty::Line),
+                // shortcut: every file is a text file; add binary files when a design reads or writes one.
+                K::FILE_TYPE_DEF => Ok(Ty::File),
                 K::RECORD_TYPE_DEF => {
                     let (mut fields, mut off) = (vec![], 0);
                     for el in def.children().filter(|c| c.kind() == K::ELEMENT_DECL) {
@@ -861,25 +935,23 @@ impl<'a> Fx<'_, 'a, '_> {
             ks if ks.iter().all(|k| k.is_some()) => Some(ks.map(|k| k.unwrap())),
             _ => None,
         };
-        if !self.frames.is_empty() {
-            // Inside a subprogram, values may depend on its parameters: nothing can run now.
-            let (out, vals) = values(self)?;
-            return match known(vals) {
-                Some(ks) => Ok((out, ks)),
-                None => self.unsupported(n, "a bound or length that depends on a subprogram's parameters"),
-            };
-        }
-        let (out, ks, slot) = scratch(self.cx, |fx| {
+        let outer = self.cx.probe.replace((HashSet::new(), false));
+        let result = scratch(self.cx, |fx| {
             let (out, vals) = values(fx)?;
             if let Some(ks) = known(vals) {
                 return Ok(((out, ks, 0), false));
+            }
+            if fx.cx.probe.as_ref().is_some_and(|p| p.1) {
+                return fx.unsupported(n, "a bound or length that is only known when the simulation runs");
             }
             let slot = fx.cx.k.alloc(8 * N) as i64;
             for (i, v) in vals.into_iter().enumerate() {
                 fx.store(V::K(slot), 8 * i as i64, &Ty::Int(0), v);
             }
             Ok(((out, [0; N], slot), true))
-        })?;
+        });
+        self.cx.probe = outer;
+        let (out, ks, slot) = result?;
         // SAFETY: when not null, `slot` holds the N values the code just stored.
         Ok((out, if slot == 0 { ks } else { std::array::from_fn(|i| unsafe { *(slot as *const i64).add(i) }) }))
     }
@@ -904,11 +976,14 @@ impl<'a> Fx<'_, 'a, '_> {
                 p.addr = self.ibin(Op::Add, p.addr, V::K(off as i64));
                 p.noff = self.ibin(Op::Add, p.noff, V::K(off as i64));
                 p.ty = ty;
+                if let V::K(o) = p.noff {
+                    p.fixed = (o as u32, p.ty.size());
+                }
                 Ok(p)
             }
             K::NAME | K::SELECTED_NAME => {
                 let Some((d, decl)) = self.target(n) else { return self.err(n, &format!("unresolved name `{}`", n.text())) };
-                let at = |addr: usize, ty: &Ty| Place { sig: None, addr: V::K(addr as i64), noff: V::K(0), ty: ty.clone(), konst: None };
+                let at = |addr: usize, ty: &Ty| Place { sig: None, addr: V::K(addr as i64), noff: V::K(0), ty: ty.clone(), konst: None, fixed: (0, ty.size()), frozen: false };
                 let obj = match self.cx.scope.get(&d).or(self.cx.globals.get(&d)).cloned() {
                     Some(obj) => obj,
                     None if decl.kind == DeclKind::Constant => {
@@ -923,15 +998,20 @@ impl<'a> Fx<'_, 'a, '_> {
                         self.cx.globals.insert(d, obj.clone());
                         obj
                     }
+                    None if self.cx.std_name(d) == Some("output") => Obj::Const(-1, Ty::File),
                     None => return self.unsupported(n, &format!("`{}` ({})", n.text(), decl.kind.describe())),
                 };
+                let run_time = matches!(obj, Obj::Sig { .. } | Obj::At(..)) || matches!(obj, Obj::Mem(..)) && self.cx.vars.contains(&d);
+                if let Some((local, tainted)) = &mut self.cx.probe {
+                    *tainted |= run_time && !local.contains(&d);
+                }
                 match obj {
                     Obj::Const(k, ty) => Ok(Place { konst: Some(k), ..at(0, &ty) }),
-                    Obj::Mem(addr, ty) => Ok(at(addr, &ty)),
+                    Obj::Mem(addr, ty) => Ok(Place { frozen: !self.cx.vars.contains(&d), ..at(addr, &ty) }),
                     Obj::At(addr, ty) => Ok(Place { addr, ..at(0, &ty) }),
                     Obj::Sig { net, off, ty } => {
                         let cur = self.cx.k.nets[net as usize].cur as usize;
-                        Ok(Place { sig: Some(net), noff: V::K(off as i64), ..at(cur + off as usize, &ty) })
+                        Ok(Place { sig: Some(net), noff: V::K(off as i64), fixed: (off, ty.size()), ..at(cur + off as usize, &ty) })
                     }
                 }
             }
@@ -982,18 +1062,18 @@ impl<'a> Fx<'_, 'a, '_> {
                 p.addr = self.ibin(Op::Add, p.addr, off);
                 p.noff = self.ibin(Op::Add, p.noff, off);
                 p.ty = ty;
+                if let V::K(o) = p.noff {
+                    p.fixed = (o as u32, p.ty.size());
+                }
                 Ok(p)
             }
             _ => self.err(n, "expected a name"),
         }
     }
 
-    /// The bytes of a net that a place covers; the whole net when not static.
+    /// The bytes of a net that a name stands for: those of its longest static prefix.
     fn span(&self, p: &Place, net: u32) -> (u32, u32, u32) {
-        match p.noff {
-            V::K(off) => (net, off as u32, p.ty.size()),
-            V::S(_) => (net, 0, self.cx.k.nets[net as usize].len as u32),
-        }
+        (net, p.fixed.0, p.fixed.1)
     }
 
     fn signal(&mut self, n: &SyntaxNode) -> R<(Place, u32)> {
@@ -1013,6 +1093,11 @@ impl<'a> Fx<'_, 'a, '_> {
         }
         if let Some(net) = p.sig {
             self.reads.push(self.span(p, net));
+        }
+        if let (true, V::K(addr), false) = (p.frozen, p.addr, p.ty.composite()) {
+            // SAFETY: the address is inside a constant that elaboration already filled.
+            let k = unsafe { if p.ty.size() == 1 { *(addr as *const u8) as i64 } else { *(addr as *const i64) } };
+            return (p.ty.clone(), V::K(k));
         }
         let v = if p.ty.composite() { p.addr } else { self.load_at(p.addr, &p.ty) };
         (p.ty.clone(), v)
@@ -1084,6 +1169,8 @@ impl<'a> Fx<'_, 'a, '_> {
                         match (&to, &from) {
                             (Ty::Arr(t), Ty::Arr(f)) if t.elem == f.elem => Ok((t.with(f.left, f.down, f.len), v)),
                             (Ty::Int(_), Ty::Int(_)) | (Ty::Time, Ty::Time) => Ok((to, v)),
+                            (Ty::Real, Ty::Int(_)) => Ok((to, self.real(rt::R_FROM_INT, v, V::K(0)))),
+                            (Ty::Int(_), Ty::Real) => Ok((to, self.real(rt::R_TO_INT, v, V::K(0)))),
                             _ if to == from => Ok((to, v)),
                             _ => self.unsupported(n, "this type conversion"),
                         }
@@ -1117,6 +1204,10 @@ impl<'a> Fx<'_, 'a, '_> {
             None => self.unsupported(n, "this numeric literal (real numbers are not supported yet)"),
         };
         match t.kind() {
+            K::DECIMAL_LITERAL if text.contains('.') => match text.parse::<f64>() {
+                Ok(x) => Ok((Ty::Real, V::K(x.to_bits() as i64))),
+                Err(_) => self.err(n, "malformed number"),
+            },
             K::DECIMAL_LITERAL => {
                 let (mantissa, exp) = text.split_once('e').unwrap_or((&text, "0"));
                 let exp = exp.trim_start_matches('+').parse::<u32>().ok();
@@ -1179,7 +1270,9 @@ impl<'a> Fx<'_, 'a, '_> {
         let cls = self.cx.cls(&ty);
         let size = V::K(ty.size() as i64);
         let v = match (op.kind(), cls) {
-            (K::PLUS, Cls::Int | Cls::Time) => v,
+            (K::PLUS, Cls::Int | Cls::Time | Cls::Real) => v,
+            (K::MINUS, Cls::Real) => self.real(rt::R_SUB, V::K(0), v),
+            (K::ABS_KW, Cls::Real) => self.real(rt::R_ABS, v, V::K(0)),
             (K::MINUS, Cls::Int | Cls::Time) => self.ibin(Op::Sub, V::K(0), v),
             (K::MINUS, Cls::Sgn) => {
                 let out = self.temp(ty.size());
@@ -1295,6 +1388,10 @@ impl<'a> Fx<'_, 'a, '_> {
             K::GT => Op::Gt,
             K::GTE => Op::Ge,
             K::AMP => return self.concat(n, want, (lt, lv), (rt_, rv)),
+            K::STAR2 if lc == Cls::Real && matches!(rc, Cls::Int | Cls::Real) => {
+                let code = if rc == Cls::Int { rt::R_POWI } else { rt::R_POW };
+                return Ok((lt, self.real(code, lv, rv)));
+            }
             K::STAR2 if lc == Cls::Int && rc == Cls::Int => {
                 return Ok((lt, match (lv, rv) {
                     (V::K(a), V::K(b)) => V::K(rt::rt_pow(a, b)),
@@ -1310,7 +1407,16 @@ impl<'a> Fx<'_, 'a, '_> {
             _ => return self.unsupported(n, &format!("the operator `{}`", op.text())),
         };
         if relational {
-            let v = if is_num {
+            let v = if lc == Cls::Real && rc == Cls::Real {
+                let (a, b) = if matches!(op, Op::Gt | Op::Ge) { (rv, lv) } else { (lv, rv) };
+                let code = match op {
+                    Op::Eq | Op::Ne => rt::R_EQ,
+                    Op::Lt | Op::Gt => rt::R_LT,
+                    _ => rt::R_LE,
+                };
+                let v = self.real(code, a, b);
+                self.ibin(Op::Xor, v, V::K((op == Op::Ne) as i64))
+            } else if is_num {
                 let (a, b) = (self.num_operand(n, &lt, lv)?, self.num_operand(n, &rt_, rv)?);
                 let code = [Op::Eq, Op::Ne, Op::Lt, Op::Le, Op::Gt, Op::Ge].iter().position(|o| *o == op).unwrap();
                 self.call(rt::rt_num_cmp as *const () as usize, &[V::K(code as i64), a[0], a[1], a[2], b[0], b[1], b[2]])
@@ -1330,6 +1436,21 @@ impl<'a> Fx<'_, 'a, '_> {
             return self.err(n, "division by zero");
         }
         match (lc, rc) {
+            (Cls::Real, Cls::Real) if matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div) => {
+                let code = [Op::Add, Op::Sub, Op::Mul, Op::Div].iter().position(|o| *o == op).unwrap() as i64;
+                Ok((lt, self.real(code, lv, rv)))
+            }
+            (Cls::Time, Cls::Real) if matches!(op, Op::Mul | Op::Div) => {
+                // Computed as a real number of femtoseconds, then rounded.
+                let t = self.real(rt::R_FROM_INT, lv, V::K(0));
+                let x = self.real(if op == Op::Mul { rt::R_MUL } else { rt::R_DIV }, t, rv);
+                Ok((lt, self.real(rt::R_TO_INT, x, V::K(0))))
+            }
+            (Cls::Real, Cls::Time) if op == Op::Mul => {
+                let t = self.real(rt::R_FROM_INT, rv, V::K(0));
+                let x = self.real(rt::R_MUL, lv, t);
+                Ok((rt_, self.real(rt::R_TO_INT, x, V::K(0))))
+            }
             (Cls::Int, Cls::Int) if arith => Ok((lt, self.ibin(op, lv, rv))),
             (Cls::Time, Cls::Time) if matches!(op, Op::Add | Op::Sub) => Ok((lt, self.ibin(op, lv, rv))),
             (Cls::Time, Cls::Int) if matches!(op, Op::Mul | Op::Div) => Ok((lt, self.ibin(op, lv, rv))),
@@ -1554,6 +1675,69 @@ impl<'a> Fx<'_, 'a, '_> {
                 let v = self.call(rt::rt_edge as *const () as usize, &[V::K(net as i64), p.noff, V::K((name == "rising_edge") as i64)]);
                 Ok((self.bool_ty(), v))
             }
+            "endfile" => {
+                argc(self, 1)?;
+                let (_, f) = self.expr(&args[0], None)?;
+                Ok((self.bool_ty(), self.call(rt::rt_endfile as *const () as usize, &[f, V::K(self.loc)])))
+            }
+            "to_bit" | "to_bitvector" | "to_stdulogic" | "to_stdulogicvector" | "to_stdlogicvector" | "to_sulv" | "to_slv" | "to_bv" | "to_x01" => {
+                // The optional `xmap` of to_bit is taken as its default, '0'.
+                if args.is_empty() {
+                    return self.err(n, &format!("`{name}` needs an argument"));
+                }
+                let (from, v) = self.expr(&args[0], None)?;
+                let table: &'static [u8] = match name {
+                    "to_x01" => &[1, 1, 2, 3, 1, 1, 2, 3, 1],
+                    "to_bit" | "to_bitvector" | "to_bv" => &[0, 0, 0, 1, 0, 0, 0, 1, 0],
+                    _ => &[2, 3],
+                };
+                let table = V::K(table.as_ptr() as i64);
+                let to = match (name, decl.subtype) {
+                    ("to_x01", _) => from.clone(),
+                    (_, Some(d)) => self.mark(d)?,
+                    _ => return self.err(n, "internal: unknown result type"),
+                };
+                match (&from, &to) {
+                    (Ty::Arr(f), Ty::Arr(t)) => {
+                        let out = self.temp(from.size());
+                        self.call(rt::rt_map as *const () as usize, &[out, v, V::K(from.size() as i64), table]);
+                        Ok((t.with(f.len as i64 - 1, true, f.len), out))
+                    }
+                    (Ty::Enum(_), Ty::Enum(_)) => {
+                        let at = self.ibin(Op::Add, table, v);
+                        Ok((to.clone(), self.load_at(at, &to)))
+                    }
+                    _ => self.unsupported(n, &format!("`{name}` on this type")),
+                }
+            }
+            _ if rt::MATH.contains(&name) => {
+                let mut vals = [V::K(0); 2];
+                for (slot, arg) in vals.iter_mut().zip(args) {
+                    let (ty, v) = self.expr(arg, None)?;
+                    if ty != Ty::Real {
+                        return self.unsupported(n, &format!("`{name}` on this type"));
+                    }
+                    *slot = v;
+                }
+                let code = rt::R_MATH + rt::MATH.iter().position(|f| *f == name).unwrap() as i64;
+                Ok((Ty::Real, self.real(code, vals[0], vals[1])))
+            }
+            "maximum" | "minimum" => {
+                argc(self, 2)?;
+                let (ty, a) = self.expr(&args[0], None)?;
+                let (_, b) = self.expr(&args[1], Some(&ty))?;
+                if !matches!(ty, Ty::Int(_) | Ty::Time | Ty::Enum(_)) {
+                    return self.unsupported(n, &format!("`{name}` on this type"));
+                }
+                let first = self.ibin(if name == "maximum" { Op::Gt } else { Op::Lt }, a, b);
+                Ok((ty, match (first, a, b) {
+                    (V::K(k), _, _) => if k != 0 { a } else { b },
+                    _ => {
+                        let (c, x, y) = (self.val(first), self.val(a), self.val(b));
+                        V::S(self.b.ins().select(c, x, y))
+                    }
+                }))
+            }
             "now" => Ok((Ty::Time, self.call(rt::rt_now as *const () as usize, &[]))),
             "to_integer" => {
                 argc(self, 1)?;
@@ -1723,6 +1907,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 true => fx.err(at, &format!("the value does not fit the parameter `{}`", id.text())),
                 false => Ok(if fty.constrained() { fty.clone() } else { ty.clone() }),
             };
+            let mut aliased = false;
             let obj = match actual {
                 None => {
                     let init = after(decl, K::COLON_EQ).ok_or("internal: no default")?;
@@ -1745,7 +1930,18 @@ impl<'a> Fx<'_, 'a, '_> {
                 Some(a) => {
                     let (t, v) = self.expr(&a, Some(fty))?;
                     let ty = fits(self, &a, &t)?;
+                    // A constant in memory never changes: the parameter can be the constant itself.
+                    let constant = match (self.target(&a).filter(|_| a.kind() == K::NAME), v) {
+                        (Some((d, _)), V::K(addr)) if ty.composite() && !self.cx.vars.contains(&d) => {
+                            matches!(self.cx.scope.get(&d).or(self.cx.globals.get(&d)), Some(Obj::Mem(..))).then_some(addr as usize)
+                        }
+                        _ => None,
+                    };
                     match v {
+                        _ if constant.is_some() => {
+                            aliased = true;
+                            Obj::Mem(constant.unwrap(), ty)
+                        }
                         V::K(k) if !ty.composite() => Obj::Const(k, ty),
                         _ => {
                             // A copy: the parameter keeps its value whatever happens to the actual.
@@ -1756,9 +1952,12 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                 }
             };
-            bound.push((self.in_file(file, |fx| fx.decl_at(id))?, obj));
+            let variable = matches!(obj, Obj::Mem(..)) && !aliased;
+            bound.push((self.in_file(file, |fx| fx.decl_at(id))?, obj, variable));
         }
-        self.cx.scope.extend(bound);
+        for (d, obj, variable) in bound {
+            self.cx.define(d, obj, variable);
+        }
 
         let spec = body.children().next().ok_or("internal: body without specification")?;
         let ret = match after(&spec, K::RETURN_KW) {
@@ -1823,6 +2022,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     match (self.cx.cls(&ty), &ty) {
                         (Cls::Int, _) => self.call(rt::rt_msg_int as *const () as usize, &[v]),
                         (Cls::Time, _) => self.call(rt::rt_msg_time as *const () as usize, &[v]),
+                        (Cls::Real, _) => self.call(rt::rt_msg_real as *const () as usize, &[v]),
                         (Cls::LVec | Cls::Uns | Cls::Sgn, _) if !image => self.call(rt::rt_msg_vec as *const () as usize, &[v, len, V::K((name == "to_hstring") as i64)]),
                         (Cls::Logic, _) if !image => {
                             let at = self.addr_of(&ty, v);
@@ -1832,6 +2032,11 @@ impl<'a> Fx<'_, 'a, '_> {
                             let table = self.cx.enum_table(*d)?;
                             self.call(rt::rt_msg_enum as *const () as usize, &[v, V::K(table as i64)])
                         }
+                        (_, Ty::Arr(a)) if matches!(a.elem, Ty::Enum(_)) && name == "to_string" => {
+                            let Ty::Enum(e) = a.elem else { unreachable!() };
+                            let table = self.cx.enum_table(e)?;
+                            self.call(rt::rt_msg_chars as *const () as usize, &[v, len, V::K(table as i64)])
+                        }
                         _ => return self.unsupported(n, "the text image of this type"),
                     };
                     return Ok(());
@@ -1839,12 +2044,162 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             _ => {}
         }
-        let (ty, v) = self.expr(n, None)?;
-        if self.cx.cls(&ty) != Cls::Str {
-            return self.err(n, "expected a string");
+        if n.kind() == K::SELECTED_NAME && has(n, K::ALL_KW) {
+            // shortcut: the text of a line only where a message is built, as its length is not
+            // known to the compiler; needs strings of dynamic length to be an expression.
+            let l = self.place(&n.children().next().ok_or("internal: no prefix")?)?;
+            if l.ty != Ty::Line {
+                return self.unsupported(n, "`.all` of something that is not a line");
+            }
+            self.call(rt::rt_msg_line as *const () as usize, &[l.addr]);
+            return Ok(());
         }
-        self.call(rt::rt_msg_str as *const () as usize, &[v, V::K(ty.size() as i64)]);
+        let (ty, v) = self.expr(n, None)?;
+        match (self.cx.cls(&ty), &ty) {
+            (Cls::Str, _) => self.call(rt::rt_msg_str as *const () as usize, &[v, V::K(ty.size() as i64)]),
+            (_, Ty::Enum(d)) if *d == self.cx.character => {
+                let table = self.cx.enum_table(*d)?;
+                self.call(rt::rt_msg_char as *const () as usize, &[v, V::K(table as i64)])
+            }
+            _ => return self.err(n, "expected a string"),
+        };
         Ok(())
+    }
+
+    // std.textio.
+
+    fn file_open(&mut self, var: V, name: &SyntaxNode, mode: Option<&SyntaxNode>, must: bool) -> R<V> {
+        let (ty, text) = self.expr(name, None)?;
+        if self.cx.cls(&ty) != Cls::Str {
+            return self.err(name, "expected a file name");
+        }
+        let mode = match mode {
+            Some(m) => self.expr(m, None)?.1,
+            None => V::K(0),
+        };
+        let loc = if must { self.loc } else { -1 };
+        Ok(self.call(rt::rt_file_open as *const () as usize, &[var, text, V::K(ty.size() as i64), mode, V::K(loc)]))
+    }
+
+    /// Appends a value's text, as textio writes it, to the kernel's message buffer.
+    fn text(&mut self, n: &SyntaxNode, hex: bool) -> R<()> {
+        // A bare character literal is a character.
+        let character = Ty::Enum(self.cx.character);
+        let (ty, v) = self.expr(n, needs_ctx(n).then_some(&character))?;
+        let len = V::K(ty.size() as i64);
+        match (self.cx.cls(&ty), &ty) {
+            (Cls::Str, _) => self.call(rt::rt_msg_str as *const () as usize, &[v, len]),
+            (Cls::Int, _) => self.call(rt::rt_msg_int as *const () as usize, &[v]),
+            (Cls::Time, _) => self.call(rt::rt_msg_time as *const () as usize, &[v]),
+            (Cls::Real, _) => self.call(rt::rt_msg_real as *const () as usize, &[v]),
+            (Cls::LVec | Cls::Uns | Cls::Sgn, _) => self.call(rt::rt_msg_vec as *const () as usize, &[v, len, V::K(hex as i64)]),
+            (_, Ty::Enum(d)) => {
+                let table = self.cx.enum_table(*d)?;
+                self.call(rt::rt_msg_char as *const () as usize, &[v, V::K(table as i64)])
+            }
+            (_, Ty::Arr(a)) if matches!(a.elem, Ty::Enum(_)) => {
+                let Ty::Enum(e) = a.elem else { unreachable!() };
+                let table = self.cx.enum_table(e)?;
+                self.call(rt::rt_msg_chars as *const () as usize, &[v, len, V::K(table as i64)])
+            }
+            _ => return self.unsupported(n, "writing a value of this type"),
+        };
+        Ok(())
+    }
+
+    /// The procedures of `std.textio` and the file operations; `false` if `name` is not one.
+    fn textio(&mut self, n: &SyntaxNode, name: &str, args: &[SyntaxNode]) -> R<bool> {
+        let argc = |fx: &Self, range: std::ops::RangeInclusive<usize>| match range.contains(&args.len()) {
+            true => Ok(()),
+            false => fx.err(n, &format!("wrong number of arguments for `{name}`")),
+        };
+        let loc = V::K(self.loc);
+        match name {
+            "write" | "hwrite" | "swrite" => {
+                argc(self, 2..=4)?;
+                let l = self.place(&args[0])?;
+                if l.ty != Ty::Line {
+                    return self.unsupported(n, "`write` to a file that is not text");
+                }
+                self.text(&args[1], name == "hwrite")?;
+                let left = match args.get(2) {
+                    Some(a) => self.expr(a, None)?.1,
+                    None => V::K(0),
+                };
+                let field = match args.get(3) {
+                    Some(a) => self.expr(a, None)?.1,
+                    None => V::K(0),
+                };
+                self.call(rt::rt_line_write as *const () as usize, &[l.addr, left, field]);
+            }
+            "writeline" | "readline" => {
+                argc(self, 2..=2)?;
+                let (_, f) = self.expr(&args[0], None)?;
+                let l = self.place(&args[1])?;
+                let helper = if name == "writeline" { rt::rt_writeline as *const () as usize } else { rt::rt_readline as *const () as usize };
+                self.call(helper, &[f, l.addr, loc]);
+            }
+            "read" | "hread" => {
+                argc(self, 2..=3)?;
+                let l = self.place(&args[0])?;
+                let p = self.place(&args[1])?;
+                if l.ty != Ty::Line || p.sig.is_some() || p.konst.is_some() {
+                    return self.unsupported(n, "this `read`: it needs a line and a variable");
+                }
+                match &p.ty {
+                    Ty::Arr(a) => {
+                        let Ty::Enum(e) = a.elem else { return self.unsupported(n, "reading a value of this type") };
+                        let table = self.cx.enum_table(e)?;
+                        let args = [l.addr, p.addr, V::K(p.ty.size() as i64), V::K(table as i64), V::K((name == "hread") as i64)];
+                        self.call(rt::rt_line_read_vec as *const () as usize, &args);
+                    }
+                    Ty::Int(_) | Ty::Enum(_) => {
+                        let (kind, table) = match &p.ty {
+                            Ty::Enum(e) if *e == self.cx.character => (0, 0),
+                            Ty::Enum(e) => (2, self.cx.enum_table(*e)?),
+                            _ => (1, 0),
+                        };
+                        let v = self.call(rt::rt_line_read as *const () as usize, &[l.addr, V::K(kind), V::K(table as i64)]);
+                        self.store(p.addr, 0, &p.ty, v);
+                    }
+                    _ => return self.unsupported(n, "reading a value of this type"),
+                }
+                // Without a `good` parameter, a value that is not there is an error.
+                let ok = self.call(rt::rt_read_ok as *const () as usize, &[V::K(args.get(2).is_none() as i64), loc]);
+                if let Some(good) = args.get(2) {
+                    let g = self.place(good)?;
+                    self.store(g.addr, 0, &g.ty, ok);
+                }
+            }
+            "file_open" => {
+                argc(self, 2..=4)?;
+                // With a status parameter first, a file that cannot be opened is reported there.
+                let status = match args.len() == 4 || args.len() == 3 && self.place(&args[0])?.ty != Ty::File {
+                    true => Some(self.place(&args[0])?),
+                    false => None,
+                };
+                let rest = &args[status.is_some() as usize..];
+                let f = self.place(&rest[0])?;
+                let result = self.file_open(f.addr, &rest[1], rest.get(2), status.is_none())?;
+                if let Some(s) = status {
+                    self.store(s.addr, 0, &s.ty, result);
+                }
+            }
+            "file_close" => {
+                argc(self, 1..=1)?;
+                let f = self.place(&args[0])?;
+                self.call(rt::rt_file_close as *const () as usize, &[f.addr]);
+            }
+            "deallocate" => {
+                argc(self, 1..=1)?;
+                let l = self.place(&args[0])?;
+                self.call(rt::rt_line_clear as *const () as usize, &[l.addr]);
+            }
+            // Files are written without a buffer.
+            "flush" => {}
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     // Declarations.
@@ -1901,6 +2256,20 @@ impl<'a> Fx<'_, 'a, '_> {
         let kind = n.kind();
         match kind {
             K::SIGNAL_DECL | K::CONSTANT_DECL | K::VARIABLE_DECL => {}
+            K::FILE_DECL => {
+                self.set_loc(n);
+                for id in child(n, K::IDENT_LIST).iter().flat_map(idents) {
+                    let d = self.decl_at(&id)?;
+                    let addr = self.cx.k.alloc(8) as usize;
+                    self.cx.define(d, Obj::Mem(addr, Ty::File), true);
+                    if let Some(info) = child(n, K::FILE_OPEN_INFO) {
+                        let name = info.children().last().ok_or("internal: file without a name")?;
+                        let mode = info.children().next().filter(|_| has(&info, K::OPEN_KW));
+                        self.file_open(V::K(addr as i64), &name, mode.as_ref(), true)?;
+                    }
+                }
+                return Ok(());
+            }
             // Types are evaluated where they are used; subprograms when called.
             K::TYPE_DECL | K::SUBTYPE_DECL | K::COMPONENT_DECL | K::ATTRIBUTE_DECL | K::ATTRIBUTE_SPEC | K::USE_CLAUSE
             | K::SUBPROGRAM_DECL | K::SUBPROGRAM_BODY | K::ALIAS_DECL | K::NAME | K::SELECTED_NAME => return Ok(()),
@@ -1944,7 +2313,8 @@ impl<'a> Fx<'_, 'a, '_> {
                     Obj::Mem(addr as usize, ty.clone())
                 }
             };
-            self.cx.scope.insert(d, obj);
+            let variable = kind == K::VARIABLE_DECL || matches!(obj, Obj::Mem(..)) && !self.frames.is_empty();
+            self.cx.define(d, obj, variable);
         }
         Ok(())
     }
@@ -1959,11 +2329,8 @@ impl<'a> Fx<'_, 'a, '_> {
             return self.err(formal, &format!("the value given to `{name}` in {} does not fit its type", self.cx.path));
         }
         let ty = if ty.constrained() { ty.clone() } else { aty.clone() };
-        if let (Obj::Sig { net, off: 0, .. }, true) = (&actual, is_port) {
-            let n = &mut self.cx.k.nets[*net as usize];
-            if n.len == ty.size() as usize {
-                n.names.push(format!("{}/{name}", self.cx.path));
-            }
+        if let (Obj::Sig { net, off, .. }, true) = (&actual, is_port) {
+            self.cx.probe(format!("{}/{name}", self.cx.path), *net, *off, &ty)?;
         }
         Ok(match actual {
             Obj::Const(k, _) => Obj::Const(k, ty),
@@ -2043,7 +2410,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 let path = self.cx.path.clone();
                 for i in 0..len as i64 {
                     let value = if down { left - i } else { left + i };
-                    self.cx.scope.insert(d, Obj::Const(value, Ty::Int(left)));
+                    self.cx.define(d, Obj::Const(value, Ty::Int(left)), false);
                     self.cx.path = format!("{path}/{name}({value})");
                     self.region(&body)?;
                 }
@@ -2055,10 +2422,13 @@ impl<'a> Fx<'_, 'a, '_> {
                 let mut taken = true;
                 for part in parts(n) {
                     if part.kind() != K::GENERATE_BODY {
-                        let (ty, v) = self.expr(&part, Some(&self.bool_ty()))?;
-                        let (Cls::Bool, V::K(k)) = (self.cx.cls(&ty), v) else {
-                            return self.err(&part, "a generate condition must be a boolean known at elaboration");
-                        };
+                        let ((), [k]) = self.statics(&part, |fx| {
+                            let (ty, v) = fx.expr(&part, Some(&fx.bool_ty()))?;
+                            match fx.cx.cls(&ty) {
+                                Cls::Bool => Ok(((), [v])),
+                                _ => fx.err(&part, "a generate condition must be a boolean"),
+                            }
+                        })?;
                         taken = k != 0;
                     } else if taken {
                         let path = self.cx.path.clone();
@@ -2107,6 +2477,10 @@ impl<'a> Fx<'_, 'a, '_> {
             let names = formals(clause);
             let elements = child(n, aspect).and_then(|a| child(&a, K::ASSOCIATION_LIST)).into_iter().flat_map(|l| l.children());
             for (pos, el) in elements.enumerate() {
+                if let (1, true, Some(f)) = (i, has(&el, K::ARROW), el.children().next().filter(|f| f.kind() == K::CALL_EXPR)) {
+                    self.partial(&el, &f, &entity, ent, &path, name, &mut maps)?;
+                    continue;
+                }
                 let formal = match has(&el, K::ARROW) {
                     true => {
                         let f = el.children().next().filter(|f| f.kind() == K::NAME);
@@ -2119,7 +2493,12 @@ impl<'a> Fx<'_, 'a, '_> {
                     continue;
                 }
                 let Some(actual) = el.children().last() else { return self.err(&el, "association without an actual") };
-                let is_signal = self.target(&first_name(&actual)).is_some_and(|(_, d)| d.kind.is_signal()) && actual.kind() != K::BINARY_EXPR;
+                // The object a name starts from, through indexes and record elements.
+                let mut base = Some(actual.clone());
+                while let Some(b) = base.clone().filter(|b| matches!(b.kind(), K::CALL_EXPR | K::PAREN_EXPR | K::SELECTED_NAME) && self.target(b).is_none()) {
+                    base = b.children().next();
+                }
+                let is_signal = base.is_some_and(|b| self.target(&b).is_some_and(|(_, d)| d.kind.is_signal())) && actual.kind() != K::BINARY_EXPR;
                 let obj = if i == 1 && is_signal && matches!(actual.kind(), K::NAME | K::SELECTED_NAME | K::CALL_EXPR) {
                     let (p, net) = self.signal(&actual)?;
                     let V::K(off) = p.noff else { return self.unsupported(&actual, "a port actual indexed by a signal") };
@@ -2129,6 +2508,11 @@ impl<'a> Fx<'_, 'a, '_> {
                     self.constant(want.as_ref(), &actual)?
                 } else {
                     // An expression as actual: a signal driven by an implied process.
+                    let decls = entity.descendants().filter(|c| c.kind() == K::INTERFACE_OBJECT_DECL);
+                    let outward = |c: &SyntaxNode| has(c, K::OUT_KW) || has(c, K::INOUT_KW) || has(c, K::BUFFER_KW);
+                    if decls.into_iter().any(|c| outward(&c) && child(&c, K::IDENT_LIST).iter().flat_map(idents).any(|t| identifier_key(t.text()) == formal)) {
+                        return self.err(&actual, &format!("the port `{formal}` is an output: it needs a signal, not an expression"));
+                    }
                     let want = if needs_ctx(&actual) { Some(self.formal_ty(&entity, ent, &formal, &maps[0])?) } else { None };
                     let mark = self.reads.len();
                     let (ty, _) = self.expr(&actual, want.as_ref())?;
@@ -2139,7 +2523,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         fx.jump_to_new(start);
                         let value = fx.expr(&actual, Some(&ty))?;
                         let cur = fx.cx.k.nets[net as usize].cur as i64;
-                        let p = Place { sig: Some(net), addr: V::K(cur), noff: V::K(0), ty: ty.clone(), konst: None };
+                        let p = Place { sig: Some(net), addr: V::K(cur), noff: V::K(0), ty: ty.clone(), konst: None, fixed: (0, ty.size()), frozen: false };
                         fx.assign(&actual, &p, value, V::K(0), 0)?;
                         let reads = std::mem::take(&mut fx.reads);
                         fx.wait(Some(reads), None, V::K(-1))
@@ -2151,6 +2535,53 @@ impl<'a> Fx<'_, 'a, '_> {
         }
         let [generics, ports] = maps;
         instance(self.cx, ent, arch, path, generics, ports)
+    }
+
+    /// A port associated piece by piece: `data(7 downto 0) => a, data(8) => b`.
+    /// The port is a signal of its own, and each piece is copied by an implied process.
+    // shortcut: the copy costs a delta cycle that a direct connection does not have; connect
+    // the pieces as one net when a design depends on the delta at which such a port changes.
+    #[allow(clippy::too_many_arguments)]
+    fn partial(&mut self, el: &SyntaxNode, formal: &SyntaxNode, entity: &SyntaxNode, ent: UnitId, path: &str, name: &str, maps: &mut [HashMap<String, Obj>; 2]) -> R<()> {
+        let head = first_name(formal);
+        let key = identifier_key(&head.text().to_string());
+        let Some((d, _)) = self.target(&head) else { return self.unsupported(el, "this formal") };
+        let Some(actual) = el.children().last() else { return self.err(el, "association without an actual") };
+        let port = match maps[1].get(&*key) {
+            Some(port) => port.clone(),
+            None => {
+                let ty = self.formal_ty(entity, ent, &key, &maps[0])?;
+                if !ty.constrained() {
+                    return self.unsupported(el, "a port of an unconstrained type associated piece by piece");
+                }
+                let port = Obj::Sig { net: self.cx.new_net(format!("{path}/{key}"), &ty)?, off: 0, ty };
+                maps[1].insert(key.to_string(), port.clone());
+                port
+            }
+        };
+        let decls = entity.descendants().filter(|c| c.kind() == K::INTERFACE_OBJECT_DECL);
+        let decl = decls.into_iter().find(|c| child(c, K::IDENT_LIST).iter().flat_map(idents).any(|t| identifier_key(t.text()) == key));
+        let Some(decl) = decl else { return self.err(el, &format!("entity has no port `{key}`")) };
+        if has(&decl, K::INOUT_KW) {
+            return self.unsupported(el, "an inout port associated piece by piece");
+        }
+        let (from, to) = if has(&decl, K::OUT_KW) || has(&decl, K::BUFFER_KW) { (formal.clone(), actual) } else { (actual, formal.clone()) };
+        let shadowed = self.cx.scope.insert(d, port);
+        let label = format!("{name}/{}", formal.text().to_string().split_whitespace().collect::<String>());
+        let done = process(self.cx, &label, |fx, start| {
+            fx.jump_to_new(start);
+            let target = fx.place(&to)?;
+            fx.reads.clear();
+            let value = fx.expr(&from, Some(&target.ty))?;
+            fx.assign(&to, &target, value, V::K(0), 0)?;
+            let reads = std::mem::take(&mut fx.reads);
+            fx.wait(Some(reads), None, V::K(-1))
+        });
+        match shadowed {
+            Some(obj) => self.cx.scope.insert(d, obj),
+            None => self.cx.scope.remove(&d),
+        };
+        done
     }
 
     /// The type of a generic or port of an entity being instantiated, given the generics bound so far.
@@ -2344,7 +2775,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     self.store(last, 0, &int, r);
                     let V::K(addr) = i else { unreachable!() };
                     let d = self.decl_at(&id)?;
-                    self.cx.scope.insert(d, Obj::Mem(addr as usize, int.clone()));
+                    self.cx.define(d, Obj::Mem(addr as usize, int.clone()), true);
                     self.jump_to_new(head);
                     let (iv, lv) = (self.load_at(i, &int), self.load_at(last, &int));
                     let more = self.ibin(if down { Op::Ge } else { Op::Le }, iv, lv);
@@ -2446,6 +2877,9 @@ impl<'a> Fx<'_, 'a, '_> {
                     return self.expand(n, candidate).map(|_| ());
                 }
                 let name = last_ident(&head).map(|t| identifier_key(t.text())).unwrap_or_default();
+                if self.textio(n, &name, &args(&callee))? {
+                    return Ok(());
+                }
                 if !matches!(name.as_str(), "finish" | "stop") {
                     return self.unsupported(n, &format!("a call to the procedure `{name}`"));
                 }
@@ -2705,6 +3139,8 @@ pub fn build(an: &Analysis, top: &str, generics: &[(String, String)]) -> R<Desig
         funcs: vec![],
         enum_tables: HashMap::new(),
         globals: HashMap::new(),
+        vars: HashSet::new(),
+        probe: None,
         boolean: standard("boolean")?,
         string: standard("string")?,
         character: standard("character")?,

@@ -1,0 +1,17 @@
+# vsim -c -do vcd file out.vcd; run -all; quit mixed_tb
+# Loading mixed_tb
+# ** Note: count starts at -2147483648, mask F0 FF
+#    Time: 0 ns  Iteration: 0  Process: /mixed_tb/line__119 File: <tests>/mixed.vhd(122)
+# ** Note: first / second one
+#    Time: 0 ns  Iteration: 0  Process: /mixed_tb/line__119 File: <tests>/mixed.vhd(123)
+# ** Note: data AA ack 01 done '1' flags 101
+#    Time: 15 ns  Iteration: 0  Process: /mixed_tb/line__119 File: <tests>/mixed.vhd(126)
+# ** Note: bit '1' back '1' max 7
+#    Time: 15 ns  Iteration: 0  Process: /mixed_tb/line__119 File: <tests>/mixed.vhd(127)
+# ** Note: level*1000 = 9000 at 30 ns
+#    Time: 30 ns  Iteration: 0  Process: /mixed_tb/line__119 File: <tests>/mixed.vhd(131)
+# ** Note: 2**0.5*1e6 = 1414214, log2(1024) = 10
+#    Time: 30 ns  Iteration: 0  Process: /mixed_tb/line__119 File: <tests>/mixed.vhd(133)
+# ** Note: finish called
+#    Time: 30 ns  Process: /mixed_tb/line__119
+# End time: 30 ns  Errors: 0

@@ -16,12 +16,21 @@ pub enum Kind {
     Int,
     /// Enumeration literals, by position.
     Enum(u32),
-    Other,
+}
+
+/// A named part of a net that is written to the waveform file: a signal, a
+/// port, or one element of a record or of a small array.
+pub struct Probe {
+    pub name: String,
+    pub net: u32,
+    pub off: usize,
+    pub len: usize,
+    pub kind: Kind,
 }
 
 pub struct Net {
-    /// Every hierarchical name of the net: a port shares its actual's net.
-    pub names: Vec<String>,
+    /// The probes on this net.
+    pub probes: Vec<u32>,
     pub cur: *mut u8,
     pub prev: *mut u8,
     pub len: usize,
@@ -30,7 +39,6 @@ pub struct Net {
     pub drivers: Vec<u32>,
     pub waits: Vec<u32>,
     pub resolved: bool,
-    pub kind: Kind,
     dirty: bool,
 }
 
@@ -73,6 +81,7 @@ pub struct Kernel {
     initialized: bool,
     started: bool,
     pub nets: Vec<Net>,
+    pub probes: Vec<Probe>,
     pub drivers: Vec<Driver>,
     pub procs: Vec<Proc>,
     pub waits: Vec<Wait>,
@@ -92,6 +101,17 @@ pub struct Kernel {
     vcd: Option<std::io::BufWriter<std::fs::File>>,
     vcd_time: u64,
     arena: Vec<Box<[u8]>>,
+    /// The text of `line` variables; a variable holds its index plus one, or 0 before its first use.
+    lines: Vec<String>,
+    /// Open text files; a file object holds its index plus one, 0 when closed, -1 for `output`.
+    files: Vec<Option<TextFile>>,
+    /// Whether the last textio `read` found a value.
+    read_ok: bool,
+}
+
+enum TextFile {
+    Read(std::io::BufReader<std::fs::File>),
+    Write(std::fs::File),
 }
 
 static mut KERNEL: *mut Kernel = std::ptr::null_mut();
@@ -131,10 +151,15 @@ impl Kernel {
         self.arena.last_mut().unwrap().as_mut_ptr()
     }
 
-    pub fn add_net(&mut self, name: String, len: usize, kind: Kind, resolved: bool) -> u32 {
+    pub fn add_probe(&mut self, probe: Probe) {
+        self.nets[probe.net as usize].probes.push(self.probes.len() as u32);
+        self.probes.push(probe);
+    }
+
+    pub fn add_net(&mut self, len: usize, resolved: bool) -> u32 {
         let (cur, prev) = (self.alloc(len), self.alloc(len));
         self.nets.push(Net {
-            names: vec![name],
+            probes: vec![],
             cur,
             prev,
             len,
@@ -142,7 +167,6 @@ impl Kernel {
             drivers: vec![],
             waits: vec![],
             resolved,
-            kind,
             dirty: false,
         });
         self.nets.len() as u32 - 1
@@ -205,10 +229,7 @@ impl Kernel {
         self.init();
         let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
         writeln!(w, "$timescale 1 fs $end")?;
-        let mut vars: Vec<(&str, usize)> = (self.nets.iter().enumerate())
-            .filter(|(_, n)| n.kind != Kind::Other)
-            .flat_map(|(i, n)| n.names.iter().map(move |name| (name.as_str(), i)))
-            .collect();
+        let mut vars: Vec<(&str, usize)> = self.probes.iter().enumerate().map(|(i, p)| (p.name.as_str(), i)).collect();
         vars.sort();
         let mut scope: Vec<&str> = vec![];
         for (name, i) in vars {
@@ -222,13 +243,13 @@ impl Kernel {
                 writeln!(w, "$scope module {s} $end")?;
             }
             scope = path;
-            let n = &self.nets[i];
-            let (ty, bits) = match n.kind {
-                Kind::Logic => ("wire", n.len),
+            let p = &self.probes[i];
+            let (ty, bits) = match p.kind {
+                Kind::Logic => ("wire", p.len),
                 Kind::Enum(e) if self.enums[e as usize].len() == 2 => ("wire", 1),
                 _ => ("integer", 32),
             };
-            writeln!(w, "$var {ty} {bits} n{i} {leaf} $end")?;
+            writeln!(w, "$var {ty} {bits} p{i} {leaf} $end")?;
         }
         for _ in &scope {
             writeln!(w, "$upscope $end")?;
@@ -237,32 +258,44 @@ impl Kernel {
         self.vcd_time = self.now;
         self.vcd = Some(w);
         for i in 0..self.nets.len() {
-            self.dump(i);
+            self.dump(i, true);
         }
         Ok(())
     }
 
-    fn dump(&mut self, net: usize) {
-        if self.vcd.is_none() || self.nets[net].kind == Kind::Other {
+    /// Writes the probes of a net whose bytes changed; all of them with `all`.
+    fn dump(&mut self, net: usize, all: bool) {
+        if self.vcd.is_none() {
             return;
         }
-        let cur = self.net_bytes(net).0;
-        let text = match self.nets[net].kind {
-            Kind::Logic => {
-                let bits: String = cur.iter().map(|&b| b"xx01zx01x"[b as usize % 9] as char).collect();
-                if bits.len() == 1 { format!("{bits}n{net}") } else { format!("b{bits} n{net}") }
+        let (cur, prev) = self.net_bytes(net);
+        let mut text = String::new();
+        for &i in &self.nets[net].probes {
+            let p = &self.probes[i as usize];
+            let (cur, prev) = (&cur[p.off..p.off + p.len], &prev[p.off..p.off + p.len]);
+            if !all && cur == prev {
+                continue;
             }
-            Kind::Enum(e) if self.enums[e as usize].len() == 2 => format!("{}n{net}", cur[0]),
-            // shortcut: enumerations are dumped as their position, until the dump is FST or carries names.
-            Kind::Enum(_) => format!("b{:b} n{net}", cur[0]),
-            _ => format!("b{:b} n{net}", i64::from_le_bytes(cur[..8].try_into().unwrap()) as u32),
-        };
+            text += &match p.kind {
+                Kind::Logic => {
+                    let bits: String = cur.iter().map(|&b| b"xx01zx01x"[b as usize % 9] as char).collect();
+                    if bits.len() == 1 { format!("{bits}p{i}\n") } else { format!("b{bits} p{i}\n") }
+                }
+                Kind::Enum(e) if self.enums[e as usize].len() == 2 => format!("{}p{i}\n", cur[0]),
+                // shortcut: enumerations are dumped as their position, until the dump is FST or carries names.
+                Kind::Enum(_) => format!("b{:b} p{i}\n", cur[0]),
+                Kind::Int => format!("b{:b} p{i}\n", i64::from_le_bytes(cur[..8].try_into().unwrap()) as u32),
+            };
+        }
+        if text.is_empty() {
+            return;
+        }
         let w = self.vcd.as_mut().unwrap();
         if self.vcd_time != self.now {
             self.vcd_time = self.now;
             let _ = writeln!(w, "#{}", self.now);
         }
-        let _ = writeln!(w, "{text}");
+        let _ = write!(w, "{text}");
     }
 
     /// Computes the initial values. Runs once, before the first cycle or dump.
@@ -380,7 +413,7 @@ impl Kernel {
             prev.copy_from_slice(cur);
             cur.copy_from_slice(&new);
             self.nets[i].stamp = self.cycle;
-            self.dump(i);
+            self.dump(i, false);
             for &w in &self.nets[i].waits {
                 let wait = &self.waits[w as usize];
                 let proc = &mut self.procs[wait.proc as usize];
@@ -605,7 +638,7 @@ pub extern "C" fn rt_report(severity: i64, loc: i64) -> i64 {
         msg.push_str("Assertion violation.");
     }
     let name = ["Note", "Warning", "Error", "Failure"][severity.clamp(0, 3) as usize];
-    let path = &k.procs[k.cur_proc as usize].path;
+    let path = k.procs.get(k.cur_proc as usize).map_or("(elaboration)", |p| p.path.as_str());
     k.transcript(&format!(
         "** {name}: {msg}\n   Time: {}  Iteration: {}  Process: {path} File: {}",
         fmt_time(k.now),
@@ -785,6 +818,315 @@ pub extern "C" fn rt_num_shift(op: i64, dst: i64, a: i64, len: i64, signed: i64,
     } else {
         dst.fill(if signed != 0 && !a.is_empty() { a[0] } else { 2 });
         dst[n..].copy_from_slice(&a[..a.len() - n]);
+    }
+    0
+}
+
+// std.textio. Characters are Latin-1 in VHDL; a line keeps them as `char`s.
+
+/// The text of the `line` variable at `var`, allocated at its first use.
+fn line(k: &mut Kernel, var: i64) -> &mut String {
+    // SAFETY: compiled code passes the address of a line variable, 8 bytes.
+    let slot = unsafe { &mut *(var as *mut i64) };
+    if *slot == 0 {
+        k.lines.push(String::new());
+        *slot = k.lines.len() as i64;
+    }
+    &mut k.lines[*slot as usize - 1]
+}
+
+/// The enumeration literal as textio writes it: a character without its quotes.
+pub extern "C" fn rt_msg_char(v: i64, table: i64) -> i64 {
+    let k = k();
+    let name = k.enums[table as usize].get(v as usize).cloned().unwrap_or_default();
+    k.msg.push_str(name.strip_prefix('\'').and_then(|n| n.strip_suffix('\'')).unwrap_or(&name));
+    0
+}
+
+/// An array of character literals (a `bit_vector`, say), without quotes.
+pub extern "C" fn rt_msg_chars(p: i64, len: i64, table: i64) -> i64 {
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    for &b in unsafe { bytes(p, len) } {
+        rt_msg_char(b as i64, table);
+    }
+    0
+}
+
+/// `l.all` in a message.
+pub extern "C" fn rt_msg_line(var: i64) -> i64 {
+    let k = k();
+    let text = line(k, var).clone();
+    k.msg += &text;
+    0
+}
+
+/// `deallocate(l)`: the line is empty again.
+pub extern "C" fn rt_line_clear(var: i64) -> i64 {
+    line(k(), var).clear();
+    0
+}
+
+/// `write(l, value, justified, field)`: appends the text built by the `rt_msg_*` calls.
+pub extern "C" fn rt_line_write(var: i64, left: i64, field: i64) -> i64 {
+    let k = k();
+    let text = std::mem::take(&mut k.msg);
+    let pad = " ".repeat((field.max(0) as usize).saturating_sub(text.chars().count()));
+    let l = line(k, var);
+    if left != 0 {
+        *l += &text;
+        *l += &pad;
+    } else {
+        *l += &pad;
+        *l += &text;
+    }
+    0
+}
+
+/// `file_open`: mode 0 reads, 1 writes, 2 appends. Returns the `file_open_status` position.
+pub extern "C" fn rt_file_open(var: i64, name: i64, len: i64, mode: i64, loc: i64) -> i64 {
+    let k = k();
+    // SAFETY: compiled code passes a file object's address and a buffer of `len` bytes.
+    let (slot, name) = unsafe { (&mut *(var as *mut i64), bytes(name, len)) };
+    let name: String = name.iter().map(|&b| b as char).collect();
+    let opened = match mode {
+        0 => std::fs::File::open(&name).map(|f| TextFile::Read(std::io::BufReader::new(f))),
+        1 => std::fs::File::create(&name).map(TextFile::Write),
+        _ => std::fs::OpenOptions::new().append(true).create(true).open(&name).map(TextFile::Write),
+    };
+    match opened {
+        Ok(f) => {
+            k.files.push(Some(f));
+            *slot = k.files.len() as i64;
+            0
+        }
+        // Without a status parameter, a file that cannot be opened ends the simulation.
+        Err(e) if loc >= 0 => {
+            let loc = k.locs[loc as usize].clone();
+            k.fatal(&format!("cannot open file \"{name}\" ({e}) at {loc}"))
+        }
+        Err(e) => 1 + (e.kind() == std::io::ErrorKind::NotFound && mode == 0) as i64,
+    }
+}
+
+pub extern "C" fn rt_file_close(var: i64) -> i64 {
+    // SAFETY: compiled code passes a file object's address.
+    let slot = unsafe { &mut *(var as *mut i64) };
+    if *slot > 0 {
+        k().files[*slot as usize - 1] = None;
+    }
+    *slot = 0;
+    0
+}
+
+fn reader(k: &mut Kernel, file: i64, loc: i64) -> &mut std::io::BufReader<std::fs::File> {
+    if !matches!(k.files.get((file - 1) as usize), Some(Some(TextFile::Read(_)))) {
+        let loc = k.locs[loc as usize].clone();
+        k.fatal(&format!("the file is not open for reading at {loc}"));
+    }
+    match &mut k.files[file as usize - 1] {
+        Some(TextFile::Read(r)) => r,
+        _ => unreachable!(),
+    }
+}
+
+pub extern "C" fn rt_endfile(file: i64, loc: i64) -> i64 {
+    use std::io::BufRead;
+    reader(k(), file, loc).fill_buf().map_or(1, |b| b.is_empty() as i64)
+}
+
+pub extern "C" fn rt_readline(file: i64, var: i64, loc: i64) -> i64 {
+    use std::io::BufRead;
+    let k = k();
+    let mut raw = vec![];
+    let _ = reader(k, file, loc).read_until(b'\n', &mut raw);
+    while raw.last().is_some_and(|b| matches!(b, b'\n' | b'\r')) {
+        raw.pop();
+    }
+    *line(k, var) = raw.iter().map(|&b| b as char).collect();
+    0
+}
+
+pub extern "C" fn rt_writeline(file: i64, var: i64, loc: i64) -> i64 {
+    let k = k();
+    let text = std::mem::take(line(k, var));
+    match k.files.get_mut((file - 1) as usize) {
+        _ if file == -1 => k.transcript(if text.is_empty() { " " } else { &text }),
+        Some(Some(TextFile::Write(f))) => {
+            let mut raw: Vec<u8> = text.chars().map(|c| c as u8).collect();
+            raw.push(b'\n');
+            let _ = f.write_all(&raw);
+        }
+        _ => {
+            let loc = k.locs[loc as usize].clone();
+            k.fatal(&format!("the file is not open for writing at {loc}"));
+        }
+    }
+    0
+}
+
+/// `read`: takes a value from the front of the line. `kind` 0 is one character
+/// (its code), 1 an integer, 2 a word looked up in the enumeration `table`
+/// (its position; one character when the literals are characters).
+/// `rt_read_ok` tells whether a value was there.
+pub extern "C" fn rt_line_read(var: i64, kind: i64, table: i64) -> i64 {
+    let k = k();
+    let l = std::mem::take(line(k, var));
+    let rest = if kind == 0 { l.as_str() } else { l.trim_start() };
+    let chars = k.enums.get(table as usize).is_some_and(|t| t.iter().any(|n| n.starts_with('\'')));
+    let len = match kind {
+        0 => rest.chars().next().map_or(0, char::len_utf8),
+        2 if chars => rest.chars().next().map_or(0, char::len_utf8),
+        1 => rest.char_indices().take_while(|&(i, c)| c.is_ascii_digit() || i == 0 && matches!(c, '-' | '+')).count(),
+        _ => rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').map(char::len_utf8).sum(),
+    };
+    let word = &rest[..len];
+    let value = match kind {
+        0 => word.chars().next().map(|c| c as i64),
+        1 => word.parse::<i64>().ok(),
+        _ => {
+            let key = if chars { format!("'{word}'") } else { word.to_ascii_lowercase() };
+            k.enums[table as usize].iter().position(|n| *n == key).map(|p| p as i64)
+        }
+    };
+    k.read_ok = value.is_some();
+    let left = if value.is_some() { rest[len..].to_string() } else { l.clone() };
+    *line(k, var) = left;
+    value.unwrap_or(0)
+}
+
+/// `read` of a string or vector: `len` elements, each a character of the
+/// enumeration `table`; with `hex`, four elements per hexadecimal digit.
+pub extern "C" fn rt_line_read_vec(var: i64, dst: i64, len: i64, table: i64, hex: i64) -> i64 {
+    let k = k();
+    let l = std::mem::take(line(k, var));
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    let dst = unsafe { bytes_mut(dst, len) };
+    let names = &k.enums[table as usize];
+    let pos = |c: char| names.iter().position(|n| *n == format!("'{c}'")).map(|p| p as u8);
+    let is_string = names.len() > 9;
+    let rest = if is_string { l.as_str() } else { l.trim_start() };
+    let mut out = vec![];
+    let mut used = 0;
+    for c in rest.chars() {
+        if out.len() >= dst.len() {
+            break;
+        }
+        if c == '_' && !is_string && !out.is_empty() {
+            used += 1;
+            continue;
+        }
+        match (hex != 0, c.to_digit(16)) {
+            (true, Some(d)) => out.extend((0..4).rev().filter_map(|b| pos(if d >> b & 1 == 1 { '1' } else { '0' }))),
+            (false, _) if pos(c).is_some() => out.push(pos(c).unwrap()),
+            _ => break,
+        }
+        used += c.len_utf8();
+    }
+    // A hexadecimal value may be wider than the target by leading zero bits.
+    let extra = out.len().saturating_sub(dst.len());
+    k.read_ok = out.len() >= dst.len() && out[..extra].iter().all(|&b| Some(b) == pos('0'));
+    if k.read_ok {
+        dst.copy_from_slice(&out[extra..]);
+    }
+    let left = if k.read_ok { rest[used..].to_string() } else { l.clone() };
+    *line(k, var) = left;
+    0
+}
+
+/// After a `read` without a `good` parameter: a value that was not there is an error.
+pub extern "C" fn rt_read_ok(report: i64, loc: i64) -> i64 {
+    let k = k();
+    if report != 0 && !k.read_ok {
+        let loc = k.locs[loc as usize].clone();
+        k.transcript(&format!("** Error: (textio) read found no value of the expected type at {loc}"));
+        k.errors += 1;
+    }
+    k.read_ok as i64
+}
+
+// Real numbers travel as the bits of an `f64` in an i64.
+
+pub const R_SUB: i64 = 1;
+pub const R_MUL: i64 = 2;
+pub const R_DIV: i64 = 3;
+pub const R_ABS: i64 = 4;
+pub const R_EQ: i64 = 5;
+pub const R_LT: i64 = 6;
+pub const R_LE: i64 = 7;
+pub const R_FROM_INT: i64 = 8;
+pub const R_TO_INT: i64 = 9;
+pub const R_POWI: i64 = 10;
+pub const R_POW: i64 = 11;
+/// The functions of `ieee.math_real`, from operation `R_MATH` on.
+pub const R_MATH: i64 = 16;
+pub const MATH: [&str; 20] = [
+    "round", "ceil", "floor", "trunc", "sqrt", "cbrt", "exp", "log", "log2", "log10", "sin", "cos", "tan", "arcsin", "arccos", "arctan", "sign",
+    "realmax", "realmin", "fmod",
+];
+
+/// One operation on reals: 0 adds, the `R_*` constants name the others.
+/// Comparisons give 0 or 1, `R_TO_INT` an integer, `R_FROM_INT` takes one.
+pub extern "C" fn rt_real(op: i64, a: i64, b: i64) -> i64 {
+    let (x, y) = (f64::from_bits(a as u64), f64::from_bits(b as u64));
+    let real = |v: f64| v.to_bits() as i64;
+    match op {
+        0 => real(x + y),
+        R_SUB => real(x - y),
+        R_MUL => real(x * y),
+        R_DIV => real(x / y),
+        R_ABS => real(x.abs()),
+        R_EQ => (x == y) as i64,
+        R_LT => (x < y) as i64,
+        R_LE => (x <= y) as i64,
+        R_FROM_INT => real(a as f64),
+        // Halfway values round away from zero.
+        R_TO_INT => x.round() as i64,
+        R_POWI => real(x.powi(b as i32)),
+        R_POW => real(x.powf(y)),
+        _ => real(match MATH.get((op - R_MATH) as usize).copied().unwrap_or("") {
+            "round" => x.round(),
+            "ceil" => x.ceil(),
+            "floor" => x.floor(),
+            "trunc" => x.trunc(),
+            "sqrt" => x.sqrt(),
+            "cbrt" => x.cbrt(),
+            "exp" => x.exp(),
+            "log" => x.ln(),
+            "log2" => x.log2(),
+            "log10" => x.log10(),
+            "sin" => x.sin(),
+            "cos" => x.cos(),
+            "tan" => x.tan(),
+            "arcsin" => x.asin(),
+            "arccos" => x.acos(),
+            "arctan" => x.atan(),
+            "sign" => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 },
+            "realmax" => x.max(y),
+            "realmin" => x.min(y),
+            // The sign of the result is the sign of the divisor, as for `mod`.
+            _ => x - y * (x / y).floor(),
+        }),
+    }
+}
+
+/// A real as `real'image` gives it.
+// shortcut: C's "%e" form with six digits, which is what ModelSim prints as far as we know;
+// check against Questa.
+pub extern "C" fn rt_msg_real(v: i64) -> i64 {
+    let x = f64::from_bits(v as u64);
+    let text = format!("{x:.6e}");
+    let (mantissa, exp) = text.split_once('e').unwrap_or((&text, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    k().msg.push_str(&format!("{mantissa}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs()));
+    0
+}
+
+/// Each element of `src` looked up in `table`: conversions between bit and std_ulogic.
+pub extern "C" fn rt_map(dst: i64, src: i64, len: i64, table: i64) -> i64 {
+    // SAFETY: compiled code passes two buffers of `len` bytes and a table that covers the source's values.
+    let (dst, src) = unsafe { (bytes_mut(dst, len), bytes(src, len)) };
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = unsafe { *(table as *const u8).add(*s as usize) };
     }
     0
 }

@@ -55,13 +55,20 @@ the design.
   unconstrained array parameters, signal and `inout` parameters, `wait` inside
   procedures. A call in a constant or in a bound (`clog2(DEPTH) - 1 downto 0`)
   is run at elaboration.
-- Types: enumerations, integers, `time`, records, arrays (of scalars, arrays or
-  records, also indexed by an enumeration type);
+- Types: enumerations, integers, `time`, `real`, records, arrays (of scalars,
+  arrays or records, also indexed by an enumeration type);
   `std_logic_1164` (resolution with several drivers, logical operators,
   `rising_edge`, `falling_edge`), `numeric_std` (`+ - * / rem mod`,
   comparisons, `to_integer`, `to_unsigned`, `to_signed`, `resize`,
-  `shift_left`, `shift_right`, `rotate_left`, `rotate_right`), constants in
-  packages.
+  `shift_left`, `shift_right`, `rotate_left`, `rotate_right`), `math_real`
+  (`round`, `ceil`, `floor`, `sqrt`, `log2`, `sin`, ...), conversions between
+  `bit` and `std_ulogic`, constants in packages.
+- `std.textio`: text files (`file_open`, `file_close`, `endfile`, `readline`,
+  `writeline`, also to `output`), `write`, `hwrite`, `read`, `hread` for
+  characters, strings, integers, booleans, times, bits and vectors.
+- Instances: generics and ports by name or position, expressions and literals
+  as actuals, a port associated piece by piece (`d(7 downto 0) => a, d(8) => b`),
+  ports connected to an element of a record or of an array.
 - Selected assignments (`with ... select`), concurrent and in processes.
 - Slices whose position is computed while the length is fixed
   (`word(i*8+7 downto i*8)`).
@@ -69,17 +76,27 @@ the design.
   string literals, `'event`, `'range`, `'length`, `'left`, `'right`, `'high`,
   `'low`, `'image`, `to_string`, `to_hstring`.
 
-`tests/features.vhd`, `tests/subprograms.vhd` and `tests/records.vhd` exercise all of it. Their
+The files in `tests/` exercise all of it. Their
 transcripts are identical to GHDL 4.1's (same messages at the same simulation times); `cargo test` checks
 that they stay so.
+
+## A real design: NEORV32
+
+The [NEORV32](https://github.com/stnolting/neorv32) RISC-V processor (61 files,
+two cores, all extensions of its default testbench) runs, with its trace logger
+off (`-gTRACE_SIMLOG_EN=false`): over the first 2 ms of simulated time the
+messages and their times are the same as GHDL's, and so are the 3329 signals
+that both simulators write to a VCD file over the first 52 us.
 
 ## Not supported yet
 
 Anything else is refused with an error that names the construct and its line;
 nothing is silently ignored. The main gaps, in the order planned:
 
-1. `real`, access and file types, `textio`, multi-dimensional arrays, record
-   elements of an unconstrained type.
+1. Strings and arrays whose length is only known when the simulation runs (a
+   function that returns `integer'image(x)`, `l.all` outside of a message),
+   access types other than `line`, binary files, multi-dimensional arrays,
+   record elements of an unconstrained type.
 2. Recursive subprograms, user-defined operators, functions whose result
    length differs from one `return` to another.
 3. `block`, configurations, aliases, deferred constants,
@@ -96,8 +113,12 @@ under which it must be replaced. The ones a user can meet:
 - `numeric_std` operands are limited to 127 bits.
 - A subprogram's body is compiled at each call, which is fast to run but
   rules out recursion.
-- A record signal is not written to the VCD file, and its `std_logic` elements
-  are not resolved between several drivers.
+- The `std_logic` elements of a record signal are not resolved between several
+  drivers. Memories (arrays of more than 64 vectors) are not in the VCD file.
+- `integer` is 32 bits wide for its default value, but arithmetic is done on
+  64 bits without an overflow check.
+- A port associated piece by piece is copied through a delta cycle.
+- `real'image` prints in the `%e` form; not checked against Questa.
 - A slice with a computed position needs bounds written as the same
   expression plus or minus a number.
 - An inertial assignment rejects every pulse scheduled earlier on the same

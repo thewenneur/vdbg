@@ -1,0 +1,28 @@
+# vsim -c -do vcd file out.vcd; run -all; quit subprograms_tb
+# Loading subprograms_tb
+# ** Note: addr_w = 6 addr'length = 6 wide'length = 11 local = 9
+#    Time: 0 ns  Iteration: 0  Process: /subprograms_tb/line__120 File: <tests>/subprograms.vhd(125)
+# ** Note: mask = 00011110 reverse = 1000 11100
+#    Time: 0 ns  Iteration: 0  Process: /subprograms_tb/line__120 File: <tests>/subprograms.vhd(127)
+# ** Note: n = 111 double = 222 0
+#    Time: 0 ns  Iteration: 0  Process: /subprograms_tb/line__120 File: <tests>/subprograms.vhd(131)
+# ** Note: to_slv = 10100101 0101 max = 240
+#    Time: 0 ns  Iteration: 0  Process: /subprograms_tb/line__120 File: <tests>/subprograms.vhd(133)
+# ** Note: ok: parity of A5
+#    Time: 0 ns  Iteration: 0  Process: /subprograms_tb/line__120 File: <tests>/subprograms.vhd(92)
+# ** Error: check failed: this one fails on purpose
+#    Time: 0 ns  Iteration: 0  Process: /subprograms_tb/line__120 File: <tests>/subprograms.vhd(89)
+# ** Note: strobe rose at 0 ns
+#    Time: 0 ns  Iteration: 1  Process: /subprograms_tb/line__146 File: <tests>/subprograms.vhd(149)
+# ** Note: pulse 1 done at 2 ns
+#    Time: 2 ns  Iteration: 0  Process: /subprograms_tb/line__120 File: <tests>/subprograms.vhd(138)
+# ** Note: strobe rose at 2 ns
+#    Time: 2 ns  Iteration: 1  Process: /subprograms_tb/line__146 File: <tests>/subprograms.vhd(149)
+# ** Note: pulse 2 done at 6 ns
+#    Time: 6 ns  Iteration: 0  Process: /subprograms_tb/line__120 File: <tests>/subprograms.vhd(138)
+# ** Note: strobe rose at 6 ns
+#    Time: 6 ns  Iteration: 1  Process: /subprograms_tb/line__146 File: <tests>/subprograms.vhd(149)
+# ** Note: pulse 3 done at 12 ns
+#    Time: 12 ns  Iteration: 0  Process: /subprograms_tb/line__120 File: <tests>/subprograms.vhd(138)
+# ** Note: parity signal = '1'
+#    Time: 13 ns  Iteration: 0  Process: /subprograms_tb/line__120 File: <tests>/subprograms.vhd(142)

@@ -96,6 +96,12 @@ pub struct Kernel {
 
 static mut KERNEL: *mut Kernel = std::ptr::null_mut();
 
+/// Makes `kernel` the one compiled code works on.
+pub fn attach(kernel: &mut Kernel) {
+    // SAFETY: single threaded; the kernel is boxed and outlives the compiled code's runs.
+    unsafe { KERNEL = kernel };
+}
+
 fn k() -> &'static mut Kernel {
     // SAFETY: set by `Kernel::run` for its duration; the simulation is single threaded.
     unsafe { &mut *KERNEL }
@@ -415,7 +421,8 @@ impl Kernel {
     }
 
     fn fatal(&mut self, text: &str) -> ! {
-        self.transcript(&format!("** Fatal: {text}\n   Time: {}  Process: {}", fmt_time(self.now), self.procs[self.cur_proc as usize].path));
+        let process = self.procs.get(self.cur_proc as usize).map_or("(elaboration)", |p| p.path.as_str());
+        self.transcript(&format!("** Fatal: {text}\n   Time: {}  Process: {process}", fmt_time(self.now)));
         if let Some(w) = &mut self.vcd {
             let _ = w.flush();
         }

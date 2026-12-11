@@ -20,7 +20,7 @@ not run real projects yet; see "Not supported yet".
     vdbg vcom -2008 tests/counter.vhd
     vdbg vsim -c -do "vcd file wave.vcd; run -all; quit" counter_tb
 
-A link to the binary named `vlib`, `vmap`, `vcom` or `vsim` runs that command,
+A link to the binary named `vlib`, `vmap`, `vcom`, `vsim` or `vdel` runs that command,
 so existing scripts work unchanged.
 
 | Command | Supported |
@@ -28,7 +28,14 @@ so existing scripts work unchanged.
 | `vlib <lib>` | creates the library directory |
 | `vmap <lib> <dir>` | writes the mapping to `modelsim.ini` |
 | `vcom [-work <lib>] [-93\|-2008\|-2019] <files>` | syntax and name errors are reported as `** Error: file(line): ...`; the default standard is 2008 |
+| `vdel -all [-lib <lib>]` | deletes a library |
+| `vdbg clean` | deletes every library: `work` and those mapped in `modelsim.ini` |
 | `vsim -c [-do <commands or file>] [-g<name>=<value>] <top>` | commands: `run [-all \| <time> [unit]]`, `vcd file <path>`, `echo`, `quit [-code <n>]`; without `-do`, commands are read from standard input |
+
+The only files vdbg writes are the library directories, the `modelsim.ini`
+line of `vmap`, and the VCD files you ask for. `vdel` and `clean` remove
+vdbg's file from a library directory and then the directory if it is empty;
+they never delete a file vdbg did not write.
 
 Assertion and report messages follow ModelSim's transcript format
 (`# ** Note: ...` then `#    Time: ...`). `vcd file` dumps every signal of

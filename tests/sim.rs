@@ -42,3 +42,24 @@ fn counter() {
 fn features() {
     check("features", "features_tb");
 }
+
+#[test]
+fn clean_up() {
+    let dir = std::env::temp_dir().join(format!("vdbg-test-clean-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("other")).unwrap();
+    std::fs::write(dir.join("other/keep.txt"), "mine").unwrap();
+    std::fs::write(dir.join("modelsim.ini"), "[Library]\nold = x\n[vsim]\nResolution = ns\n").unwrap();
+    let counter = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/counter.vhd");
+    run(&dir, &["vmap", "other", "other"]);
+    run(&dir, &["vcom", counter.to_str().unwrap()]);
+    run(&dir, &["vcom", "-work", "other", counter.to_str().unwrap()]);
+    // vmap keeps what it does not own in modelsim.ini.
+    let ini = std::fs::read_to_string(dir.join("modelsim.ini")).unwrap();
+    assert_eq!(ini, "[Library]\nother = other\nold = x\n[vsim]\nResolution = ns\n");
+    run(&dir, &["vdel", "-all"]);
+    assert!(!dir.join("work").exists());
+    run(&dir, &["clean"]);
+    // A directory with someone else's files loses only vdbg's file.
+    let left: Vec<_> = std::fs::read_dir(dir.join("other")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, ["keep.txt"]);
+}

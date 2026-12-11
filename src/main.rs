@@ -23,7 +23,7 @@ fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().collect();
     let invoked = Path::new(&args.remove(0)).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let command = match invoked.as_str() {
-        "vlib" | "vmap" | "vcom" | "vsim" => invoked,
+        "vlib" | "vmap" | "vcom" | "vsim" | "vdel" => invoked,
         _ if !args.is_empty() => args.remove(0),
         _ => String::new(),
     };
@@ -32,7 +32,9 @@ fn main() -> ExitCode {
         "vmap" => vmap(&args),
         "vcom" => vcom(&args),
         "vsim" => vsim(&args),
-        _ => Err("usage: vdbg <vlib|vmap|vcom|vsim> [arguments]".into()),
+        "vdel" => vdel(&args),
+        "clean" => clean(libraries().into_iter().map(|(_, dir)| dir)),
+        _ => Err("usage: vdbg <vlib|vmap|vcom|vsim|vdel|clean> [arguments]".into()),
     };
     match result {
         Ok(code) => code,
@@ -82,12 +84,52 @@ fn vlib(args: &[String]) -> Result<ExitCode, String> {
 
 fn vmap(args: &[String]) -> Result<ExitCode, String> {
     let [name, path] = args else { return Err("usage: vmap <library> <directory>".into()) };
-    let mut libs = libraries();
-    libs.retain(|(n, _)| *n != name.to_ascii_lowercase() && n != "work");
-    libs.push((name.to_ascii_lowercase(), PathBuf::from(path)));
-    // shortcut: rewrites only the [Library] section; keep the other sections when vsim reads them.
-    let text: String = libs.iter().map(|(n, p)| format!("{n} = {}\n", p.display())).collect();
-    std::fs::write("modelsim.ini", format!("[Library]\n{text}")).map_err(|e| format!("vmap: {e}"))?;
+    // Only the library's own line changes: the file may be ModelSim's, with other sections.
+    let ini = std::fs::read_to_string("modelsim.ini").unwrap_or_default();
+    let mut lines: Vec<String> = vec![];
+    let (mut in_library, mut section) = (false, None);
+    for line in ini.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_library = t.eq_ignore_ascii_case("[library]");
+            section = section.or(in_library.then_some(lines.len() + 1));
+        } else if in_library && t.split_once('=').is_some_and(|(n, _)| n.trim().eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+    let at = section.unwrap_or_else(|| {
+        lines.push("[Library]".into());
+        lines.len()
+    });
+    lines.insert(at, format!("{name} = {path}"));
+    std::fs::write("modelsim.ini", lines.join("\n") + "\n").map_err(|e| format!("vmap: {e}"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `vdel -all [-lib <library>]`: deletes a library.
+fn vdel(args: &[String]) -> Result<ExitCode, String> {
+    let lib = args.iter().position(|a| a == "-lib").and_then(|i| args.get(i + 1)).map_or("work", |s| s.as_str());
+    if !args.iter().any(|a| a == "-all") {
+        // shortcut: a library is a list of sources, so single units cannot be deleted; needs stored units.
+        return Err("vdel: only `vdel -all [-lib <library>]` is supported yet".into());
+    }
+    clean(std::iter::once(library_dir(lib)))
+}
+
+/// Removes what vdbg wrote in library directories, and the directories it leaves empty.
+/// Other files are never touched: a directory may be shared with another tool.
+fn clean(dirs: impl Iterator<Item = PathBuf>) -> Result<ExitCode, String> {
+    for dir in dirs.filter(|d| d.is_dir()) {
+        let list = dir.join(SOURCES);
+        if list.exists() {
+            std::fs::remove_file(&list).map_err(|e| format!("cannot remove `{}`: {e}", list.display()))?;
+        }
+        match std::fs::remove_dir(&dir) {
+            Ok(()) => println!("-- Removed library {}", dir.display()),
+            Err(_) => println!("-- Kept {}: it holds files that vdbg did not write", dir.display()),
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }
 

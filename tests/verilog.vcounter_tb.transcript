@@ -1,0 +1,7 @@
+# vsim -c -do run -all; quit vcounter_tb
+# Loading vcounter_tb
+# wrap at 165, count=15
+# done: count=4 0100
+# ** Note: finish called
+#    Time: 206 ns  Process: /vcounter_tb/initial__83
+# End time: 206 ns  Errors: 0

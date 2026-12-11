@@ -106,6 +106,8 @@ pub struct Kernel {
     runnable: Vec<u32>,
     cur_proc: u32,
     pub finished: bool,
+    /// Verilog's time unit and precision (`timescale), in fs.
+    pub vl_scale: (u64, u64),
     /// Assertions of severity error or failure.
     pub errors: u32,
     msg: String,
@@ -347,7 +349,8 @@ impl Kernel {
             self.run_procs();
         }
         while !self.finished {
-            if self.delta_q.is_empty() {
+            // A Verilog blocking assignment wakes processes without a transaction.
+            if self.delta_q.is_empty() && self.runnable.is_empty() {
                 let Some(Reverse((t, _, _))) = self.timed.peek() else { break };
                 let t = *t;
                 if until.is_some_and(|u| t >= u) {
@@ -457,8 +460,13 @@ impl Kernel {
                     if n as usize != i || r.start >= hi || lo >= r.end || cur[r.clone()] == prev[r] {
                         return false;
                     }
+                    // An edge as Verilog defines it (0 to anything, anything to 1 for `posedge`): VHDL's
+                    // rising_edge is narrower, and a process woken for nothing does nothing.
                     match wait.edges.iter().find(|e| len == 1 && e.0 == n && e.1 == off) {
-                        Some(&(_, _, rising)) => x01(cur[off as usize]) == rising as u8 && x01(prev[off as usize]) == !rising as u8,
+                        Some(&(_, _, rising)) => {
+                            let (new, old, to) = (x01(cur[off as usize]), x01(prev[off as usize]), rising as u8);
+                            new == to && old != to || old == 1 - to && new != old
+                        }
                         None => true,
                     }
                 };
@@ -1186,6 +1194,155 @@ pub extern "C" fn rt_map(dst: i64, src: i64, len: i64, table: i64) -> i64 {
 
 pub extern "C" fn rt_pow(a: i64, b: i64) -> i64 {
     a.wrapping_pow(b.max(0) as u32)
+}
+
+// Verilog. A value is a vector of std_ulogic bytes, the most significant bit first;
+// only 0, 1, X and Z occur.
+
+/// A blocking assignment: the value is there at once, and what waits on it runs in the next cycle.
+pub extern "C" fn rt_vl_set(drv: i64, off: i64, src: i64, len: i64) -> i64 {
+    let k = k();
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    let value = unsafe { bytes(src, len) };
+    let d = &mut k.drivers[drv as usize];
+    let r = off as usize..(off + len) as usize;
+    if d.val[r.clone()] == *value && d.next[r.clone()] == *value {
+        return 0;
+    }
+    d.next[r].copy_from_slice(value);
+    k.update(vec![(drv as u32, off as u32, len as u32)]);
+    0
+}
+
+/// Whether `len` bytes at `pos` lie within `lo..hi`: a select with an index out of range.
+pub extern "C" fn rt_vl_in(pos: i64, len: i64, lo: i64, hi: i64) -> i64 {
+    (pos >= lo && pos + len <= hi) as i64
+}
+
+/// Reads `len` bytes at `pos` of the memory at `base`; X when out of `lo..hi`.
+pub extern "C" fn rt_vl_sel(dst: i64, base: i64, pos: i64, len: i64, lo: i64, hi: i64) -> i64 {
+    // SAFETY: compiled code passes a buffer of `len` bytes and a net that spans `lo..hi`.
+    let dst = unsafe { bytes_mut(dst, len) };
+    match rt_vl_in(pos, len, lo, hi) {
+        0 => dst.fill(1),
+        _ => dst.copy_from_slice(unsafe { bytes(base + pos, len) }),
+    }
+    0
+}
+
+/// `op`: 0 + 1 - 2 * 3 / 4 %. An unknown bit, or a division by zero, makes the result X.
+pub extern "C" fn rt_vl_arith(op: i64, dst: i64, a: i64, b: i64, len: i64, signed: i64) -> i64 {
+    // SAFETY: compiled code passes three buffers of `len` bytes.
+    let (dst, a, b) = unsafe { (bytes_mut(dst, len), decode(bytes(a, len), signed != 0), decode(bytes(b, len), signed != 0)) };
+    let r = match (a, b, op) {
+        (Some(a), Some(b), 0) => Some(a.wrapping_add(b)),
+        (Some(a), Some(b), 1) => Some(a.wrapping_sub(b)),
+        (Some(a), Some(b), 2) => Some(a.wrapping_mul(b)),
+        (Some(a), Some(b), 3) if b != 0 => Some(a / b),
+        (Some(a), Some(b), 4) if b != 0 => Some(a % b),
+        _ => None,
+    };
+    match r {
+        Some(r) => encode(dst, r),
+        None => dst.fill(1),
+    }
+    0
+}
+
+/// One bit from a vector, at the right of `dst`. `op`: 0 & 1 | 2 ^ (reductions), then their
+/// negations 3 4 5, 6 `!`, 7 whether the vector is not zero.
+pub extern "C" fn rt_vl_reduce(op: i64, dst: i64, dlen: i64, a: i64, len: i64) -> i64 {
+    // SAFETY: compiled code passes buffers of the given lengths.
+    let (dst, a) = unsafe { (bytes_mut(dst, dlen), bytes(a, len)) };
+    let (table, start) = match op {
+        0 | 3 => (&AND, 3),
+        2 | 5 => (&XOR, 2),
+        _ => (&OR, 2),
+    };
+    let bit = a.iter().fold(start, |acc, &b| table[acc as usize * 9 + b as usize]);
+    dst.fill(2);
+    if let Some(last) = dst.last_mut() {
+        *last = if matches!(op, 3..=6) { NOT[bit as usize] } else { bit };
+    }
+    0
+}
+
+/// A comparison, as one bit at the right of `dst`. `op`: 0 == 1 != 2 < 3 <= 4 > 5 >= (X if a
+/// bit is unknown), 6 === 7 !==.
+pub extern "C" fn rt_vl_cmp(op: i64, dst: i64, dlen: i64, a: i64, b: i64, len: i64, signed: i64) -> i64 {
+    // SAFETY: compiled code passes buffers of the given lengths.
+    let (dst, a, b) = unsafe { (bytes_mut(dst, dlen), bytes(a, len), bytes(b, len)) };
+    let bit = match (op, decode(a, signed != 0), decode(b, signed != 0)) {
+        (6 | 7, _, _) => Some((a == b) == (op == 6)),
+        (_, Some(x), Some(y)) => Some([x == y, x != y, x < y, x <= y, x > y, x >= y][op as usize]),
+        _ => None,
+    };
+    dst.fill(2);
+    if let Some(last) = dst.last_mut() {
+        *last = bit.map_or(1, |b| 2 + b as u8);
+    }
+    0
+}
+
+/// Whether a condition holds: some bit is 1.
+pub extern "C" fn rt_vl_true(a: i64, len: i64) -> i64 {
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    unsafe { bytes(a, len) }.contains(&3) as i64
+}
+
+/// Whether a `case` item matches. `mode`: 0 `case`, 1 `casez` (Z is a wildcard), 2 `casex` (X too).
+pub extern "C" fn rt_vl_case(a: i64, b: i64, len: i64, mode: i64) -> i64 {
+    // SAFETY: compiled code passes two buffers of `len` bytes.
+    let (a, b) = unsafe { (bytes(a, len), bytes(b, len)) };
+    let wild = |x: u8| mode >= 1 && x == 4 || mode == 2 && x == 1;
+    a.iter().zip(b).all(|(&x, &y)| x == y || wild(x) || wild(y)) as i64
+}
+
+/// Appends a value to the message of `$display`, as the format letter `kind` asks; `plain`
+/// is the `0` of `%0d`: no padding to the widest value.
+pub extern "C" fn rt_vl_msg(kind: i64, p: i64, len: i64, signed: i64, plain: i64) -> i64 {
+    let k = k();
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    let v = unsafe { bytes(p, len) };
+    let digit = |group: &[u8], radix: u32| match decode(group, false) {
+        Some(n) => char::from_digit(n as u32, radix).unwrap(),
+        None if group.iter().all(|&b| b == 4) => 'z',
+        None => 'x',
+    };
+    let text = match kind as u8 {
+        b'b' => v.iter().map(|b| digit(&[*b], 2)).collect(),
+        b'h' | b'x' | b'o' => {
+            let (bits, radix) = if kind as u8 == b'o' { (3, 8) } else { (4, 16) };
+            let mut padded = vec![2u8; (bits - v.len() % bits) % bits];
+            padded.extend_from_slice(v);
+            padded.chunks(bits).map(|g| digit(g, radix)).collect()
+        }
+        b'c' => decode(v, false).map_or('?', |n| n as u8 as char).to_string(),
+        b's' => v.chunks(8).filter_map(|c| decode(c, false)).filter(|&n| n != 0).map(|n| n as u8 as char).collect(),
+        b't' => {
+            // A time, in the precision of `timescale.
+            let t = decode(v, false).map_or("x".into(), |n| (n as u64 * k.vl_scale.0 / k.vl_scale.1.max(1)).to_string());
+            if plain != 0 { t } else { format!("{t:>20}") }
+        }
+        _ => {
+            let t = decode(v, signed != 0).map_or(if v.iter().all(|&b| b == 4) { "z".into() } else { "x".into() }, |n| n.to_string());
+            // As wide as the widest value of this many bits.
+            let bits = (len.clamp(1, 127) - (signed != 0) as i64) as u32;
+            let width = ((1u128 << bits) - (signed == 0) as u128).to_string().len() + (signed != 0) as usize;
+            if plain != 0 { t } else { format!("{t:>width$}") }
+        }
+    };
+    k.msg.push_str(&text);
+    0
+}
+
+/// `$display`: prints the message built so far.
+pub extern "C" fn rt_vl_print() -> i64 {
+    let k = k();
+    let msg = std::mem::take(&mut k.msg);
+    // shortcut: `$write` ends its line too, as the transcript is written line by line.
+    println!("# {msg}");
+    0
 }
 
 #[cfg(test)]

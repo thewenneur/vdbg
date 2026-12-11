@@ -1,6 +1,6 @@
 # vdbg
 
-A compiled VHDL simulator and debugger in Rust, meant as an open-source
+A compiled VHDL and Verilog simulator and debugger in Rust, meant as an open-source
 replacement for ModelSim/Questa: the same commands for scripts and CI, and
 (later) a GUI for debugging.
 
@@ -31,7 +31,7 @@ VHDL standard (`vfl.toml` if there is one, inference otherwise), the same way
 its linter and language server do. Without `-do` it runs `run -all; quit`. It
 writes no library directory.
 
-A link to the binary named `vlib`, `vmap`, `vcom`, `vsim` or `vdel` runs that command,
+A link to the binary named `vlib`, `vmap`, `vcom`, `vlog`, `vsim` or `vdel` runs that command,
 so existing scripts work unchanged.
 
 | Command | Supported |
@@ -39,6 +39,7 @@ so existing scripts work unchanged.
 | `vlib <lib>` | creates the library directory |
 | `vmap <lib> <dir>` | writes the mapping to `modelsim.ini` |
 | `vcom [-work <lib>] [-93\|-2008\|-2019] <files>` | syntax and name errors are reported as `** Error: file(line): ...`; the default standard is 2008 |
+| `vlog [-work <lib>] <files>` | Verilog files; see "Verilog" below for what is simulated |
 | `vdel -all [-lib <lib>]` | deletes a library |
 | `vdbg clean` | deletes every library: `work` and those mapped in `modelsim.ini` |
 | `vsim -c [-do <commands or file>] [-g<name>=<value>] <top>` | commands: `run [-all \| <time> [unit]]`, `vcd file <path>`, `echo`, `quit [-code <n>]`; without `-do`, commands are read from standard input |
@@ -91,6 +92,32 @@ The files in `tests/` exercise all of it. Their
 transcripts are identical to GHDL 4.1's (same messages at the same simulation times); `cargo test` checks
 that they stay so.
 
+## Verilog
+
+A first slice of Verilog is simulated, alone or instantiated from VHDL (the
+ports of the module connected to `std_logic` and `std_logic_vector` signals,
+its parameters set by the generic map):
+
+- modules with ANSI ports and parameters, `localparam`, `wire`/`reg`/`logic`/
+  `integer`, signed vectors, memories (`reg [7:0] mem [0:3]`);
+- `assign`, `always` with `@(posedge/negedge ...)`, `@(a or b)`, `@*`, `#delay`,
+  `always_ff`, `always_comb`, `initial`;
+- blocking and nonblocking assignments, also to bit and part selects
+  (`[i]`, `[m:l]`, `[i +: w]`) and concatenations; `if`, `case`/`casez`/`casex`,
+  `for`, `while`, `repeat`, `forever`, `wait`;
+- the operators, with X and Z and Verilog's width and sign rules; concatenation
+  and replication; `$signed`, `$unsigned`, `$clog2`, `$time`;
+- `$display`/`$write` with `%d %h %b %o %t %s %c %m`, `$finish`;
+- module instances with connections and parameters by name.
+
+`tests/verilog.v` gives the same `$display` lines as Icarus Verilog 12.
+
+Not yet: `generate`, functions and tasks, ports declared in the module body,
+connections by position, VHDL entities instantiated from Verilog,
+SystemVerilog types (`struct`, `enum`, interfaces, packages), `` `define ``
+macros and `` `include ``, strengths, delays on assignments, vectors wider
+than 127 bits in arithmetic. One `` `timescale `` serves the whole design.
+
 ## A real design: NEORV32
 
 The [NEORV32](https://github.com/stnolting/neorv32) RISC-V processor (61 files,
@@ -121,7 +148,7 @@ nothing is silently ignored. The main gaps, in the order planned:
    shared variables.
 4. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,
    `std_logic_arith`, fixed and floating point).
-5. Verilog and SystemVerilog, and mixed-language designs.
+5. The rest of Verilog and SystemVerilog (see "Verilog").
 6. Tcl (`.do` scripts with variables or control flow), `force`, `examine`,
    breakpoints, and the GUI.
 

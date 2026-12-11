@@ -1,0 +1,21 @@
+# vsim -c -do run -all; quit ops_tb
+# Loading ops_tb
+# op=0 y=41 zero=0 parity=0
+# op=1 y=37 zero=0 parity=1
+# op=2 y=04 zero=0 parity=1
+# op=3 y=39 zero=0 parity=0
+# op=4 y=39 zero=0 parity=0
+# op=5 y=c0 zero=0 parity=0
+# op=6 y=78 zero=0 parity=0
+# op=7 y=3c zero=0 parity=0
+# mem 39 c0 78 3c
+# signed   -4 -2    6
+# unsigned shift 01111110, mixed 6
+# hi=1010 lo=5 wide=3c3c bits=1100
+# x: 1x0z xa  x eq=x ceq=1
+# n=3 at 90 ok%
+# zero at 90, a&&b=0 !a=1
+# logic ok  5
+# ** Note: finish called
+#    Time: 90 ns  Process: /ops_tb/initial__38
+# End time: 90 ns  Errors: 0

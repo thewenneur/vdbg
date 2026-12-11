@@ -103,3 +103,34 @@ fn project() {
     let missing = Command::new(env!("CARGO_BIN_EXE_vdbg")).args(["run", "nothing"]).current_dir(&dir).output().unwrap();
     assert!(String::from_utf8_lossy(&missing.stderr).contains("no entity or configuration `nothing`"));
 }
+
+/// Runs `top` after `vlog` of `tests/<name>.v` (and `vcom` of `tests/<name>.vhd` if `vhdl`),
+/// and compares with the stored transcript.
+fn check_verilog(name: &str, top: &str, vhdl: bool) {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let dir = std::env::temp_dir().join(format!("vdbg-test-{name}-{top}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    run(&dir, &["vlog", tests.join(format!("{name}.v")).to_str().unwrap()]);
+    if vhdl {
+        run(&dir, &["vcom", tests.join(format!("{name}.vhd")).to_str().unwrap()]);
+    }
+    let out = run(&dir, &["vsim", "-c", "-do", "run -all; quit", top]).replace(tests.to_str().unwrap(), "<tests>");
+    let golden = tests.join(format!("{name}.{top}.transcript"));
+    if std::env::var_os("VDBG_BLESS").is_some() {
+        std::fs::write(&golden, &out).unwrap();
+    }
+    assert_eq!(out, std::fs::read_to_string(&golden).unwrap_or_default(), "transcript of {top} changed");
+}
+
+/// Verilog alone: the `$display` lines were checked against Icarus Verilog 12.
+#[test]
+fn verilog() {
+    check_verilog("verilog", "ops_tb", false);
+    check_verilog("verilog", "vcounter_tb", false);
+}
+
+/// A Verilog module instantiated from VHDL.
+#[test]
+fn mixed_language() {
+    check_verilog("mixed_lang", "mix_tb", true);
+}

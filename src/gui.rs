@@ -210,6 +210,8 @@ struct App {
     list_lines: usize,
     listing: Option<Listing>,
     visits: Option<Visits>,
+    /// The value that is looked for in the selected signal.
+    find: String,
     /// The vectors whose bits have rows of their own under them.
     expanded: HashSet<usize>,
     /// The row that is being dragged to another place.
@@ -452,6 +454,13 @@ impl App {
                 found.iter().for_each(|sig| _ = self.radix.remove(sig));
             }
             ["radix", radix] => self.all = Some(radix.to_string()).filter(|r| !r.is_empty()),
+            ["list", file @ ..] => {
+                let file = file.join(" ");
+                if let Err(e) = self.write_list(&file) {
+                    self.lines
+                        .push(format!("# ** Error: write list: {file}: {e}"));
+                }
+            }
             ["write", file @ ..] => {
                 let file = file.join(" ");
                 if let Err(e) = std::fs::write(&file, setup_text(&self.row_paths())) {
@@ -678,6 +687,16 @@ impl App {
                 Some(radix) if self.selection.is_empty() => self.all = Some(radix),
                 Some(radix) => self.set_radix(None, Some(&radix)),
                 None => {}
+            }
+            let find = egui::TextEdit::singleline(&mut self.find)
+                .hint_text("Find value")
+                .desired_width(90.0);
+            let find = ui.add(find).on_hover_text(
+                "Enter moves the cursor to the next time the selected signal shows this value",
+            );
+            if find.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let wanted = self.find.clone();
+                self.find_value(&wanted);
             }
             ui.separator();
             ui.label(format!("Now: {}", time_text(self.now)));
@@ -936,6 +955,92 @@ impl App {
         self.rows.extend(add);
     }
 
+    /// Lines of the List: from a time on, each time one of the signals changes, with the
+    /// values of all of them then.
+    fn listed(
+        &self,
+        store: &Store,
+        sigs: &[usize],
+        from: u64,
+        most: usize,
+    ) -> Vec<(u64, Vec<String>)> {
+        let radix = |v: &usize| self.radix.get(v).or(self.all.as_ref());
+        let values = |time: u64| -> Vec<String> {
+            let value = |v: &usize| {
+                let value = store.at(*v, time);
+                value.map_or(String::new(), |value| {
+                    shown(store, *v, &value, radix(v).map(String::as_str))
+                })
+            };
+            sigs.iter().map(value).collect()
+        };
+        let mut lines = vec![(from, values(from))];
+        while lines.len() < most {
+            let time = lines[lines.len() - 1].0;
+            let next = sigs.iter().filter_map(|v| store.edge(*v, time, true)).min();
+            let Some(next) = next else { break };
+            lines.push((next, values(next)));
+        }
+        lines
+    }
+
+    /// `write list <file>`: the List from the start, as text.
+    fn write_list(&self, file: &str) -> std::io::Result<()> {
+        // shortcut: no more than this many lines, said in the file; write in parts as the
+        // lines are made when someone lists a longer run.
+        const MOST: usize = 100_000;
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let sigs: Vec<usize> = (self.rows.iter().copied().filter(|v| *v < DIVIDER)).collect();
+        let names: Vec<&str> = sigs.iter().map(|v| &*store.sigs[*v].name).collect();
+        let mut text = format!("time {}\n", names.join(" "));
+        let lines = self.listed(store, &sigs, 0, MOST);
+        for (time, values) in &lines {
+            text += &format!("{} {}\n", time_text(*time), values.join(" "));
+        }
+        if lines.len() == MOST {
+            text += "(the list goes on: only the first 100000 lines are written)\n";
+        }
+        std::fs::write(file, text)
+    }
+
+    /// Moves the cursor to the next time the selected signal shows this value, as typed in
+    /// its radix; from the start again when there is none after the cursor.
+    fn find_value(&mut self, wanted: &str) {
+        let sig = self
+            .selected
+            .or(self.rows.iter().copied().find(|v| *v < DIVIDER));
+        let (Some(store), Some(sig)) = (self.store.clone(), sig) else {
+            return;
+        };
+        let radix = self.radix.get(&sig).or(self.all.as_ref()).cloned();
+        // shortcut: reads all the changes of the signal; search block by block when a signal
+        // with millions of changes makes this slow.
+        let segs = store.window(sig, 0, self.now, 1);
+        let is = |seg: &&Seg| {
+            let value = seg.value.as_ref();
+            value.is_some_and(|v| {
+                shown(&store, sig, v, radix.as_deref()).eq_ignore_ascii_case(wanted.trim())
+            })
+        };
+        let after = segs.iter().filter(|seg| seg.time > self.cursor).find(is);
+        match after.or_else(|| segs.iter().find(is)) {
+            Some(seg) => {
+                self.cursor = seg.time;
+                let width = self.traces.unwrap_or(600.0) as f64 * self.scale;
+                if (seg.time as f64) < self.start || seg.time as f64 > self.start + width {
+                    self.start = (seg.time as f64 - width / 2.0).max(0.0);
+                }
+            }
+            None => self.lines.push(format!(
+                "# ** Note: {} never shows the value `{}`",
+                store.sigs[sig].name,
+                wanted.trim()
+            )),
+        }
+    }
+
     /// The List tab: the signals of the wave view as a table, a line for each time one of
     /// them changes. It holds a few hundred lines from a time on, whatever the length of
     /// the run: each line costs a look into the store for each signal.
@@ -968,23 +1073,7 @@ impl App {
             .as_ref()
             .is_none_or(|(made_for, _)| *made_for != key)
         {
-            let radix = |v: &usize| self.radix.get(v).or(self.all.as_ref());
-            let values = |time: u64| -> Vec<String> {
-                let value = |v: &usize| {
-                    let value = store.at(*v, time);
-                    value.map_or(String::new(), |value| {
-                        shown(&store, *v, &value, radix(v).map(String::as_str))
-                    })
-                };
-                sigs.iter().map(value).collect()
-            };
-            let mut lines = vec![(self.list_from, values(self.list_from))];
-            while lines.len() < self.list_lines {
-                let time = lines[lines.len() - 1].0;
-                let next = sigs.iter().filter_map(|v| store.edge(*v, time, true)).min();
-                let Some(next) = next else { break };
-                lines.push((next, values(next)));
-            }
+            let lines = self.listed(&store, &sigs, self.list_from, self.list_lines);
             self.listing = Some((key, lines));
         }
         let Some((_, lines)) = &self.listing else {
@@ -1826,6 +1915,7 @@ pub fn run(
             list_lines: 200,
             listing: None,
             visits: None,
+            find: String::new(),
             expanded: HashSet::new(),
             drag: None,
             wanted: vec![],

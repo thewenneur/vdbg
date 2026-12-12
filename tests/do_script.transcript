@@ -1,0 +1,18 @@
+# vsim -c -do do <tests>/do_script.do <tests>
+-- Compiling entity counter
+-- Compiling architecture rtl
+-- Compiling entity counter_tb
+-- Compiling architecture sim
+# Loading counter_tb
+# step 0 done
+# step 1 done
+# step 2 done
+# finishing: LAST PART
+# ** Note: count = 4
+#    Time: 216 ns  Iteration: 0  Process: /counter_tb/stim File: <tests>/counter.vhd(62)
+# in do_more.do with 2 arguments: alpha beta
+# quiet_value is 12
+# ** Warning: the command `examine` is not supported yet; ignored.
+# ** Error: invalid command name "no_such_command"
+# resumed after an error
+# ** Error: run: no design is loaded, use `vsim <top>` first

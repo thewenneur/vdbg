@@ -717,6 +717,7 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "regex-automata",
  "vfl-project",
  "vfl-sema",
  "vfl-syntax",

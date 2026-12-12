@@ -42,7 +42,41 @@ so existing scripts work unchanged.
 | `vlog [-work <lib>] [+incdir+<dir>] [+define+<NAME>[=<value>]] <files>` | Verilog files; see "Verilog" below for what is simulated |
 | `vdel -all [-lib <lib>]` | deletes a library |
 | `vdbg clean` | deletes every library: `work` and those mapped in `modelsim.ini` |
-| `vsim -c [-do <commands or file>] [-g<name>=<value>] [+<plusarg>[=<value>]] <top>` | commands: `run [-all \| <time> [unit]]`, `vcd file <path>`, `echo`, `quit [-code <n>]`; without `-do`, commands are read from standard input |
+| `vsim -c [-do <commands or file>] [-g<name>=<value>] [+<plusarg>[=<value>]] [<top>]` | loads the top if one is named, runs the scripts, then reads commands from standard input; see "Scripts" |
+
+### Scripts
+
+`-do` takes a `.do` file or commands, in Tcl, as ModelSim does. A script can do
+everything from compiling to running, so a script written for ModelSim is the
+whole command line:
+
+    vdbg vsim -c -do sim.do
+
+    # sim.do
+    onerror {quit -code 1}
+    vlib work
+    vcom -2008 counter.vhd
+    vsim -c work.counter_tb
+    foreach step {1 2 3} { run 20 ns }
+    run -all
+    quit
+
+- Commands of the simulator: `vlib`, `vmap`, `vcom`, `vlog`, `vdel`, `vsim`,
+  `run [-all | <time> [unit]]`, `vcd file <path>`, `echo`, `do <file>
+  [arguments]` (`$1`, `$2`... and `$argc` in the file), `onerror {commands}`
+  (`resume` goes on with the next command), `quietly`, `quit [-sim] [-code
+  <n>]`. `log`, `add wave` and the like are accepted and do nothing; `force`,
+  `examine`, `when`, `bp` are not there yet and give a warning.
+- Tcl: variables and arrays, `$env(NAME)`, `proc`, `if`, `for`, `foreach`,
+  `while`, `switch`, `expr`, `catch`, `error`, `return`, `eval`, `uplevel`,
+  `upvar`, `global`, `source`, lists (`list`, `lindex`, `lappend`, `lsort`,
+  `lsearch`...), `string`, `format`, `regexp`, `regsub`, `split`, `join`,
+  `array`, `info`, `file`, `exec`, `pwd`, `cd`, `clock seconds`, `puts`.
+  `tests/tcl_basic.tcl` and `tests/tcl_more.tcl` print what tclsh 8.6 prints.
+  Not there: namespaces, `dict`, `open` and file channels, `scan`; regular
+  expressions have the syntax of Rust's `regex`, close to Tcl's.
+- A command that fails ends its script, and the process ends with code 1 once
+  the standard input is read, unless `onerror` says otherwise.
 
 The only files vdbg writes are the library directories, the `modelsim.ini`
 line of `vmap`, and the VCD files you ask for. `vdel` and `clean` remove
@@ -212,8 +246,7 @@ nothing is silently ignored. The main gaps, in the order planned:
 4. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,
    `std_logic_arith`, fixed and floating point).
 5. The rest of Verilog and SystemVerilog (see "Verilog").
-6. Tcl (`.do` scripts with variables or control flow), `force`, `examine`,
-   breakpoints, and the GUI.
+6. `force`, `examine`, breakpoints, and the GUI.
 
 Known shortcuts are marked `shortcut:` in the code, each with the condition
 under which it must be replaced. The ones a user can meet:

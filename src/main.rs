@@ -5,8 +5,9 @@
 
 mod cg;
 mod rt;
+mod tcl;
 
-use std::io::BufRead;
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -42,7 +43,7 @@ fn main() -> ExitCode {
         _ => Err("usage: vdbg <run|vlib|vmap|vcom|vlog|vsim|vdel|clean> [arguments]".into()),
     };
     match result {
-        Ok(code) => code,
+        Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("** Error: {e}");
             ExitCode::from(2)
@@ -113,7 +114,7 @@ const OPTION: char = '\x1f';
 
 /// `vlog [-work <library>] [+incdir+<dir>] [+define+<NAME>[=<value>]] <file>...`: checks Verilog
 /// files and adds them to a library, with the options to read them again with.
-fn vlog(args: &[String]) -> Result<ExitCode, String> {
+fn vlog(args: &[String]) -> Result<u8, String> {
     let (mut lib, mut files, mut options) = ("work".to_string(), vec![], vec![]);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -157,24 +158,24 @@ fn vlog(args: &[String]) -> Result<ExitCode, String> {
     }
     if errors > 0 {
         println!("** Error: vlog failed with {errors} error(s).");
-        return Ok(ExitCode::from(2));
+        return Ok(2);
     }
     let tag: Vec<String> = std::iter::once("verilog".to_string())
         .chain(options)
         .collect();
     record(&lib, &tag.join(&OPTION.to_string()), files)?;
-    Ok(ExitCode::SUCCESS)
+    Ok(0)
 }
 
-fn vlib(args: &[String]) -> Result<ExitCode, String> {
+fn vlib(args: &[String]) -> Result<u8, String> {
     let [name] = args else {
         return Err("usage: vlib <library>".into());
     };
     std::fs::create_dir_all(name).map_err(|e| format!("vlib: cannot create `{name}`: {e}"))?;
-    Ok(ExitCode::SUCCESS)
+    Ok(0)
 }
 
-fn vmap(args: &[String]) -> Result<ExitCode, String> {
+fn vmap(args: &[String]) -> Result<u8, String> {
     let [name, path] = args else {
         return Err("usage: vmap <library> <directory>".into());
     };
@@ -201,11 +202,11 @@ fn vmap(args: &[String]) -> Result<ExitCode, String> {
     });
     lines.insert(at, format!("{name} = {path}"));
     std::fs::write("modelsim.ini", lines.join("\n") + "\n").map_err(|e| format!("vmap: {e}"))?;
-    Ok(ExitCode::SUCCESS)
+    Ok(0)
 }
 
 /// `vdel -all [-lib <library>]`: deletes a library.
-fn vdel(args: &[String]) -> Result<ExitCode, String> {
+fn vdel(args: &[String]) -> Result<u8, String> {
     let lib = args
         .iter()
         .position(|a| a == "-lib")
@@ -220,7 +221,7 @@ fn vdel(args: &[String]) -> Result<ExitCode, String> {
 
 /// Removes what vdbg wrote in library directories, and the directories it leaves empty.
 /// Other files are never touched: a directory may be shared with another tool.
-fn clean(dirs: impl Iterator<Item = PathBuf>) -> Result<ExitCode, String> {
+fn clean(dirs: impl Iterator<Item = PathBuf>) -> Result<u8, String> {
     for dir in dirs.filter(|d| d.is_dir()) {
         let list = dir.join(SOURCES);
         if list.exists() {
@@ -235,7 +236,7 @@ fn clean(dirs: impl Iterator<Item = PathBuf>) -> Result<ExitCode, String> {
             ),
         }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(0)
 }
 
 /// Parses and analyzes the sources of every library. Returns the analysis and how many errors `report` saw.
@@ -314,7 +315,7 @@ fn analyze(
     Ok((analysis, errors))
 }
 
-fn vcom(args: &[String]) -> Result<ExitCode, String> {
+fn vcom(args: &[String]) -> Result<u8, String> {
     let (mut lib, mut std, mut files) = ("work".to_string(), Standard::Vhdl2008, vec![]);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -350,10 +351,10 @@ fn vcom(args: &[String]) -> Result<ExitCode, String> {
     }
     if errors > 0 {
         println!("** Error: vcom failed with {errors} error(s).");
-        return Ok(ExitCode::from(2));
+        return Ok(2);
     }
     record(&lib, std.as_str(), files)?;
-    Ok(ExitCode::SUCCESS)
+    Ok(0)
 }
 
 /// A time such as `100`, `100 ns` or `10ps`, in femtoseconds; the default unit is ns.
@@ -372,57 +373,298 @@ fn parse_time(words: &[&str]) -> Option<u64> {
     Some((digits.parse::<f64>().ok()? * unit as f64).round() as u64)
 }
 
-fn vsim(args: &[String]) -> Result<ExitCode, String> {
-    let (mut top, mut script, mut generics, mut console) = (None, vec![], vec![], false);
-    let mut plusargs = vec![];
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "-c" | "-batch" => console = true,
-            "-do" => {
-                let cmd = it.next().ok_or("vsim: -do needs a command or a file")?;
-                script.push(std::fs::read_to_string(cmd).unwrap_or_else(|_| cmd.clone()));
+fn vsim(args: &[String]) -> Result<u8, String> {
+    println!("# vsim {}", args.join(" "));
+    let mut session = Session::default();
+    let scripts = session.vsim(args)?;
+    Ok(session.interact(&scripts))
+}
+
+fn say(text: &str) {
+    text.lines().for_each(|line| println!("# {line}"));
+}
+
+/// The commands of ModelSim that are accepted and do nothing: every signal is logged and in
+/// the waveform file already, and there is no window yet.
+const IGNORED: [&str; 14] = [
+    "vcd",
+    "log",
+    "nolog",
+    "add",
+    "onbreak",
+    "onfinish",
+    "transcript",
+    "view",
+    "noview",
+    "radix",
+    "configure",
+    "update",
+    "wave",
+    "delete",
+];
+
+/// The commands of ModelSim that are known and not there yet: a warning, and the script goes on.
+const MISSING: [&str; 14] = [
+    "force",
+    "noforce",
+    "examine",
+    "when",
+    "bp",
+    "bd",
+    "step",
+    "restart",
+    "change",
+    "checkpoint",
+    "restore",
+    "coverage",
+    "property",
+    "describe",
+];
+
+/// A session of the simulator: the design that is loaded, if any, and the Tcl commands
+/// that drive it.
+#[derive(Default)]
+struct Session {
+    design: Option<cg::Design>,
+    /// What `onerror` gave: what to do when a command of a script fails.
+    on_error: String,
+    /// A script was given up after an error: the process ends with 1.
+    failed: bool,
+    /// "End time" was printed.
+    ended: bool,
+    /// What `puts -nonewline` has written of a line that is not ended yet.
+    open: String,
+}
+
+impl Session {
+    /// `vsim [options] [top]`: loads the design of `top`. Gives the scripts of `-do`.
+    fn vsim(&mut self, args: &[String]) -> Result<Vec<String>, String> {
+        let (mut top, mut scripts, mut generics, mut console) = (None, vec![], vec![], false);
+        let mut plusargs = vec![];
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "-c" | "-batch" => console = true,
+                "-do" => {
+                    let cmd = it.next().ok_or("vsim: -do needs a command or a file")?;
+                    scripts.push(std::fs::read_to_string(cmd).unwrap_or_else(|_| cmd.clone()));
+                }
+                "-t" | "-L" | "-lib" | "-l" | "-wlf" => _ = it.next(),
+                a if a.starts_with("-g") || a.starts_with("-G") => {
+                    let (name, value) = a[2..]
+                        .split_once('=')
+                        .ok_or_else(|| format!("vsim: malformed generic `{a}`"))?;
+                    generics.push((name.to_string(), value.to_string()));
+                }
+                a if a.starts_with('-') => {}
+                a if a.starts_with('+') => plusargs.push(a[1..].to_string()),
+                name => top = Some(name.to_string()),
             }
-            "-t" | "-L" | "-lib" | "-l" | "-wlf" => _ = it.next(),
-            a if a.starts_with("-g") || a.starts_with("-G") => {
-                let (name, value) = a[2..]
-                    .split_once('=')
-                    .ok_or_else(|| format!("vsim: malformed generic `{a}`"))?;
-                generics.push((name.to_string(), value.to_string()));
+        }
+        if !console && self.design.is_none() {
+            println!("# The graphical interface is not available yet: running as with -c.");
+        }
+        // Without a top, the script loads one: `vsim -c -do "vcom a.vhd; vsim tb; run -all"`.
+        let Some(top) = top else { return Ok(scripts) };
+        let is_verilog = |(tag, path): (String, PathBuf)| {
+            let mut words = tag.split(OPTION).map(String::from);
+            (words.next().as_deref() == Some("verilog")).then(|| (path, words.collect()))
+        };
+        let verilog: Vec<(PathBuf, Vec<String>)> = libraries()
+            .iter()
+            .flat_map(|(_, dir)| source_lines(dir))
+            .filter_map(is_verilog)
+            .collect();
+        // `work.tb`, as ModelSim takes it.
+        let top = top.rsplit('.').next().unwrap_or(&top);
+        self.load(&library_files(&[]), &verilog, top, &generics, &plusargs)?;
+        Ok(scripts)
+    }
+
+    /// Elaborates `top` from `files`: the design that the commands then run.
+    fn load(
+        &mut self,
+        files: &[(String, Standard, PathBuf)],
+        verilog: &[(PathBuf, Vec<String>)],
+        top: &str,
+        generics: &[(String, String)],
+        plusargs: &[String],
+    ) -> Result<(), String> {
+        let (analysis, errors) = analyze(files, |_| true)?;
+        if errors > 0 {
+            return Err("vsim: the design has errors".into());
+        }
+        let design = cg::build(&analysis, verilog, top, generics, plusargs)
+            .map_err(|e| format!("(vsim) {e}"))?;
+        (self.design, self.ended) = (Some(design), false);
+        println!("# Loading {top}");
+        Ok(())
+    }
+
+    /// Runs the scripts, then the commands of the standard input: the code of the process.
+    fn interact(&mut self, scripts: &[String]) -> u8 {
+        let mut tcl = tcl::Interp::default();
+        for script in scripts {
+            if let Some(code) = self.script(&mut tcl, script) {
+                return code;
             }
-            a if a.starts_with('-') => {}
-            a if a.starts_with('+') => plusargs.push(a[1..].to_string()),
-            name => top = Some(name.to_string()),
+        }
+        let (stdin, mut pending) = (std::io::stdin(), String::new());
+        let prompt = stdin.is_terminal();
+        loop {
+            if prompt {
+                print!("{}", if pending.is_empty() { "VSIM> " } else { "> " });
+                let _ = std::io::stdout().flush();
+            }
+            let mut line = String::new();
+            if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
+                return self.failed as u8;
+            }
+            pending.push_str(&line);
+            // A command may span lines: until its braces are closed.
+            if !tcl::complete(&pending) {
+                continue;
+            }
+            if let Some(code) = self.script(&mut tcl, &std::mem::take(&mut pending)) {
+                return code;
+            }
         }
     }
-    let top = top
-        .ok_or("usage: vsim -c [-do <commands>] [-g<name>=<value>] [+<plusarg>[=<value>]] <top>")?;
-    println!("# vsim {}", args.join(" "));
-    if !console {
-        println!("# The graphical interface is not available yet: running as with -c.");
+
+    /// Runs a script: the code of the process if the script ends it.
+    fn script(&mut self, tcl: &mut tcl::Interp, text: &str) -> Option<u8> {
+        let done = match tcl.eval_top(self, text) {
+            Err(tcl::Flow::Error(message)) => {
+                say(&format!("** Error: {message}"));
+                self.failed = true;
+                // `onerror {quit -code 1}`: what the script asked for in that case.
+                let handler = self.on_error.clone();
+                tcl.eval_top(self, &handler)
+            }
+            done => done,
+        };
+        match done {
+            Err(tcl::Flow::Exit(code)) => Some(code),
+            _ => None,
+        }
     }
-    let is_verilog = |(tag, path): (String, PathBuf)| {
-        let mut words = tag.split(OPTION).map(String::from);
-        (words.next().as_deref() == Some("verilog")).then(|| (path, words.collect()))
-    };
-    let verilog: Vec<(PathBuf, Vec<String>)> = libraries()
-        .iter()
-        .flat_map(|(_, dir)| source_lines(dir))
-        .filter_map(is_verilog)
-        .collect();
-    simulate(
-        &library_files(&[]),
-        &verilog,
-        &top,
-        &generics,
-        &plusargs,
-        &script,
-    )
+}
+
+impl tcl::Host for Session {
+    fn put(&mut self, text: &str) {
+        // The transcript is written line by line.
+        self.open.push_str(text);
+        while let Some((line, rest)) = self.open.split_once('\n') {
+            println!("# {line}");
+            self.open = rest.to_string();
+        }
+    }
+
+    fn failed(&mut self, message: &str) -> bool {
+        let resume = self.on_error.split_whitespace().any(|w| w == "resume");
+        if resume {
+            say(&format!("** Error: {message}"));
+        }
+        resume
+    }
+
+    fn command(&mut self, tcl: &mut tcl::Interp, name: &str, args: &[String]) -> Option<tcl::Res> {
+        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        let fail = |message: String| Some(Err(tcl::Flow::Error(message)));
+        let no_design = || {
+            fail(format!(
+                "{name}: no design is loaded, use `vsim <top>` first"
+            ))
+        };
+        match (name, words.as_slice()) {
+            ("run", time) => {
+                let Some(design) = &mut self.design else {
+                    return no_design();
+                };
+                let k = &mut design.k;
+                match time {
+                    [] => k.run(Some(k.now + 100 * rt::FS_PER_NS)),
+                    ["-all" | "-a"] => k.run(None),
+                    time => match parse_time(time) {
+                        Some(t) => k.run(Some(k.now + t)),
+                        None => return fail(format!("run: invalid time `{}`", time.join(" "))),
+                    },
+                }
+                if k.finished && !self.ended {
+                    self.ended = true;
+                    println!("# End time: {}  Errors: {}", rt::fmt_time(k.now), k.errors);
+                }
+            }
+            // `quit -sim` ends the simulation, not the session.
+            ("quit" | "exit", rest) if rest.contains(&"-sim") => self.design = None,
+            ("quit" | "exit", rest) => {
+                let code = (rest.iter().position(|w| *w == "-code"))
+                    .map_or(rest.first(), |i| rest.get(i + 1))
+                    .and_then(|code| code.parse::<u8>().ok());
+                return Some(Err(tcl::Flow::Exit(code.unwrap_or(0))));
+            }
+            ("vcd", ["file", path]) => {
+                let Some(design) = &mut self.design else {
+                    return no_design();
+                };
+                if let Err(e) = design.k.open_vcd(path) {
+                    return fail(format!("vcd file: {e}"));
+                }
+            }
+            ("echo", text) => say(&text.join(" ")),
+            ("vlib" | "vmap" | "vcom" | "vlog" | "vdel", _) => {
+                let done = match name {
+                    "vlib" => vlib(args),
+                    "vmap" => vmap(args),
+                    "vcom" => vcom(args),
+                    "vlog" => vlog(args),
+                    _ => vdel(args),
+                };
+                match done {
+                    Ok(0) => {}
+                    Ok(_) => return fail(format!("{name} failed")),
+                    Err(e) => return fail(e),
+                }
+            }
+            ("vsim", _) => match self.vsim(args) {
+                Ok(scripts) => {
+                    for script in scripts {
+                        if let Err(e) = tcl.eval(self, &script) {
+                            return Some(Err(e));
+                        }
+                    }
+                }
+                Err(e) => return fail(e),
+            },
+            // `do file.do a b`: the script sees its arguments as `$1`, `$2` and their count as `$argc`.
+            ("do", [file, params @ ..]) => {
+                let text = match std::fs::read_to_string(file) {
+                    Ok(text) => text,
+                    Err(e) => return fail(format!("do: cannot read `{file}`: {e}")),
+                };
+                tcl.set("argc", &params.len().to_string());
+                for (i, param) in params.iter().enumerate() {
+                    tcl.set(&(i + 1).to_string(), param);
+                }
+                return Some(tcl.eval_top(self, &text));
+            }
+            ("onerror", [handler]) => self.on_error = handler.to_string(),
+            ("quietly", [_, ..]) => return Some(tcl.call(self, args)),
+            _ if IGNORED.contains(&name) => {}
+            _ if MISSING.contains(&name) => {
+                say(&format!(
+                    "** Warning: the command `{name}` is not supported yet; ignored."
+                ));
+            }
+            _ => return None,
+        }
+        Some(Ok(String::new()))
+    }
 }
 
 /// `vdbg run <top>`: simulates a top of the vfl project around the current directory. vfl finds
 /// the files, their libraries and their order, so there is nothing to compile or map first.
-fn run_project(args: &[String]) -> Result<ExitCode, String> {
+fn run_project(args: &[String]) -> Result<u8, String> {
     let usage = "usage: vdbg run [-g<name>=<value>] [+<plusarg>[=<value>]] [-do <commands>] <top>";
     let (mut top, mut script, mut generics, mut plusargs) = (None, vec![], vec![], vec![]);
     let mut it = args.iter();
@@ -482,86 +724,13 @@ fn run_project(args: &[String]) -> Result<ExitCode, String> {
         files.len() + verilog.len(),
         project.root.dir.display()
     );
-    simulate(
+    let mut session = Session::default();
+    session.load(
         &files,
         &verilog,
         top.rsplit('.').next().unwrap_or(&top),
         &generics,
         &plusargs,
-        &script,
-    )
-}
-
-/// Elaborates `top` from `files` and runs the commands of `script`, then those of the standard input.
-fn simulate(
-    files: &[(String, Standard, PathBuf)],
-    verilog: &[(PathBuf, Vec<String>)],
-    top: &str,
-    generics: &[(String, String)],
-    plusargs: &[String],
-    script: &[String],
-) -> Result<ExitCode, String> {
-    let (analysis, errors) = analyze(files, |_| true)?;
-    if errors > 0 {
-        return Err("vsim: the design has errors".into());
-    }
-    let mut design = cg::build(&analysis, verilog, top, generics, plusargs)
-        .map_err(|e| format!("(vsim) {e}"))?;
-    let k = &mut design.k;
-    println!("# Loading {top}");
-
-    // shortcut: a line-oriented subset of the commands, not Tcl; replace with a Tcl
-    // interpreter when `.do` scripts with variables, procs or control flow must run.
-    let run = |k: &mut rt::Kernel, line: &str| -> Option<ExitCode> {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        match words.as_slice() {
-            [] => {}
-            ["run"] => k.run(Some(k.now + 100 * rt::FS_PER_NS)),
-            ["run", "-all" | "-a"] => k.run(None),
-            ["run", time @ ..] => match parse_time(time) {
-                Some(t) => k.run(Some(k.now + t)),
-                None => println!("# ** Error: run: invalid time `{}`", time.join(" ")),
-            },
-            ["quit" | "exit", rest @ ..] => {
-                let code = rest
-                    .iter()
-                    .position(|w| *w == "-code")
-                    .and_then(|i| rest.get(i + 1)?.parse::<u8>().ok());
-                return Some(ExitCode::from(code.unwrap_or(0)));
-            }
-            ["vcd", "file", path] => {
-                if let Err(e) = k.open_vcd(path) {
-                    println!("# ** Error: vcd file: {e}");
-                }
-            }
-            ["echo", text @ ..] => println!("# {}", text.join(" ")),
-            // Every signal is dumped and logged, so these have nothing to do yet.
-            [
-                "vcd" | "log" | "add" | "onerror" | "onbreak" | "onfinish" | "transcript" | "view",
-                ..,
-            ] => {}
-            [cmd, ..] => {
-                println!("# ** Warning: the command `{cmd}` is not supported yet; ignored.")
-            }
-        }
-        if k.finished {
-            println!("# End time: {}  Errors: {}", rt::fmt_time(k.now), k.errors);
-        }
-        None
-    };
-    let lines = script
-        .iter()
-        .flat_map(|s| s.lines())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    let stdin = std::io::stdin().lock().lines().map_while(Result::ok);
-    for line in lines.into_iter().chain(stdin) {
-        let line = line.split('#').next().unwrap_or_default().to_string();
-        for command in line.split(';') {
-            if let Some(code) = run(k, command) {
-                return Ok(code);
-            }
-        }
-    }
-    Ok(ExitCode::SUCCESS)
+    )?;
+    Ok(session.interact(&script))
 }

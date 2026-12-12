@@ -310,6 +310,9 @@ struct App {
     traces: Option<f32>,
     /// The first run was shown whole.
     fitted: bool,
+    /// The colours of the theme shown, and the choice of theme as it was last saved.
+    colors: Palette,
+    theme: egui::ThemePreference,
 }
 
 /// A widget at the left of a cell of the wave view.
@@ -323,6 +326,122 @@ fn cell(ui: &mut egui::Ui, width: f32, widget: impl egui::Widget) -> egui::Respo
 }
 
 const ROW: f32 = 20.0;
+
+/// The colours of the window: one set for the dark theme and one for the light, used by
+/// the widgets and by what the window draws itself.
+#[derive(Clone, Copy)]
+struct Palette {
+    /// Behind everything, raised things (buttons), those under the pointer, text fields.
+    bg: egui::Color32,
+    raised: egui::Color32,
+    hover: egui::Color32,
+    field: egui::Color32,
+    stripe: egui::Color32,
+    border: egui::Color32,
+    text: egui::Color32,
+    weak: egui::Color32,
+    accent: egui::Color32,
+    select: egui::Color32,
+    /// Waves: a known value, an unknown one (also errors), high impedance.
+    known: egui::Color32,
+    unknown: egui::Color32,
+    floating: egui::Color32,
+    cursor: egui::Color32,
+    marker: egui::Color32,
+    warning: egui::Color32,
+    /// Saturation and value of the band behind an enumeration literal, whatever its hue.
+    literal: (f32, f32),
+}
+
+fn palette(dark: bool) -> Palette {
+    let rgb = |hex: u32| egui::Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
+    match dark {
+        true => Palette {
+            bg: rgb(0x1a1d23),
+            raised: rgb(0x2a2f3a),
+            hover: rgb(0x363d4c),
+            field: rgb(0x111318),
+            stripe: rgb(0x20242c),
+            border: rgb(0x363c48),
+            text: rgb(0xd8dde6),
+            weak: rgb(0x8a93a3),
+            accent: rgb(0x4f9cf5),
+            select: rgb(0x264a73),
+            known: rgb(0x56d37c),
+            unknown: rgb(0xf06c6c),
+            floating: rgb(0x6ea6ff),
+            cursor: rgb(0xf5c84b),
+            marker: rgb(0x5cc8ff),
+            warning: rgb(0xe5b454),
+            // In linear light, as `Hsva` counts: darker than the numbers look.
+            literal: (0.70, 0.13),
+        },
+        false => Palette {
+            bg: rgb(0xf7f8fa),
+            raised: rgb(0xe4e7ed),
+            hover: rgb(0xd5dae3),
+            field: rgb(0xffffff),
+            stripe: rgb(0xeef0f4),
+            border: rgb(0xc9ced8),
+            text: rgb(0x1d2230),
+            weak: rgb(0x687083),
+            accent: rgb(0x1c6dd0),
+            select: rgb(0xcfe2fb),
+            known: rgb(0x1b8a43),
+            unknown: rgb(0xcf3434),
+            floating: rgb(0x2764d8),
+            cursor: rgb(0xb87400),
+            marker: rgb(0x0b79c7),
+            warning: rgb(0x9a6700),
+            literal: (0.30, 0.80),
+        },
+    }
+}
+
+/// The look of the widgets in a theme, from its palette.
+fn visuals(dark: bool) -> egui::Visuals {
+    let p = palette(dark);
+    let mut v = match dark {
+        true => egui::Visuals::dark(),
+        false => egui::Visuals::light(),
+    };
+    let line = |color| egui::Stroke::new(1.0, color);
+    (v.panel_fill, v.window_fill) = (p.bg, p.bg);
+    (v.extreme_bg_color, v.faint_bg_color) = (p.field, p.stripe);
+    v.code.bg_color = p.stripe;
+    (v.window_stroke, v.hyperlink_color) = (line(p.border), p.accent);
+    (v.warn_fg_color, v.error_fg_color) = (p.warning, p.unknown);
+    v.weak_text_color = Some(p.weak);
+    v.selection = egui::style::Selection {
+        bg_fill: p.select,
+        stroke: line(p.text),
+    };
+    let radius = egui::CornerRadius::same(4);
+    (v.window_corner_radius, v.menu_corner_radius) = (radius, radius);
+    let widget = |fill, border, text| egui::style::WidgetVisuals {
+        bg_fill: fill,
+        weak_bg_fill: fill,
+        bg_stroke: line(border),
+        corner_radius: radius,
+        fg_stroke: line(text),
+        expansion: 0.0,
+    };
+    v.widgets = egui::style::Widgets {
+        noninteractive: widget(p.bg, p.border, p.text),
+        inactive: widget(p.raised, p.raised, p.text),
+        hovered: widget(p.hover, p.accent, p.text),
+        active: widget(p.select, p.accent, p.text),
+        open: widget(p.raised, p.border, p.text),
+    };
+    v
+}
+
+/// Where the choice of a theme is kept, for every project of the user.
+fn theme_file() -> Option<std::path::PathBuf> {
+    let home = || std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"));
+    let dir = std::env::var_os("XDG_CONFIG_HOME").or(std::env::var_os("APPDATA"));
+    Some(dir.map(Into::into).or_else(home)?.join("vdbg/theme"))
+}
 /// How many elements of a memory the Memory tab shows.
 const MEMORY: i64 = 256;
 
@@ -698,7 +817,7 @@ impl App {
                     };
                     let mark = egui::RichText::new(mark)
                         .monospace()
-                        .color(egui::Color32::RED);
+                        .color(self.colors.unknown);
                     let number = egui::RichText::new(format!("{:4}", n + 1))
                         .monospace()
                         .weak();
@@ -710,7 +829,7 @@ impl App {
                     }
                     let text = egui::RichText::new(&lines[n]).monospace();
                     ui.label(if here {
-                        text.background_color(egui::Color32::DARK_BLUE)
+                        text.background_color(self.colors.select)
                     } else {
                         text
                     });
@@ -761,13 +880,17 @@ impl App {
                 rt::STOP.store(true, Ordering::Relaxed);
             }
             ui.separator();
-            if ui.button("Zoom in").on_hover_text("+").clicked() {
+            if ui.button("Zoom +").on_hover_text("Zoom in (+)").clicked() {
                 self.zoom(0.5);
             }
-            if ui.button("Zoom out").on_hover_text("-").clicked() {
+            if ui.button("Zoom -").on_hover_text("Zoom out (-)").clicked() {
                 self.zoom(2.0);
             }
-            if ui.button("Zoom full").on_hover_text("F").clicked() {
+            if ui
+                .button("Fit")
+                .on_hover_text("The whole run (F)")
+                .clicked()
+            {
                 self.fit(ui.ctx());
             }
             if self.reference.is_some() {
@@ -824,6 +947,20 @@ impl App {
                 self.find_value(&wanted);
             }
             ui.separator();
+            // The theme: as the system has it, or one of the two.
+            let mut theme = self.theme;
+            egui::ComboBox::from_id_salt("theme")
+                .width(60.0)
+                .selected_text(format!("{theme:?}"))
+                .show_ui(ui, |ui| {
+                    use egui::ThemePreference::{Dark, Light, System};
+                    for choice in [System, Dark, Light] {
+                        ui.selectable_value(&mut theme, choice, format!("{choice:?}"));
+                    }
+                })
+                .response
+                .on_hover_text("Theme");
+            ui.ctx().set_theme(theme);
             // Whole on the next line when the window is narrow, never cut in two.
             let whole = |text: String| egui::Label::new(text).extend();
             ui.add(whole(format!("Now: {}", time_text(self.now))));
@@ -1356,7 +1493,7 @@ impl App {
             let wide = (rect.width() / 2.0 - 80.0).max(radius);
             center + egui::vec2(angle.sin() * wide, -angle.cos() * radius)
         };
-        let grey = egui::Color32::from_gray(150);
+        let (grey, colors) = (self.colors.weak, self.colors);
         for (&(from, to), count) in &steps {
             let (a, b) = (place(from), place(to));
             // Bent a little to the side, so that a step and the step back do not overlap.
@@ -1389,25 +1526,25 @@ impl App {
             let state = i as u8;
             let reached = visits.iter().any(|v| v.1 == state);
             let hue = (i as f32 * 0.381966) % 1.0;
-            let fill = match (current == Some(state), reached) {
-                (true, _) => egui::ecolor::Hsva::new(hue, 0.8, 0.75, 1.0).into(),
-                (false, true) => egui::ecolor::Hsva::new(hue, 0.65, 0.35, 1.0).into(),
-                (false, false) => egui::Color32::from_gray(50),
+            // The state now stands out by its outline; one never reached has no colour.
+            let (saturation, value) = colors.literal;
+            let (fill, ink) = match reached {
+                true => (
+                    egui::ecolor::Hsva::new(hue, saturation, value, 1.0).into(),
+                    colors.text,
+                ),
+                false => (colors.raised, colors.weak),
             };
             let font = egui::FontId::proportional(13.0);
-            let text = painter.layout_no_wrap(literal.clone(), font, egui::Color32::WHITE);
+            let text = painter.layout_no_wrap(literal.clone(), font, ink);
             let node =
                 egui::Rect::from_center_size(place(state), text.size() + egui::vec2(18.0, 10.0));
             painter.rect_filled(node, 8.0, fill);
             if current == Some(state) {
-                let line = egui::Stroke::new(2.0, egui::Color32::WHITE);
+                let line = egui::Stroke::new(3.0, colors.cursor);
                 painter.rect_stroke(node, 8.0, line, egui::StrokeKind::Outside);
             }
-            painter.galley(
-                node.center() - text.size() / 2.0,
-                text,
-                egui::Color32::WHITE,
-            );
+            painter.galley(node.center() - text.size() / 2.0, text, ink);
             let click = ui.interact(node, ui.scope_id().with(("state", i)), egui::Sense::click());
             if click.clicked() {
                 // The next time it is entered, from the start again after the last one.
@@ -1688,11 +1825,9 @@ impl App {
                 // What went wrong is not to be missed among the notes.
                 ui.label(match line.strip_prefix("# ** ") {
                     Some(l) if l.starts_with("Error") || l.starts_with("Fatal") => {
-                        text.color(egui::Color32::from_rgb(240, 100, 100))
+                        text.color(self.colors.unknown)
                     }
-                    Some(l) if l.starts_with("Warning") => {
-                        text.color(egui::Color32::from_rgb(230, 190, 80))
-                    }
+                    Some(l) if l.starts_with("Warning") => text.color(self.colors.warning),
                     _ => text,
                 });
             }
@@ -1708,7 +1843,7 @@ impl App {
         let mut drop = None;
         // Names are dragged and double clicked: selecting their text would get in the way.
         ui.style_mut().interaction.selectable_labels = false;
-        let line = (2.0, egui::Color32::from_rgb(240, 200, 60));
+        let line = (2.0, self.colors.cursor);
         ui.horizontal(|ui| {
             cell(ui, NAMES, egui::Label::new("Signal"));
             cell(ui, VALUES, egui::Label::new("Value"));
@@ -1727,7 +1862,7 @@ impl App {
                         from.min(x)..=from.max(x),
                         ruler.rect.y_range(),
                     );
-                    painter.rect_filled(band, 0.0, egui::Color32::from_white_alpha(40));
+                    painter.rect_filled(band, 0.0, self.colors.accent.gamma_multiply(0.25));
                 }
                 _ => self.pointer(ui, &ruler),
             }
@@ -2111,10 +2246,10 @@ impl App {
     }
 
     fn cursor_line(&self, painter: &egui::Painter, rect: egui::Rect) {
-        let marker = (self.marker).map(|at| (at, egui::Color32::from_rgb(90, 170, 255)));
+        let marker = (self.marker).map(|at| (at, self.colors.marker));
         for (time, color) in marker
             .into_iter()
-            .chain([(self.cursor, egui::Color32::YELLOW)])
+            .chain([(self.cursor, self.colors.cursor)])
         {
             let x = self.x(rect, time);
             if rect.x_range().contains(x) {
@@ -2131,11 +2266,8 @@ impl App {
         v: usize,
         part: Option<usize>,
     ) {
-        let (green, red, blue) = (
-            egui::Color32::from_rgb(90, 220, 110),
-            egui::Color32::from_rgb(230, 80, 80),
-            egui::Color32::from_rgb(90, 150, 240),
-        );
+        let colors = self.colors;
+        let (green, red, blue) = (colors.known, colors.unknown, colors.floating);
         let (top, bottom) = (rect.top() + 3.0, rect.bottom() - 3.0);
         let end = self.x(rect, self.end()).min(rect.right());
         // What the store has for this view, read once for as long as neither changes.
@@ -2242,7 +2374,8 @@ impl App {
                 // state machine tell apart also where their names have no room.
                 if let (Kind::Enum(_), Some(&position)) = (&sig.kind, value.first()) {
                     let hue = (position as f32 * 0.381966) % 1.0;
-                    let fill = egui::ecolor::Hsva::new(hue, 0.65, 0.45, 1.0);
+                    let fill =
+                        egui::ecolor::Hsva::new(hue, colors.literal.0, colors.literal.1, 1.0);
                     let band =
                         egui::Rect::from_min_max(egui::pos2(from, top), egui::pos2(to, bottom));
                     painter.rect_filled(band, 0.0, fill);
@@ -2254,7 +2387,7 @@ impl App {
                         egui::Rect::from_min_max(egui::pos2(from, top), egui::pos2(to, bottom));
                     let at = egui::pos2(from + 4.0, rect.center().y);
                     let font = egui::FontId::monospace(11.0);
-                    let white = egui::Color32::from_gray(230);
+                    let white = colors.text;
                     (painter.with_clip_rect(clip)).text(
                         at,
                         egui::Align2::LEFT_CENTER,
@@ -2293,6 +2426,21 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.take_notes(ui.ctx());
         self.keys(ui.ctx());
+        self.colors = palette(ui.visuals().dark_mode);
+        // The switch of the toolbar changed the theme: kept for the next time.
+        let theme = ui.ctx().options(|o| o.theme_preference);
+        if theme != self.theme {
+            self.theme = theme;
+            let name = match theme {
+                egui::ThemePreference::Dark => "dark",
+                egui::ThemePreference::Light => "light",
+                egui::ThemePreference::System => "system",
+            };
+            if let Some(file) = theme_file() {
+                let _ = file.parent().map(std::fs::create_dir_all);
+                let _ = std::fs::write(file, name);
+            }
+        }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         let shell = egui::Panel::bottom("shell")
             .resizable(true)
@@ -2353,6 +2501,21 @@ pub fn run(
             }
             ctx.request_repaint();
         })?;
+        // One coherent look in each theme, and the theme chosen the last time.
+        cc.egui_ctx.set_visuals_of(egui::Theme::Dark, visuals(true));
+        cc.egui_ctx
+            .set_visuals_of(egui::Theme::Light, visuals(false));
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(6.0, 5.0);
+            style.spacing.button_padding = egui::vec2(7.0, 3.0);
+        });
+        let saved = theme_file().and_then(|f| std::fs::read_to_string(f).ok());
+        let theme = match saved.as_deref().map(str::trim) {
+            Some("dark") => egui::ThemePreference::Dark,
+            Some("light") => egui::ThemePreference::Light,
+            _ => egui::ThemePreference::System,
+        };
+        cc.egui_ctx.set_theme(theme);
         let app = App {
             shared: state,
             commands,
@@ -2423,6 +2586,8 @@ pub fn run(
             busy: true,
             traces: None,
             fitted: false,
+            colors: palette(true),
+            theme,
         };
         Ok(Box::new(app) as Box<dyn eframe::App>)
     };

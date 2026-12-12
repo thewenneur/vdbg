@@ -316,6 +316,15 @@ impl App {
                     self.store = Some(store);
                     self.forget();
                 }
+                Note::Ended => {
+                    self.busy = false;
+                    // What was recorded until then stays to look at.
+                    if let Some(store) = &self.store {
+                        store.sync();
+                        self.now = store.now();
+                    }
+                    self.forget();
+                }
                 Note::Idle(now) => {
                     (self.busy, self.now) = (false, now);
                     // The run has stopped: all of it is there to read.
@@ -1510,8 +1519,22 @@ pub fn run(
         let session = session.take().expect("the window is created once");
         let thread = std::thread::Builder::new().stack_size(64 << 20);
         thread.spawn(move || {
-            let code = session(received);
-            ended.lock().unwrap().code = Some(code);
+            // A panic of the session is a bug of vdbg: the window says so and stays, with
+            // the waveforms so far, where it would show a run that never ends.
+            let run = std::panic::AssertUnwindSafe(|| session(received));
+            match std::panic::catch_unwind(run) {
+                Ok(code) => ended.lock().unwrap().code = Some(code),
+                Err(panic) => {
+                    let text = panic.downcast_ref::<String>().map(String::as_str);
+                    let text = text.or(panic.downcast_ref::<&str>().copied());
+                    let line = format!(
+                        "# ** Fatal: internal error of vdbg, the simulation is over: {}",
+                        text.unwrap_or("no message")
+                    );
+                    let mut ended = ended.lock().unwrap();
+                    ended.notes.extend([Note::Line(line), Note::Ended]);
+                }
+            }
             ctx.request_repaint();
         })?;
         let app = App {

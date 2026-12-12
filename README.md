@@ -227,6 +227,9 @@ whole command line:
   ns. A command of a script shows what it returns, so `examine count` alone
   prints the value and `quietly` hides it. The text `examine` returns was not compared with ModelSim's; `-drive` is
   taken as `-freeze`.
+- `drivers <signal>...` lists the processes that assign a signal, and `readers
+  <signal>...` those that wait on it, each with the place where it is written. The
+  layout of the text is not ModelSim's.
 - `when [-label <label>] {condition} {commands}` runs the commands each time
   the condition becomes true during a `run`; `stop` in them ends the run where
   it is, and the next `run` goes on from there. `when` alone lists them,
@@ -275,8 +278,8 @@ the design.
 ## What works
 
 - Entities, architectures, generics, ports, component and entity
-  instantiation, `for ... generate` and `if ... generate`, `block` (without
-  generics, ports or a guard). `-g<name>=<value>` sets every generic of
+  instantiation, `for ... generate` and `if ... generate`, `block` with its
+  generics and ports, guarded blocks and guarded assignments. `-g<name>=<value>` sets every generic of
   that name that no generic map sets, `-g/tb/dut/<name>=<value>` the one of an
   instance, and `-G` also replaces what a generic map gives. The value is of any
   type: numbers (`16#FF#`, `2.5`), `10ns`, enumeration literals,
@@ -451,7 +454,7 @@ nothing is silently ignored. The main gaps, in the order planned:
 2. In a subprogram that calls itself to a depth that only the running code
    decides: a `wait`, signal parameters, parameters of a size that the code
    computes.
-3. Generics, ports and guards of a `block`. A protected object declared
+3. A protected object declared
    in a subprogram is one object for all its calls. `'stable` and `'quiet` are values, not
    signals: a process cannot wait on them.
 4. The rest of the IEEE packages (`math_complex`, `numeric_std_unsigned`,

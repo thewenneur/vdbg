@@ -1340,6 +1340,38 @@ impl tcl::Host for Session {
                 }
             }
             ("echo", text) => say(&text.join(" ")),
+            // `drivers <signal>...` and `readers <signal>...`: the processes that assign a
+            // signal, or that wait on it, each with the place where it is written.
+            (command @ ("drivers" | "readers"), names) => {
+                let Some(design) = &self.design else {
+                    return no_design();
+                };
+                let drivers = command == "drivers";
+                for name in names {
+                    let Some(p) = design.k.probe(name) else {
+                        return fail(format!("{command}: no signal `{name}`"));
+                    };
+                    let (found, title, each) = match drivers {
+                        true => (
+                            design.k.drivers_of(p.net, p.off, p.len),
+                            "Drivers",
+                            "Driver",
+                        ),
+                        false => (
+                            design.k.readers_of(p.net, p.off, p.len),
+                            "Readers",
+                            "Process",
+                        ),
+                    };
+                    say(&format!("{title} for {}:", p.name));
+                    for (path, place) in &found {
+                        say(format!("   {each} {path} {place}").trim_end());
+                    }
+                    if found.is_empty() {
+                        say(&format!("   No {}.", title.to_lowercase()));
+                    }
+                }
+            }
             // `examine [-hex | -radix hex ...] <signal>...`: the values now.
             ("examine" | "exa", _) => {
                 let Some(design) = &mut self.design else {

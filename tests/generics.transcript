@@ -43,4 +43,4 @@
 # Loading fold
 # ** Note: dst'length=4 dst(1)='1'
 #    Time: 1 ns  Iteration: 0  Process: /fold/line__168 File: <tests>/generics.vhd(171)
-# ** Error: (vsim) /fold: entity has no generic or port `none`
+# ** Error: (vsim) no generic `none` in the design takes the value given with -g

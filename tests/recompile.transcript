@@ -1,0 +1,18 @@
+# vsim -c -do do <tests>/recompile.do <tests>
+-- Compiling package rpk
+-- Compiling entity rtop
+-- Compiling architecture a
+# Loading rtop
+# ** Note: old architecture
+#    Time: 0 ns  Iteration: 0  Process: /rtop/line__6 File: <tests>/recompile_a.vhd(6)
+-- Compiling package rpk
+-- Compiling architecture a
+# Loading rtop
+# ** Note: second
+#    Time: 0 ns  Iteration: 0  Process: /rtop/line__7 File: <tests>/recompile_b.vhd(7)
+-- Compiling package rpk
+-- Compiling entity rtop
+-- Compiling architecture a
+# Loading rtop
+# ** Note: old architecture
+#    Time: 0 ns  Iteration: 0  Process: /rtop/line__6 File: <tests>/recompile_a.vhd(6)

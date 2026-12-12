@@ -399,6 +399,12 @@ fn ieee_packages() {
     transcript("ieee_packages", 0);
 }
 
+/// math_complex, from the body of IEEE.
+#[test]
+fn math_complex() {
+    transcript("math_complex", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

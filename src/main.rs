@@ -383,6 +383,13 @@ fn design_units(text: &str, std: Standard) -> Vec<(String, std::ops::Range<usize
     units
 }
 
+/// The bodies of the packages of ieee that vdbg compiles as it does a design (IEEE's own
+/// text, Apache 2.0): see `SOURCED` in the code generator.
+const BODIES: [(&str, &str); 1] = [(
+    "math_complex",
+    include_str!("../ieee/math_complex-body.vhdl"),
+)];
+
 fn analyze(
     files: &[(String, Standard, PathBuf)],
     report: impl Fn(&Path) -> bool,
@@ -444,6 +451,22 @@ fn analyze(
             green: parsed.green().clone(),
             libraries,
         });
+    }
+    // The packages of ieee that come as VHDL: a design that names one gets its body, unless
+    // it compiled its own.
+    for (name, text) in BODIES {
+        let named = |t: &str| {
+            (t.as_bytes().windows(name.len())).any(|w| w.eq_ignore_ascii_case(name.as_bytes()))
+        };
+        let own = format!("package body {name}");
+        if inputs.iter().any(|i| named(&i.text)) && !units.iter().flatten().any(|u| u.0 == own) {
+            inputs.push(FileInput {
+                path: format!("<vdbg>/ieee/{name}-body.vhdl").into(),
+                text: Arc::from(text),
+                green: parse(text, Standard::Vhdl2008).green().clone(),
+                libraries: vec!["ieee".into()],
+            });
+        }
     }
     let analysis = Analysis::new(inputs);
     // What a simulator must refuse; vfl's other diagnostics are lint.

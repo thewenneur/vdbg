@@ -229,6 +229,10 @@ enum Cls {
     Arr,
 }
 
+/// The packages of ieee that are compiled from their own bodies, as those of a design are:
+/// nothing of them is built in.
+const SOURCED: [&str; 1] = ["math_complex"];
+
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
     Add,
@@ -541,7 +545,7 @@ impl<'a> Cx<'a> {
     /// The name of a declaration of the `std` or `ieee` library.
     fn std_name(&self, d: DeclId) -> Option<&'a str> {
         let unit = self.an.units().get(d.unit as usize)?;
-        matches!(unit.library.as_str(), "std" | "ieee")
+        (matches!(unit.library.as_str(), "std" | "ieee") && !SOURCED.contains(&unit.name.as_str()))
             .then(|| self.an.decl(d).map(|d| d.name.as_str()))?
     }
 
@@ -3628,6 +3632,10 @@ impl<'a> Fx<'_, 'a, '_> {
                     (Ty::Enum(d), "right" | "high") => {
                         Ok((ty.clone(), V::K(self.cx.literals(*d)?.len() as i64 - 1)))
                     }
+                    // shortcut: a subtype of real answers with the bounds of real, as a
+                    // type keeps no range of reals; keep one when a design reads them.
+                    (Ty::Real, "left" | "low") => Ok((ty, V::K(f64::MIN.to_bits() as i64))),
+                    (Ty::Real, "right" | "high") => Ok((ty, V::K(f64::MAX.to_bits() as i64))),
                     _ => self.unsupported(n, &format!("'{attr} of this type")),
                 }
             }

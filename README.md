@@ -318,7 +318,9 @@ the design.
   the operators on every kind of vector (`and` to `xnor` and `not`, also with
   one bit and as reductions; `sll srl sla sra rol ror`; `< <= > >=`; the
   matching `?= ?/= ?< ?<= ?> ?>=`; `minimum`, `maximum`), `math_real`
-  (all of it, `uniform` with the arithmetic of the package), conversions between
+  (all of it, `uniform` with the arithmetic of the package), `math_complex`
+  (all of it: vdbg compiles the body that IEEE publishes, kept in `ieee/`,
+  with a design that names the package), conversions between
   `bit` and `std_ulogic`, constants in packages.
 - `std.textio`: text files (`file_open`, `file_close`, `endfile`, `readline`,
   `writeline`, also to `output`), `write`, `hwrite`, `read`, `hread` for
@@ -465,7 +467,7 @@ nothing is silently ignored. The main gaps, in the order planned:
    computes.
 3. A protected object declared
    in a subprogram is one object for all its calls.
-4. The rest of the IEEE packages: `math_complex`, fixed and floating point.
+4. The fixed and floating point packages of IEEE.
 5. The rest of Verilog and SystemVerilog (see "Verilog").
 6. The window: waveform files to open later, a tree of scopes.
 

@@ -85,6 +85,10 @@ written for ModelSim still runs.
   The signals of the wave view stay through `restart` and a design loaded
   again, and come back in the next session: they are kept per top in
   `.vdbg/<top>.wave.do`, a script of `add wave` commands, with their radix.
+  A `wave.do` saved by ModelSim loads with `do`: its `WaveRestoreZoom` and
+  `WaveRestoreCursors` set the view and the cursor. `wave zoom full | in |
+  out | range <from> <to>`, `wave cursor time -time <t>`, `delete wave
+  <signal>` and `write format wave <file>` work from scripts and the shell.
 - **Run**, **Run all**, **Continue**, **Step**, **Restart**, and **Break**, which stops a
   run that is going on.
 - **Source** tab: the source files; a click left of a line sets or removes
@@ -128,7 +132,12 @@ whole command line:
   [arguments]` (`$1`, `$2`... and `$argc` in the file), `onerror {commands}`
   (`resume` goes on with the next command), `quietly`, `quit [-sim] [-code
   <n>]`, `restart` (the design again from time 0, with its breakpoints and
-  `when`s). `log`, `add wave` and the like are accepted and do nothing.
+  `when`s), `onbreak {commands}` (run at each breakpoint), `onfinish exit`,
+  `radix [<radix>]` (the radix of `examine` and of the window when none is
+  given), `describe <signal>`, `find signals <pattern>`, `change <signal>
+  <value>`, `batch_mode`. `log`, `view` and the like, which have nothing to
+  do here, are accepted and do nothing; `checkpoint`, `restore`, `coverage`
+  and `property` give a warning.
 - Debugging: `examine [-binary | -hex | -octal | -decimal | -unsigned | -radix
   <r>] <signal>...` returns the values, `force [-freeze | -deposit] <signal>
   <value> [<time>] [, <value> <time>]... [-repeat <time>] [-cancel <time>]`

@@ -963,7 +963,8 @@ impl tcl::Host for Session {
                 }
                 self.now(tcl);
             }
-            ("add", ["wave", signals @ ..]) => {
+            // `add list` too: the List tab of the window shows the signals of the wave view.
+            ("add", ["wave" | "list", signals @ ..]) => {
                 // As `wave.do` files written by ModelSim have them: `-radix <r>` or `-hex` and
                 // the like hold for the signals after them; other options are skipped,
                 // with their value.

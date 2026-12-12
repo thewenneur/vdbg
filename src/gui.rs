@@ -1762,7 +1762,37 @@ impl App {
             return;
         };
         let colors = self.colors;
-        let mut enter = None;
+        // The signals of the scope by their name, each with its value at the cursor.
+        let sigs = self.scopes[self.scope].sigs.clone();
+        let mut signals: HashMap<String, (usize, String)> = HashMap::new();
+        if let Some(store) = self.store.clone() {
+            for v in sigs {
+                let name = store.sigs[v].name.rsplit('/').next().unwrap_or_default();
+                let radix = self.radix.get(&v).or(self.all.as_ref()).cloned();
+                signals.insert(
+                    name.to_ascii_lowercase(),
+                    (v, self.value(v, radix.as_deref())),
+                );
+            }
+        }
+        let signal = |name: &str| signals.get(&name.to_ascii_lowercase());
+        let (mut enter, mut add) = (None, None);
+        // A click on the name of a signal adds it to the waves.
+        let pick = |ui: &mut egui::Ui, rect: egui::Rect, name: &str, add: &mut Option<usize>| {
+            if let Some((v, value)) = signal(name) {
+                let id = ui
+                    .scope_id()
+                    .with(("net", rect.min.x as i32, rect.min.y as i32));
+                let text = format!("{name} = {value}\nClick to add to the waves");
+                if ui
+                    .interact(rect, id, egui::Sense::click())
+                    .on_hover_text(text)
+                    .clicked()
+                {
+                    *add = Some(*v);
+                }
+            }
+        };
         let area = egui::ScrollArea::both().id_salt("architecture");
         area.auto_shrink(false).show(ui, |ui| {
             // Room around the blocks for the labels at the ends of the stubs.
@@ -1805,6 +1835,7 @@ impl App {
                         font.clone(),
                         colors.text,
                     );
+                    pick(ui, rect, &block.pins[0].name, &mut add);
                     continue;
                 };
                 painter.rect(rect, 3.0, colors.field, line, egui::StrokeKind::Inside);
@@ -1872,13 +1903,19 @@ impl App {
                 }
                 if w.labelled {
                     let above = at(fx + 4.0, fy - 2.0);
-                    painter.text(
+                    let name = painter.text(
                         above,
                         Align2::LEFT_BOTTOM,
                         cut(&w.net),
                         small.clone(),
                         colors.weak,
                     );
+                    pick(ui, name, &w.net, &mut add);
+                    // Its value at the cursor under the wire, when short enough for the room.
+                    if let Some((_, value)) = signal(&w.net).filter(|s| s.1.len() <= 10) {
+                        let under = at(fx + 4.0, fy + 2.0);
+                        painter.text(under, Align2::LEFT_TOP, value, small.clone(), colors.known);
+                    }
                 }
             }
             for stub in &diagram.stubs {
@@ -1890,9 +1927,15 @@ impl App {
                 painter.line_segment([at(x, y), at(end, y)], wire);
                 let ink = if stub.net { colors.text } else { colors.weak };
                 let beside = at(end + if stub.right { 3.0 } else { -3.0 }, y);
-                painter.text(beside, align, cut(&stub.label), small.clone(), ink);
+                let name = painter.text(beside, align, cut(&stub.label), small.clone(), ink);
+                if stub.net {
+                    pick(ui, name, &stub.label, &mut add);
+                }
             }
         });
+        if let Some(v) = add.filter(|v| !self.rows.contains(v)) {
+            self.rows.push(v);
+        }
         // Into the instance: its scope in the design tree, when it has signals.
         if let Some(label) = enter {
             let inside = format!("{scope}/{label}");

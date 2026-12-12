@@ -4,6 +4,8 @@
 //! or under the command's own name through a link to the binary.
 
 mod cg;
+#[cfg(feature = "gui")]
+mod gui;
 mod rt;
 mod tcl;
 
@@ -147,17 +149,15 @@ fn vlog(args: &[String]) -> Result<u8, String> {
     let mut errors = 0;
     for path in &files {
         match cg::verilog_check(path, &options) {
-            Ok(modules) => modules
-                .iter()
-                .for_each(|m| println!("-- Compiling module {m}")),
+            Ok(modules) => modules.iter().for_each(|m| out!("-- Compiling module {m}")),
             Err(found) => {
-                found.iter().for_each(|e| println!("** Error: {e}"));
+                found.iter().for_each(|e| out!("** Error: {e}"));
                 errors += found.len();
             }
         }
     }
     if errors > 0 {
-        println!("** Error: vlog failed with {errors} error(s).");
+        out!("** Error: vlog failed with {errors} error(s).");
         return Ok(2);
     }
     let tag: Vec<String> = std::iter::once("verilog".to_string())
@@ -229,8 +229,8 @@ fn clean(dirs: impl Iterator<Item = PathBuf>) -> Result<u8, String> {
                 .map_err(|e| format!("cannot remove `{}`: {e}", list.display()))?;
         }
         match std::fs::remove_dir(&dir) {
-            Ok(()) => println!("-- Removed library {}", dir.display()),
-            Err(_) => println!(
+            Ok(()) => out!("-- Removed library {}", dir.display()),
+            Err(_) => out!(
                 "-- Kept {}: it holds files that vdbg did not write",
                 dir.display()
             ),
@@ -270,7 +270,7 @@ fn analyze(
         if report(path) {
             let lines = vfl_syntax::LineIndex::new(&text);
             for e in parsed.errors() {
-                println!(
+                out!(
                     "** Error: {}({}): {}",
                     path.display(),
                     lines.line(e.range.start()) + 1,
@@ -303,7 +303,7 @@ fn analyze(
     {
         let file = &analysis.files()[d.file as usize];
         if report(&file.path) {
-            println!(
+            out!(
                 "** Error: {}({}): {}",
                 file.path.display(),
                 file.line_index.line(d.range.start()) + 1,
@@ -346,11 +346,11 @@ fn vcom(args: &[String]) -> Result<u8, String> {
     let (analysis, errors) = analyze(&library_files(&new), |p| files.iter().any(|f| f == p))?;
     for unit in analysis.units() {
         if files.contains(&analysis.files()[unit.file as usize].path) {
-            println!("-- Compiling {} {}", unit.kind.describe(), unit.name);
+            out!("-- Compiling {} {}", unit.kind.describe(), unit.name);
         }
     }
     if errors > 0 {
-        println!("** Error: vcom failed with {errors} error(s).");
+        out!("** Error: vcom failed with {errors} error(s).");
         return Ok(2);
     }
     record(&lib, std.as_str(), files)?;
@@ -374,14 +374,47 @@ fn parse_time(words: &[&str]) -> Option<u64> {
 }
 
 fn vsim(args: &[String]) -> Result<u8, String> {
-    println!("# vsim {}", args.join(" "));
+    #[cfg(feature = "gui")]
+    if !args.iter().any(|a| a == "-c" || a == "-batch") {
+        // The session has a thread of its own: the window keeps the main one.
+        let args = args.to_vec();
+        let session = move |commands: mpsc::Receiver<String>| {
+            let mut session = Session {
+                // A window is for debugging: breakpoints work at any time.
+                debug: true,
+                window: true,
+                ..Session::default()
+            };
+            let scripts = session.vsim(&args).unwrap_or_else(|e| {
+                out!("# ** Error: {e}");
+                vec![]
+            });
+            session.interact(&scripts, |_| commands.recv().ok())
+        };
+        match gui::run(session) {
+            Ok(code) => return Ok(code),
+            Err(e) => println!("# No window ({e}): running as with -c."),
+        }
+    }
+    out!("# vsim {}", args.join(" "));
     let mut session = Session::default();
     let scripts = session.vsim(args)?;
-    Ok(session.interact(&scripts))
+    Ok(session.interact(&scripts, console))
+}
+
+/// A line of the standard input, after a prompt at a terminal.
+fn console(pending: bool) -> Option<String> {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        print!("{}", if pending { "> " } else { "VSIM> " });
+        let _ = std::io::stdout().flush();
+    }
+    let mut line = String::new();
+    (stdin.lock().read_line(&mut line).unwrap_or(0) > 0).then_some(line)
 }
 
 fn say(text: &str) {
-    text.lines().for_each(|line| println!("# {line}"));
+    text.lines().for_each(|line| out!("# {line}"));
 }
 
 /// The commands of ModelSim that are accepted and do nothing: every signal is logged and in
@@ -431,6 +464,8 @@ struct Session {
     /// While `run` waits at a breakpoint, on a thread of its own: where that thread tells
     /// why it gave the hand back, and what lets it go on.
     worker: Option<(mpsc::Receiver<rt::Stop>, mpsc::Sender<()>)>,
+    /// The transcript goes to a window, which shows the waveforms of each design.
+    window: bool,
     /// Designs are loaded for debugging: `vsim -debug`, or `bp` or `step` was used.
     debug: bool,
     /// What the design was loaded from.
@@ -592,8 +627,8 @@ impl Session {
                 name => top = Some(name.to_string()),
             }
         }
-        if !console && self.design.is_none() {
-            println!("# The graphical interface is not available yet: running as with -c.");
+        if !console && !self.window && self.design.is_none() && !cfg!(feature = "gui") {
+            out!("# Built without the window: running as with -c.");
         }
         // Without a top, the script loads one: `vsim -c -do "vcom a.vhd; vsim tb; run -all"`.
         let Some(top) = top else { return Ok(scripts) };
@@ -609,7 +644,7 @@ impl Session {
         // `work.tb`, as ModelSim takes it.
         let top = top.rsplit('.').next().unwrap_or(&top);
         self.load(&library_files(&[]), &verilog, top, &generics, &plusargs)?;
-        println!("# Loading {top}");
+        out!("# Loading {top}");
         Ok(scripts)
     }
 
@@ -630,6 +665,15 @@ impl Session {
             .map_err(|e| format!("(vsim) {e}"))?;
         self.unload();
         (self.design, self.ended) = (Some(design), false);
+        if let (true, Some(design)) = (self.window, &mut self.design) {
+            // shortcut: every signal, to a file that the window reads whole; log only what
+            // `add wave` and `log` name when designs get too big for that.
+            let waves = std::env::temp_dir().join(format!("vdbg-{}.vcd", std::process::id()));
+            match design.k.open_vcd(&waves.to_string_lossy()) {
+                Ok(()) => rt::note(rt::Note::Loaded(waves)),
+                Err(e) => out!("# ** Warning: no waveforms: {e}"),
+            }
+        }
         // The first `bp` or `step` loads it again, for debugging.
         let generics = generics.to_vec();
         let args = (files.to_vec(), verilog.to_vec(), top.to_string(), generics);
@@ -658,30 +702,28 @@ impl Session {
         self.load(&files, &verilog, &top, &generics, &plusargs)
     }
 
-    /// Runs the scripts, then the commands of the standard input: the code of the process.
-    fn interact(&mut self, scripts: &[String]) -> u8 {
+    /// Runs the scripts, then the commands that `read` gives, a line at a time (it is told
+    /// whether the line goes on with a command): the code of the process.
+    fn interact(&mut self, scripts: &[String], read: impl Fn(bool) -> Option<String>) -> u8 {
         let mut tcl = tcl::Interp::default();
-        for script in scripts {
-            if let Some(code) = self.script(&mut tcl, script) {
-                return code;
-            }
-        }
-        let (stdin, mut pending) = (std::io::stdin(), String::new());
-        let prompt = stdin.is_terminal();
+        let mut pending = String::new();
+        let mut scripts = scripts.iter();
         loop {
-            if prompt {
-                print!("{}", if pending.is_empty() { "VSIM> " } else { "> " });
-                let _ = std::io::stdout().flush();
+            rt::note(rt::Note::Idle(self.design.as_ref().map_or(0, |d| d.k.now)));
+            match scripts.next() {
+                Some(script) => pending = script.clone(),
+                None => {
+                    let Some(line) = read(!pending.is_empty()) else {
+                        return self.failed as u8;
+                    };
+                    pending.push_str(&line);
+                    // A command may span lines: until its braces are closed.
+                    if !tcl::complete(&pending) {
+                        continue;
+                    }
+                }
             }
-            let mut line = String::new();
-            if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
-                return self.failed as u8;
-            }
-            pending.push_str(&line);
-            // A command may span lines: until its braces are closed.
-            if !tcl::complete(&pending) {
-                continue;
-            }
+            rt::STOP.store(false, std::sync::atomic::Ordering::Relaxed);
             if let Some(code) = self.script(&mut tcl, &std::mem::take(&mut pending)) {
                 return code;
             }
@@ -719,7 +761,7 @@ impl tcl::Host for Session {
         // The transcript is written line by line.
         self.open.push_str(text);
         while let Some((line, rest)) = self.open.split_once('\n') {
-            println!("# {line}");
+            out!("# {line}");
             self.open = rest.to_string();
         }
     }
@@ -795,7 +837,7 @@ impl tcl::Host for Session {
                             }
                         }
                     }
-                    if self.stop {
+                    if self.stop || rt::STOP.swap(false, std::sync::atomic::Ordering::Relaxed) {
                         say("Simulation stop requested.");
                         break;
                     }
@@ -805,12 +847,16 @@ impl tcl::Host for Session {
                     let k = &design.k;
                     if k.finished && !self.ended {
                         self.ended = true;
-                        println!("# End time: {}  Errors: {}", rt::fmt_time(k.now), k.errors);
+                        out!("# End time: {}  Errors: {}", rt::fmt_time(k.now), k.errors);
                     }
                 }
                 self.now(tcl);
             }
             ("stop", _) => self.stop = true,
+            ("add", ["wave", signals @ ..]) => {
+                let signals = signals.iter().filter(|s| !s.starts_with('-'));
+                signals.for_each(|s| rt::note(rt::Note::Wave(s.to_string())));
+            }
             // The next statement, then stops as at a breakpoint.
             ("step", _) => {
                 if let Err(e) = self.debuggable() {
@@ -1092,7 +1138,7 @@ fn run_project(args: &[String]) -> Result<u8, String> {
     let project = vfl_project::Project::load(vfl_project::find_root(&cwd))
         .map_err(|e| format!("run: {e}"))?;
     for (path, why) in &project.unreadable {
-        println!("** Warning: cannot read `{}`: {why}", path.display());
+        out!("** Warning: cannot read `{}`: {why}", path.display());
     }
     // Only what the top needs: an error in an unrelated file of the project does not matter.
     let order =
@@ -1117,7 +1163,7 @@ fn run_project(args: &[String]) -> Result<u8, String> {
         .into_iter()
         .map(|s| (s.library.to_ascii_lowercase(), standard, s.path))
         .collect();
-    println!(
+    out!(
         "# vdbg run {}: {} files of the project at {}",
         args.join(" "),
         files.len() + verilog.len(),
@@ -1126,6 +1172,6 @@ fn run_project(args: &[String]) -> Result<u8, String> {
     let mut session = Session::default();
     let top = top.rsplit('.').next().unwrap_or(&top);
     session.load(&files, &verilog, top, &generics, &plusargs)?;
-    println!("# Loading {top}");
-    Ok(session.interact(&script))
+    out!("# Loading {top}");
+    Ok(session.interact(&script, console))
 }

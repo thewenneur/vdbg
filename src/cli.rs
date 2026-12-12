@@ -290,8 +290,12 @@ fn modelsim(command: &clap::Command, args: &[String]) -> Vec<String> {
                 value_follows = name.len() == first.len_utf8() && takes_value(a);
                 out.push(arg.clone());
             } else {
+                // Its value goes with it.
+                let valued = !name.contains('=') && VALUED.contains(&word);
+                let value = valued.then(|| it.next()).flatten();
+                let value = value.map_or(String::new(), |v| format!(" {v}"));
                 crate::out!(
-                    "** Warning: ({}) option {arg} is ignored.",
+                    "** Warning: ({}) option {arg}{value} is ignored.",
                     command.get_name()
                 );
             }
@@ -304,6 +308,22 @@ fn modelsim(command: &clap::Command, args: &[String]) -> Vec<String> {
     }
     out
 }
+
+/// Options of ModelSim that vdbg does not have and that take a value in the next word.
+const VALUED: [&str; 12] = [
+    "suppress",
+    "msgmode",
+    "sv_seed",
+    "sv_lib",
+    "onfinish",
+    "modelsimini",
+    "error",
+    "warning",
+    "note",
+    "fatal",
+    "logfile",
+    "wlfopt",
+];
 
 static HELP: std::sync::LazyLock<clap::Arg> =
     std::sync::LazyLock::new(|| clap::Arg::new("help").action(clap::ArgAction::Help));
@@ -321,7 +341,7 @@ mod tests {
         let v: Vsim = parse(
             "vsim",
             &words(
-                "-c -do a.do -gW=8 -GDEPTH=4 -voptargs=+acc -t ps -quiet +seed=3 -L lib work.tb",
+                "-c -do a.do -gW=8 -GDEPTH=4 -voptargs=+acc -t ps -quiet -suppress 3009 +seed=3 -L lib work.tb",
             ),
         )
         .unwrap()

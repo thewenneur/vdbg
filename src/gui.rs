@@ -1255,12 +1255,14 @@ impl App {
                             line,
                         );
                     }
-                    // shortcut: bits are numbered as of `(n-1 downto 0)`, since the store
-                    // has no bounds; take them from the probe once the kernel gives them.
                     let values = self.value(v, Some("binary"));
                     for bit in 0..bits {
                         ui.horizontal(|ui| {
-                            let name = format!("      ({})", bits - 1 - bit);
+                            let index = match sig.down {
+                                true => sig.left - bit as i64,
+                                false => sig.left + bit as i64,
+                            };
+                            let name = format!("      ({index})");
                             cell(ui, NAMES, egui::Label::new(name));
                             let value = values.chars().nth(bit).map(String::from);
                             cell(ui, VALUES, egui::Label::new(value.unwrap_or_default()));
@@ -1621,6 +1623,8 @@ mod tests {
             off: 0,
             len,
             kind,
+            left: 0,
+            down: true,
         };
         let sigs = vec![
             sig("/tb/clk", 1, Kind::Logic),

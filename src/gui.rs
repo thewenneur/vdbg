@@ -821,12 +821,17 @@ impl App {
                 self.find_value(&wanted);
             }
             ui.separator();
-            ui.label(format!("Now: {}", time_text(self.now)));
-            ui.label(format!("Cursor: {}", time_text(self.cursor)))
+            // Whole on the next line when the window is narrow, never cut in two.
+            let whole = |text: String| egui::Label::new(text).extend();
+            ui.add(whole(format!("Now: {}", time_text(self.now))));
+            ui.add(whole(format!("Cursor: {}", time_text(self.cursor))))
                 .on_hover_text("Shift and click in the waves sets a marker to measure from");
             if let Some(marker) = self.marker {
                 let between = time_text(self.cursor.abs_diff(marker));
-                ui.label(format!("Marker: {}  Between: {between}", time_text(marker)));
+                ui.add(whole(format!(
+                    "Marker: {}  Between: {between}",
+                    time_text(marker)
+                )));
                 if ui
                     .small_button("x")
                     .on_hover_text("Removes the marker")
@@ -2093,12 +2098,16 @@ impl App {
         let bit = part.is_some() || sig.kind == Kind::Logic && sig.len == 1;
         let analog = !bit && self.analog.contains(&v);
         if analog {
-            // The radix says how a vector counts: signed in `decimal`, unsigned otherwise.
-            // shortcut: fixed-point and real types are not known here (the store has bits,
-            // integers and literals), so no binary point; needs the type on `wave::Sig`.
+            // How a vector counts: as its radix says (`decimal` signed, `unsigned`), else
+            // as its type does. A real is the number that its text shows.
+            // shortcut: no binary point for fixed-point types, the curve has the same shape
+            // and the scale is not shown; needs an axis with values.
             let radix = self.radix.get(&v).or(self.all.as_ref());
             let radix = match (&sig.kind, radix.map(String::as_str)) {
+                (Kind::Real, _) => "symbolic",
                 (Kind::Logic, Some("decimal")) | (Kind::Int, _) => "decimal",
+                (Kind::Logic, Some("unsigned")) => "unsigned",
+                (Kind::Logic, _) if sig.signed => "decimal",
                 _ => "unsigned",
             };
             // The numbers of the view, the lowest at the bottom and the highest at the top.
@@ -2402,6 +2411,7 @@ mod tests {
             kind,
             left: 0,
             down: true,
+            signed: false,
         };
         let sigs = vec![
             sig("/tb/clk", 1, Kind::Logic),

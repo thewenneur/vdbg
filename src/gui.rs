@@ -19,12 +19,13 @@ use crate::rt::{self, Kind, Note};
 use crate::wave::{Seg, Store};
 
 /// A value as shown: one bit or a literal as it is, more bits in hexadecimal.
-fn shown(store: &Store, sig: usize, value: &[u8]) -> String {
+/// In a radix (`binary`, `decimal`...) when one was chosen for the signal.
+fn shown(store: &Store, sig: usize, value: &[u8], radix: Option<&str>) -> String {
     let sig = &store.sigs[sig];
-    let radix = match sig.kind {
+    let radix = radix.unwrap_or(match sig.kind {
         Kind::Logic if sig.len > 1 => "hex",
         _ => "symbolic",
-    };
+    });
     // No more than a cell or a trace has room for: a memory is thousands of digits.
     let value = &value[..value.len().min(if radix == "hex" { 256 } else { 64 })];
     let text = rt::value_text(&sig.kind, value, radix, &store.enums);
@@ -123,7 +124,7 @@ struct App {
     /// What was read of the store for this frame and the ones before, as long as `epoch`
     /// holds: the trace of a signal for a view, and the values at the cursor.
     traces_read: HashMap<usize, (View, Rc<Vec<Seg>>)>,
-    values: HashMap<usize, String>,
+    values: HashMap<usize, Option<Vec<u8>>>,
     values_at: u64,
     /// When the store was last looked at during a run.
     looked: std::time::Instant,
@@ -137,7 +138,10 @@ struct App {
     jump: Option<usize>,
     /// The signals of the wave view, and those that `add wave` named before they were known.
     rows: Vec<usize>,
+    /// Each as after `add wave`: the signal, after `-radix <radix>` if it has one.
     wanted: Vec<String>,
+    /// The radix of the signals that were given one.
+    radix: HashMap<usize, String>,
     /// The top of the design, the file that keeps its wave setup between sessions, and the
     /// signals that the file holds.
     top: String,
@@ -207,7 +211,7 @@ impl App {
                 Note::Loaded(store, sources) => {
                     (self.sources, self.source, self.breaks) = (sources, None, vec![]);
                     let shown = self.row_paths();
-                    self.rows = vec![];
+                    (self.rows, self.radix) = (vec![], HashMap::new());
                     let mut scopes: Vec<(String, Vec<usize>)> = vec![];
                     for (i, sig) in store.sigs.iter().enumerate() {
                         let scope = sig.name.rsplit_once('/').map_or("", |(scope, _)| scope);
@@ -251,22 +255,29 @@ impl App {
                 }
             }
         }
-        for name in std::mem::take(&mut self.wanted) {
-            let found = self.store.as_ref().map(|s| find(s, &name));
+        for entry in std::mem::take(&mut self.wanted) {
+            let radix = entry
+                .strip_prefix("-radix ")
+                .and_then(|e| e.split_once(' '));
+            let (radix, name) = radix.unwrap_or(("", &entry));
+            let found = self.store.as_ref().map(|s| find(s, name));
             match found.unwrap_or_default() {
                 found if found.is_empty() && self.store.is_none() && self.busy => {
-                    self.wanted.push(name)
+                    self.wanted.push(entry)
                 }
                 found if found.is_empty() => {
                     self.lines
                         .push(format!("# ** Error: add wave: no signal `{name}`"));
                 }
                 found => {
-                    let new: Vec<usize> = found
-                        .into_iter()
-                        .filter(|v| !self.rows.contains(v))
-                        .collect();
-                    self.rows.extend(new);
+                    for v in found {
+                        if !self.rows.contains(&v) {
+                            self.rows.push(v);
+                        }
+                        if !radix.is_empty() {
+                            self.radix.insert(v, radix.to_string());
+                        }
+                    }
                 }
             }
         }
@@ -285,7 +296,11 @@ impl App {
     fn row_paths(&self) -> Vec<String> {
         let sigs = self.store.iter().flat_map(|s| &s.sigs);
         let sigs: Vec<&crate::wave::Sig> = sigs.collect();
-        (self.rows.iter().map(|&v| sigs[v].name.clone())).collect()
+        let entry = |v: &usize| match self.radix.get(v) {
+            Some(radix) => format!("-radix {radix} {}", sigs[*v].name),
+            None => sigs[*v].name.clone(),
+        };
+        self.rows.iter().map(entry).collect()
     }
 
     /// The store has more than what was read of it.
@@ -299,7 +314,7 @@ impl App {
     }
 
     /// The value of a signal at the cursor, as shown.
-    fn value(&mut self, sig: usize) -> String {
+    fn value(&mut self, sig: usize, radix: Option<&str>) -> String {
         if self.values_at != self.cursor {
             self.values.clear();
             self.values_at = self.cursor;
@@ -307,11 +322,9 @@ impl App {
         let Some(store) = &self.store else {
             return String::new();
         };
-        let read = || {
-            let value = store.at(sig, self.cursor);
-            value.map_or(String::new(), |v| shown(store, sig, &v))
-        };
-        self.values.entry(sig).or_insert_with(read).clone()
+        let value = self.values.entry(sig);
+        let value = value.or_insert_with(|| store.at(sig, self.cursor));
+        (value.as_ref()).map_or(String::new(), |v| shown(store, sig, v, radix))
     }
 
     /// Writes the wave setup when it changed, for the next session.
@@ -503,7 +516,7 @@ impl App {
                         let leaf = store.sigs[v].name.rsplit('/').next().unwrap_or_default();
                         // What is out of sight is not read.
                         let value = match ui.is_rect_visible(ui.cursor()) {
-                            true => self.value(v),
+                            true => self.value(v, None),
                             false => String::new(),
                         };
                         let label = format!("{leaf}  {value}");
@@ -645,11 +658,25 @@ impl App {
                             .sense(egui::Sense::click());
                         let name = cell(ui, NAMES, name).on_hover_text(path);
                         name.context_menu(|ui| {
+                            ui.menu_button("Radix", |ui| {
+                                let radixes =
+                                    ["hex", "binary", "octal", "decimal", "unsigned", "symbolic"];
+                                for radix in radixes {
+                                    let chosen = self.radix.get(&v).is_some_and(|r| r == radix);
+                                    if ui.radio(chosen, radix).clicked() {
+                                        self.radix.insert(v, radix.to_string());
+                                    }
+                                }
+                                if ui.button("Default").clicked() {
+                                    self.radix.remove(&v);
+                                }
+                            });
                             if ui.button("Remove").clicked() {
                                 remove = Some(n);
                             }
                         });
-                        let value = self.value(v);
+                        let radix = self.radix.get(&v).cloned();
+                        let value = self.value(v, radix.as_deref());
                         cell(ui, VALUES, egui::Label::new(value).truncate());
                         let size = egui::vec2(ui.available_width(), ROW);
                         let (trace, painter) =
@@ -665,7 +692,7 @@ impl App {
                 }
             });
         if let Some(n) = remove {
-            self.rows.remove(n);
+            self.radix.remove(&self.rows.remove(n));
         }
     }
 
@@ -791,7 +818,7 @@ impl App {
                     (painter.with_clip_rect(clip)).text(
                         at,
                         egui::Align2::LEFT_CENTER,
-                        shown(store, v, value),
+                        shown(store, v, value, self.radix.get(&v).map(String::as_str)),
                         font,
                         white,
                     );
@@ -869,6 +896,7 @@ pub fn run(
             jump: None,
             rows: vec![],
             wanted: vec![],
+            radix: HashMap::new(),
             top: String::new(),
             setup: PathBuf::new(),
             saved: vec![],
@@ -916,11 +944,14 @@ mod tests {
         ];
         let enums = vec![vec!["idle".to_string(), "busy".to_string()]];
         let store = Store::create(&path, sigs, enums).unwrap();
-        assert_eq!(shown(&store, 0, &[3]), "1");
-        assert_eq!(shown(&store, 0, &[0]), "U");
-        assert_eq!(shown(&store, 1, &[2, 2, 2, 2, 3, 2, 3, 2]), "0A");
-        assert_eq!(shown(&store, 1, &[2, 2, 2, 2, 1, 2, 3, 2]), "0X");
-        assert_eq!(shown(&store, 2, &[1]), "busy");
+        assert_eq!(shown(&store, 0, &[3], None), "1");
+        assert_eq!(shown(&store, 0, &[0], None), "U");
+        assert_eq!(shown(&store, 1, &[2, 2, 2, 2, 3, 2, 3, 2], None), "0A");
+        assert_eq!(shown(&store, 1, &[2, 2, 2, 2, 1, 2, 3, 2], None), "0X");
+        assert_eq!(shown(&store, 2, &[1], None), "busy");
+        let ten = [2, 2, 2, 2, 3, 2, 3, 2];
+        assert_eq!(shown(&store, 1, &ten, Some("decimal")), "10");
+        assert_eq!(shown(&store, 1, &ten, Some("binary")), "00001010");
         assert_eq!(find(&store, "dut/count"), [1]);
         assert_eq!(find(&store, "sim:/TB/clk"), [0]);
         assert_eq!(find(&store, "*"), [0]);

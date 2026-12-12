@@ -887,8 +887,31 @@ impl tcl::Host for Session {
                 self.now(tcl);
             }
             ("add", ["wave", signals @ ..]) => {
-                let signals = signals.iter().filter(|s| !s.starts_with('-'));
-                signals.for_each(|s| rt::note(rt::Note::Wave(s.to_string())));
+                // As `wave.do` files written by ModelSim have them: `-radix <r>` or `-hex` and
+                // the like hold for the signals after them; other options are skipped,
+                // with their value.
+                let (mut radix, mut words) = ("", signals.iter());
+                while let Some(&word) = words.next() {
+                    match word.trim_start_matches('-') {
+                        _ if !word.starts_with('-') && radix.is_empty() => {
+                            rt::note(rt::Note::Wave(word.to_string()))
+                        }
+                        _ if !word.starts_with('-') => {
+                            let radix = if radix.starts_with("hex") {
+                                "hex"
+                            } else {
+                                radix
+                            };
+                            rt::note(rt::Note::Wave(format!("-radix {radix} {word}")))
+                        }
+                        "radix" => radix = words.next().copied().unwrap_or(""),
+                        "hex" | "hexadecimal" | "binary" | "octal" | "decimal" | "unsigned"
+                        | "symbolic" => radix = &word[1..],
+                        "color" | "label" | "height" | "format" | "group" | "position"
+                        | "divider" | "itemcolor" | "expand" => _ = words.next(),
+                        _ => {}
+                    }
+                }
             }
             // The next statement, then stops as at a breakpoint.
             ("step", _) => {

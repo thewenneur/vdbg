@@ -56,7 +56,7 @@ fn counter() {
     let dir = check("counter", "counter_tb");
     let vcd = std::fs::read_to_string(dir.join("out.vcd")).unwrap();
     // The port `count` of the instance and the signal it is connected to are one net.
-    assert_eq!(vcd.matches(" count $end").count(), 2, "{vcd}");
+    assert_eq!(vcd.matches(" count [3:0] $end").count(), 2, "{vcd}");
     // The counter wrapped to 4 at the 20th rising edge, 215 ns.
     assert!(
         vcd.contains("#215000000\n1p0\n") && vcd.contains("b0100 p3\nb0100 p8\n#216"),
@@ -303,6 +303,12 @@ fn step_over() {
 #[test]
 fn generics() {
     transcript("generics", 1);
+}
+
+/// Strings of run-time length as values, and the rest of what open-logic's other areas needed.
+#[test]
+fn texts() {
+    transcript("texts", 0);
 }
 
 /// Runs `tests/<name>.do` with the tests directory as `$1` and compares the transcript.

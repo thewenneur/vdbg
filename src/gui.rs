@@ -17,6 +17,7 @@ use eframe::egui;
 
 use crate::rt::{self, Kind, Note};
 use crate::wave::{Seg, Store};
+use vfl_doc::block::{Block, Diagram, STUB_LENGTH};
 
 /// A value as shown: one bit or a literal as it is, more bits in hexadecimal.
 /// In a radix (`binary`, `decimal`...) when one was chosen for the signal.
@@ -247,6 +248,7 @@ enum Tab {
     Library,
     Locals,
     Memory,
+    Architecture,
 }
 
 /// What the FSM tab shows of an enumeration signal: how often it went from a value to
@@ -375,6 +377,11 @@ struct App {
     selection: HashSet<usize>,
     /// The signals drawn as a curve.
     analog: HashSet<usize>,
+    /// The Architecture tab: the diagrams of a scope, the scope they were asked for, and
+    /// whether the data flow shows instead of the blocks.
+    blocks: Option<(String, [Option<Arc<Diagram>>; 2])>,
+    blocks_asked: Option<String>,
+    flow: bool,
     /// Names in the wave view without their path.
     // shortcut: not kept for the next start; save it beside the theme when asked for.
     short: bool,
@@ -594,6 +601,7 @@ impl App {
                 Note::Line(line) => self.lines.push(line),
                 Note::Wave(name) => self.wanted.push(name),
                 Note::Units(units) => self.units = Some(units),
+                Note::Blocks(scope, diagrams) => self.blocks = Some((scope, diagrams)),
                 Note::Stopped(stack, locals) => (self.stack, self.locals) = (stack, locals),
                 Note::Memories(names) => {
                     self.chosen = names.first().cloned();
@@ -1234,9 +1242,12 @@ impl App {
 
     /// Selects the scope of a signal in the design tree, which opens down to it.
     fn show_in_design(&mut self, sig: usize) {
-        let Some(scope) = self.scopes.iter().position(|s| s.sigs.contains(&sig)) else {
-            return;
-        };
+        if let Some(scope) = self.scopes.iter().position(|s| s.sigs.contains(&sig)) {
+            self.select_scope(scope);
+        }
+    }
+
+    fn select_scope(&mut self, scope: usize) {
         (self.scope, self.filter) = (scope, String::new());
         let mut depth = self.scopes[scope].depth;
         for outer in (0..scope).rev() {
@@ -1713,6 +1724,191 @@ impl App {
         }
     }
 
+    /// The Architecture tab: the scope selected in the design tree as a diagram, its
+    /// instances as blocks wired by their signals, or its data flow with the processes
+    /// too. Placed by vfl-doc from the source; a double click on a block goes into it.
+    fn architecture(&mut self, ui: &mut egui::Ui) {
+        let Some(scope) = self.scopes.get(self.scope).map(|s| s.path.clone()) else {
+            ui.label("No design yet.");
+            return;
+        };
+        if self.blocks_asked.as_ref() != Some(&scope) && !self.busy {
+            (self.blocks_asked, self.busy) = (Some(scope.clone()), true);
+            let _ = self
+                .commands
+                .send(format!("quietly architecture {{{scope}}}\n"));
+        }
+        ui.horizontal(|ui| {
+            ui.strong(&scope);
+            ui.selectable_value(&mut self.flow, false, "Blocks");
+            ui.selectable_value(&mut self.flow, true, "Data flow");
+        });
+        let made = self.blocks.as_ref().filter(|(of, _)| *of == scope);
+        // A scope with one of the two only shows that one.
+        if let Some((_, both)) = made
+            && both[self.flow as usize].is_none()
+            && both[!self.flow as usize].is_some()
+        {
+            self.flow = !self.flow;
+        }
+        let Some(diagram) = made.and_then(|(_, both)| both[self.flow as usize].clone()) else {
+            ui.weak(match (made.is_some(), self.flow) {
+                (false, _) => "Reading the design...",
+                (true, false) => "No instance in this scope (or not a VHDL architecture).",
+                (true, true) => "No process or assignment in this scope.",
+            });
+            // The room is kept: the panel would shrink to this line.
+            ui.allocate_space(ui.available_size());
+            return;
+        };
+        let colors = self.colors;
+        let mut enter = None;
+        let area = egui::ScrollArea::both().id_salt("architecture");
+        area.auto_shrink(false).show(ui, |ui| {
+            // Room around the blocks for the labels at the ends of the stubs.
+            const MARGIN: f32 = 150.0;
+            let ends = |b: &Block| ((b.x + b.w) as f32, (b.y + b.h) as f32);
+            let (right, bottom) = (diagram.blocks.iter().map(ends))
+                .fold((0f32, 0f32), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+            let size = egui::vec2(right + 2.0 * MARGIN, bottom + 40.0);
+            let (space, painter) = ui.allocate_painter(size, egui::Sense::hover());
+            let origin = space.rect.min + egui::vec2(MARGIN, 20.0);
+            let at = |x: f64, y: f64| origin + egui::vec2(x as f32, y as f32);
+            let font = egui::FontId::proportional(12.0);
+            let small = egui::FontId::proportional(10.5);
+            // As vfl-doc cuts names in its drawings; its arrows are not in the font.
+            let cut = |text: &str| {
+                let text = text.replace('↑', "rising").replace('↓', "falling");
+                cut(&text)
+            };
+            fn cut(text: &str) -> String {
+                match text.chars().count() > 24 {
+                    true => text.chars().take(23).chain(['…']).collect(),
+                    false => text.to_string(),
+                }
+            }
+            use egui::Align2;
+            for (n, block) in diagram.blocks.iter().enumerate() {
+                let rect = egui::Rect::from_min_max(
+                    at(block.x, block.y),
+                    at(block.x + block.w, block.y + block.h),
+                );
+                let line = egui::Stroke::new(1.0, colors.border);
+                let Some((label, unit)) = &block.title else {
+                    // A port of the scope.
+                    painter.rect(rect, 3.0, colors.raised, line, egui::StrokeKind::Inside);
+                    let name = cut(&block.pins[0].name);
+                    painter.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        name,
+                        font.clone(),
+                        colors.text,
+                    );
+                    continue;
+                };
+                painter.rect(rect, 3.0, colors.field, line, egui::StrokeKind::Inside);
+                let head = rect.with_max_y(rect.top() + Block::HEAD as f32);
+                painter.rect_filled(head.shrink(1.0), 2.0, colors.raised);
+                let middle = head.center().x;
+                let (name, of) = (
+                    egui::pos2(middle, head.top() + 10.0),
+                    egui::pos2(middle, head.top() + 25.0),
+                );
+                painter.text(
+                    name,
+                    Align2::CENTER_CENTER,
+                    cut(label),
+                    font.clone(),
+                    colors.text,
+                );
+                painter.text(
+                    of,
+                    Align2::CENTER_CENTER,
+                    cut(unit),
+                    small.clone(),
+                    colors.weak,
+                );
+                for pin in &block.pins {
+                    let (edge, inside, align) = match pin.right {
+                        true => (block.x + block.w, -5.0, Align2::RIGHT_CENTER),
+                        false => (block.x, 5.0, Align2::LEFT_CENTER),
+                    };
+                    let ends = [at(edge, pin.y), at(block.pin_x(pin), pin.y)];
+                    painter.line_segment(ends, (1.0, colors.text));
+                    let ink = if pin.open { colors.weak } else { colors.text };
+                    painter.text(
+                        at(edge + inside, pin.y),
+                        align,
+                        cut(&pin.name),
+                        small.clone(),
+                        ink,
+                    );
+                }
+                let click =
+                    ui.interact(rect, ui.scope_id().with(("block", n)), egui::Sense::click());
+                if click
+                    .on_hover_text(format!("{label}: {unit}"))
+                    .double_clicked()
+                {
+                    enter = Some(label.clone());
+                }
+            }
+            let wire = egui::Stroke::new(1.2, colors.known);
+            for w in &diagram.wires {
+                let ((fx, fy), tx) = (w.from, w.track);
+                let ys = w.sinks.iter().map(|s| s.1);
+                let (low, high) = ys.fold((fy, fy), |a, y| (a.0.min(y), a.1.max(y)));
+                painter.line_segment([at(fx, fy), at(tx, fy)], wire);
+                painter.line_segment([at(tx, low), at(tx, high)], wire);
+                for &(sx, sy) in &w.sinks {
+                    painter.line_segment([at(tx, sy), at(sx, sy)], wire);
+                }
+                // A dot where the wire branches.
+                for y in w.sinks.iter().map(|s| s.1).chain([fy]) {
+                    if y > low && y < high {
+                        painter.circle_filled(at(tx, y), 2.5, colors.known);
+                    }
+                }
+                if w.labelled {
+                    let above = at(fx + 4.0, fy - 2.0);
+                    painter.text(
+                        above,
+                        Align2::LEFT_BOTTOM,
+                        cut(&w.net),
+                        small.clone(),
+                        colors.weak,
+                    );
+                }
+            }
+            for stub in &diagram.stubs {
+                let (x, y) = stub.at;
+                let (end, align) = match stub.right {
+                    true => (x + STUB_LENGTH, Align2::LEFT_CENTER),
+                    false => (x - STUB_LENGTH, Align2::RIGHT_CENTER),
+                };
+                painter.line_segment([at(x, y), at(end, y)], wire);
+                let ink = if stub.net { colors.text } else { colors.weak };
+                let beside = at(end + if stub.right { 3.0 } else { -3.0 }, y);
+                painter.text(beside, align, cut(&stub.label), small.clone(), ink);
+            }
+        });
+        // Into the instance: its scope in the design tree, when it has signals.
+        if let Some(label) = enter {
+            let inside = format!("{scope}/{label}");
+            let found = self
+                .scopes
+                .iter()
+                .position(|s| s.path.eq_ignore_ascii_case(&inside));
+            match found {
+                Some(found) => self.select_scope(found),
+                None => self
+                    .lines
+                    .push(format!("# No scope `{inside}` in the design tree")),
+            }
+        }
+    }
+
     /// The Locals tab: where the run is stopped, and the variables of that process.
     fn locals(&mut self, ui: &mut egui::Ui) {
         if self.stack.is_empty() {
@@ -1904,6 +2100,7 @@ impl App {
             ui.selectable_value(&mut self.tab, Tab::Library, "Library");
             ui.selectable_value(&mut self.tab, Tab::Locals, "Locals");
             ui.selectable_value(&mut self.tab, Tab::Memory, "Memory");
+            ui.selectable_value(&mut self.tab, Tab::Architecture, "Architecture");
         });
         ui.separator();
         if self.tab == Tab::List {
@@ -1920,6 +2117,9 @@ impl App {
         }
         if self.tab == Tab::Memory {
             return self.memory(ui);
+        }
+        if self.tab == Tab::Architecture {
+            return self.architecture(ui);
         }
         if self.tab == Tab::Source {
             return self.source_view(ui);
@@ -2824,6 +3024,9 @@ pub fn run(
             selected: None,
             selection: HashSet::new(),
             analog: HashSet::new(),
+            blocks: None,
+            blocks_asked: None,
+            flow: false,
             short: false,
             tints: HashMap::new(),
             now: 0,

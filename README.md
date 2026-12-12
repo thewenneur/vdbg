@@ -110,6 +110,11 @@ written for ModelSim still runs.
   Faint lines behind the waves continue the ticks of the time scale.
   **short names** beside the `Signal` title shows the names without their
   path; the path stays in the text under the pointer.
+  The **Architecture** tab draws the scope selected in the design tree: its
+  instances as blocks wired by their signals (**Blocks**), or with its
+  processes and assignments too (**Data flow**). A double click on a block
+  goes into it. The diagrams are placed by vfl-doc from the VHDL source: a
+  Verilog module has none yet.
   The **Locals** tab shows, while the run is stopped at a breakpoint or
   after a step, the calls that lead to the statement (a click shows the
   line) and the variables of that process and of its subprograms, with

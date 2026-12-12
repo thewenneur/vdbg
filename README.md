@@ -112,6 +112,16 @@ written for ModelSim still runs.
   read again each time the run stops. `mem list` and `mem display
   [-startaddress <i>] [-endaddress <i>] [-format <radix>] <memory>` give
   the same in scripts.
+  `mem load -infile <file> [-format mti|hex|bin|intelhex|mif]
+  [-startaddress <i>] [-endaddress <i>] [-filldata <hex>] <memory>` fills a
+  memory from a file: words in hexadecimal or binary (as `$readmemh` takes
+  them, `@address` included), ModelSim's `mti` listing, Intel HEX, or an
+  Altera MIF; without `-format` the content tells which (binary words need
+  `-format bin`). `mem save -outfile <file> [-format ...] <memory>` writes
+  one. **Load** and **Save** of the Memory tab do the same with the file
+  named beside them. In Intel HEX, a word wider than 8 bits is its bytes,
+  the most significant first, at a word address, as Quartus writes them.
+  What is loaded stays until the design writes the element again.
   The window has a dark and a light theme, chosen in the toolbar (or as
   the system has it); the choice is kept in `vdbg/theme` of the user's
   configuration directory.

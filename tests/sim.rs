@@ -339,6 +339,12 @@ fn attributes() {
     transcript("attributes", 0);
 }
 
+/// `mem load` and `mem save` in each format, on a VHDL and on a Verilog memory.
+#[test]
+fn memory_files() {
+    transcript("memfile", 1);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

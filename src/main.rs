@@ -7,6 +7,7 @@ mod cg;
 mod cli;
 #[cfg(feature = "gui")]
 mod gui;
+mod memfile;
 mod rt;
 mod tcl;
 // Only a window reads the store.
@@ -292,6 +293,22 @@ fn units(only: Option<&str>) -> Result<Vec<[String; 3]>, String> {
     found.sort();
     found.dedup();
     Ok(found)
+}
+
+/// The memory that a `mem` command names, by its path or by the end of it, with its lowest
+/// and highest index.
+fn memory(arrays: &[rt::Array], name: &str) -> Option<(rt::Array, i64, i64)> {
+    let wanted = name.trim_start_matches('/').to_ascii_lowercase();
+    let named = |a: &&rt::Array| {
+        let have = a.name.trim_start_matches('/').to_ascii_lowercase();
+        have == wanted || have.ends_with(&format!("/{wanted}"))
+    };
+    let a = arrays.iter().find(named)?.clone();
+    let last = a.count as i64 - 1;
+    Some(match a.down {
+        true => (a.clone(), a.left - last, a.left),
+        false => (a.clone(), a.left, a.left + last),
+    })
 }
 
 /// `vdir [-lib <library>]`: the design units, each as `KIND name`, under their library.
@@ -1468,6 +1485,117 @@ impl tcl::Host for Session {
                 let names: Vec<&str> = design.k.arrays.iter().map(|a| a.name.as_str()).collect();
                 return Some(Ok(names.join("\n")));
             }
+            // `mem load -infile <file> [-format mti|hex|bin|intelhex|mif] [-startaddress <i>]
+            // [-endaddress <i>] [-filldata <hex>] <memory>` fills a memory from a file, and
+            // `mem save -outfile <file> [-format ...] [-startaddress <i>] [-endaddress <i>]
+            // <memory>` writes one. Without a format, a file is read as what it looks like.
+            ("mem", [verb @ ("load" | "save"), options @ ..]) => {
+                let Some(design) = &mut self.design else {
+                    return no_design();
+                };
+                let (mut from, mut to, mut name) = (None, None, "");
+                let (mut file, mut format, mut fill) = (None, None, None);
+                let mut words = options.iter().copied();
+                while let Some(word) = words.next() {
+                    let mut index = || words.next().and_then(|w| w.parse::<i64>().ok());
+                    match word {
+                        "-startaddress" => from = index(),
+                        "-endaddress" => to = index(),
+                        "-infile" | "-i" | "-outfile" | "-o" => file = words.next(),
+                        "-format" => format = words.next(),
+                        "-filldata" => fill = words.next(),
+                        "-filltype" | "-fillradix" | "-addressradix" | "-dataradix"
+                        | "-wordsperline" | "-skip" => _ = words.next(),
+                        _ if word.starts_with('-') => {}
+                        _ => name = word,
+                    }
+                }
+                let fail = |why: String| fail(format!("mem {verb}: {why}"));
+                let Some((a, low, high)) = memory(&design.k.arrays, name) else {
+                    return fail(format!("no memory `{name}`"));
+                };
+                let Some(file) = file else {
+                    return fail("a file is missing: -infile <file> or -outfile <file>".into());
+                };
+                // A word of a file is the bits of an element; an integer is 32 of them.
+                let width = match a.kind {
+                    rt::Kind::Logic => a.elem,
+                    rt::Kind::Int => 32,
+                    _ => return fail(format!("`{}` holds neither bits nor integers", a.name)),
+                };
+                let (from, to) = (from.unwrap_or(low).max(low), to.unwrap_or(high).min(high));
+                let place = |address: i64| (address - a.left).unsigned_abs() as usize * a.elem;
+                let mut bytes = design.k.peek(a.net, a.off, a.count * a.elem).to_vec();
+                if *verb == "save" {
+                    let word = |address: i64| {
+                        let element = &bytes[place(address)..][..a.elem];
+                        match a.kind {
+                            rt::Kind::Logic => element.to_vec(),
+                            _ => {
+                                let n = i64::from_le_bytes(element.try_into().unwrap_or_default());
+                                (0..32).rev().map(|i| 2 + ((n >> i) & 1) as u8).collect()
+                            }
+                        }
+                    };
+                    let cells: Vec<memfile::Cell> = (from..=to).map(|i| (i, word(i))).collect();
+                    let text = memfile::write(format.unwrap_or("mti"), width, &cells);
+                    let done =
+                        text.and_then(|t| std::fs::write(file, t).map_err(|e| e.to_string()));
+                    return match done {
+                        Ok(()) => Some(Ok(String::new())),
+                        Err(e) => fail(format!("{file}: {e}")),
+                    };
+                }
+                let text = match std::fs::read(file) {
+                    Ok(text) => String::from_utf8_lossy(&text).into_owned(),
+                    Err(e) => return fail(format!("{file}: {e}")),
+                };
+                let format = format.unwrap_or_else(|| memfile::guess(&text));
+                let mut cells = match memfile::read(&text, format, width, from) {
+                    Ok(cells) => cells,
+                    Err(e) => return fail(format!("{file}: {e}")),
+                };
+                // What the file does not give is filled first, when asked.
+                if let Some(fill) = fill {
+                    let filled = format!(
+                        "@{from:x} {}",
+                        vec![fill; (to - from + 1) as usize].join(" ")
+                    );
+                    match memfile::read(&filled, "hex", width, from) {
+                        Ok(mut all) => {
+                            all.append(&mut cells);
+                            cells = all;
+                        }
+                        Err(_) => return fail(format!("-filldata `{fill}` is not hexadecimal")),
+                    }
+                }
+                let mut outside = 0;
+                for (address, word) in cells {
+                    if !(from..=to).contains(&address) {
+                        outside += 1;
+                        continue;
+                    }
+                    let element = &mut bytes[place(address)..][..a.elem];
+                    match a.kind {
+                        rt::Kind::Logic => element.copy_from_slice(&word),
+                        _ => {
+                            // An unknown bit counts as 0; the sign is that of 32 bits.
+                            let n = word.iter().fold(0u32, |n, b| n << 1 | u32::from(*b == 3));
+                            element.copy_from_slice(&i64::from(n as i32).to_le_bytes());
+                        }
+                    }
+                }
+                if outside > 0 {
+                    say(&format!(
+                        "** Warning: mem load: {outside} words of {file} are outside {from} to {to} of {}; ignored.",
+                        a.name
+                    ));
+                }
+                // As `force -deposit`: the memory has it until the design writes it again.
+                design
+                    .k
+                    .force((a.net, a.off), vec![(0, bytes)], 0, None, true);
+            }
             // `mem display [-startaddress <i>] [-endaddress <i>] [-format <radix>] <memory>`:
             // its elements, eight on a line after the index of the first.
             ("mem", ["display", options @ ..]) => {
@@ -1492,24 +1620,10 @@ impl tcl::Host for Session {
                     r if r.starts_with("oct") => "octal",
                     r => r,
                 };
-                let wanted = name.trim_start_matches('/');
-                let named = |a: &&rt::Array| {
-                    let have = a.name.trim_start_matches('/');
-                    have.eq_ignore_ascii_case(wanted)
-                        || have
-                            .to_ascii_lowercase()
-                            .ends_with(&format!("/{wanted}").to_ascii_lowercase())
-                };
-                let Some(a) = design.k.arrays.iter().find(named).cloned() else {
+                let Some((a, low, high)) = memory(&design.k.arrays, name) else {
                     return fail(format!("mem display: no memory `{name}`"));
                 };
                 // The indexes in the order of the declaration, between the two asked for.
-                let last = a.count as i64 - 1;
-                let (low, high) = if a.down {
-                    (a.left - last, a.left)
-                } else {
-                    (a.left, a.left + last)
-                };
                 let (from, to) = (from.unwrap_or(low).max(low), to.unwrap_or(high).min(high));
                 let indexes: Vec<i64> = match a.down {
                     true => (from..=to).rev().collect(),

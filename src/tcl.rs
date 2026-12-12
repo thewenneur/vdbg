@@ -65,6 +65,9 @@ pub struct Interp {
     /// a command that failed.
     skip: u32,
     depth: u32,
+    /// Whether a top-level command shows what it returns, as ModelSim's transcript does;
+    /// `quietly` turns it off for one command.
+    pub echo: bool,
 }
 
 impl Default for Interp {
@@ -75,6 +78,7 @@ impl Default for Interp {
             procs: HashMap::new(),
             skip: 0,
             depth: 0,
+            echo: true,
         }
     }
 }
@@ -752,13 +756,21 @@ impl Interp {
                 _ => {}
             }
             let start = *p;
+            let echo = self.echo;
             let done = match self.words(host, s, p, bracket) {
                 Ok(words) if words.is_empty() || self.skip > 0 => continue,
                 Ok(words) => self.call(host, &words),
                 Err(e) => Err(e),
             };
             match done {
-                Ok(v) => result = v,
+                Ok(v) => {
+                    // `quietly` has turned it off for this command.
+                    let show = std::mem::replace(&mut self.echo, echo);
+                    if top && show && !v.is_empty() {
+                        host.put(&format!("{v}\n"));
+                    }
+                    result = v;
+                }
                 Err(Flow::Error(message)) if top && host.failed(&message) => {
                     // The rest of the command is read, not run.
                     *p = start;

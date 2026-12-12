@@ -766,10 +766,15 @@ impl tcl::Host for Session {
                 for (i, param) in params.iter().enumerate() {
                     tcl.set(&(i + 1).to_string(), param);
                 }
-                return Some(tcl.eval_top(self, &text));
+                // Its commands have shown their results already.
+                return Some(tcl.eval_top(self, &text).map(|_| String::new()));
             }
             ("onerror", [handler]) => self.on_error = handler.to_string(),
-            ("quietly", [_, ..]) => return Some(tcl.call(self, args)),
+            ("quietly", [_, ..]) => {
+                // The command loop turns it back on after this command.
+                tcl.echo = false;
+                return Some(tcl.call(self, args));
+            }
             _ if IGNORED.contains(&name) => {}
             _ if MISSING.contains(&name) => {
                 say(&format!(

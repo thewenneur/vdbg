@@ -74,7 +74,8 @@ whole command line:
   10 ns` makes a clock and a design runs with no testbench. Values are `1010`,
   `16#A5`, `8'hA5`, a number or an enumeration literal; signals are named
   `/top/u1/sig`, `sim:/top/sig`, or from the top, `sig`. `$now` is the time in
-  ns. The text `examine` returns was not compared with ModelSim's; `-drive` is
+  ns. A command of a script shows what it returns, so `examine count` alone
+  prints the value and `quietly` hides it. The text `examine` returns was not compared with ModelSim's; `-drive` is
   taken as `-freeze`.
 - Tcl: variables and arrays, `$env(NAME)`, `proc`, `if`, `for`, `foreach`,
   `while`, `switch`, `expr`, `catch`, `error`, `return`, `eval`, `uplevel`,

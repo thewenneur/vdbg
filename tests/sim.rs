@@ -220,7 +220,9 @@ fn tcl_language() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     for name in ["tcl_basic", "tcl_more"] {
         let script = tests.join(format!("{name}.tcl"));
-        let out = run(&tests, &["vsim", "-c", "-do", script.to_str().unwrap()]);
+        // `quietly`: tclsh does not show what each command returns.
+        let script = format!("quietly source {}", script.display());
+        let out = run(&tests, &["vsim", "-c", "-do", &script]);
         let printed: Vec<&str> = (out.lines().skip(1))
             .map(|l| l.strip_prefix("# ").unwrap_or(l.trim_start_matches('#')))
             .collect();

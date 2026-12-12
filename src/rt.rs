@@ -52,13 +52,21 @@ pub struct Net {
     touched: (usize, usize),
     /// The bytes where `prev` still differs from `cur` since the last event.
     stale: (usize, usize),
+    /// When several drivers share the net, or one drives a part only: the bytes each one
+    /// drives, by their start, and the longest of these spans.
+    cover: Vec<(usize, usize, u32)>,
+    widest: usize,
 }
 
 pub struct Driver {
     pub net: u32,
-    pub val: Vec<u8>,
+    /// The value over the bytes `base..base + val.len()` of the net: those between the first
+    /// and the last that the driver drives. A net of a thousand elements with a driver for
+    /// each then costs a thousand elements, not a million.
+    val: Vec<u8>,
+    base: usize,
     /// The bytes of the net this driver drives.
-    pub mask: Vec<bool>,
+    spans: Vec<(usize, usize)>,
     /// The value after the transactions of the current batch; `val` takes it over the bytes they name.
     next: Vec<u8>,
     /// Whether the driver drives every byte of the net.
@@ -412,17 +420,19 @@ impl Kernel {
             forced: vec![],
             touched: (0, 0),
             stale: (0, 0),
+            cover: vec![],
+            widest: 0,
         });
         self.nets.len() as u32 - 1
     }
 
     pub fn add_driver(&mut self, net: u32) -> u32 {
-        let len = self.nets[net as usize].len;
         self.drivers.push(Driver {
             net,
-            val: vec![0; len],
-            mask: vec![false; len],
-            next: vec![0; len],
+            val: vec![],
+            base: 0,
+            spans: vec![],
+            next: vec![],
             full: false,
             pending: VecDeque::new(),
         });
@@ -430,6 +440,14 @@ impl Kernel {
             .drivers
             .push(self.drivers.len() as u32 - 1);
         self.drivers.len() as u32 - 1
+    }
+
+    /// The driver drives the bytes `lo..hi` of its net. Before the simulation starts.
+    pub fn drive(&mut self, drv: u32, lo: usize, hi: usize) {
+        let spans = &mut self.drivers[drv as usize].spans;
+        if !spans.iter().any(|s| s.0 <= lo && hi <= s.1) {
+            spans.push((lo, hi));
+        }
     }
 
     pub fn add_proc(&mut self, path: String) -> u32 {
@@ -609,13 +627,29 @@ impl Kernel {
             let (cur, prev) = self.net_bytes(i);
             prev.copy_from_slice(cur);
         }
-        for d in &mut self.drivers {
-            let n = &self.nets[d.net as usize];
+        for (i, d) in self.drivers.iter_mut().enumerate() {
+            let n = &mut self.nets[d.net as usize];
+            d.spans.sort();
+            // Whether the spans, one after the other, leave no byte out.
+            let reach = d
+                .spans
+                .iter()
+                .try_fold(0, |end, s| (s.0 <= end).then_some(end.max(s.1)));
+            d.full = reach == Some(n.len);
+            let lo = d.spans.first().map_or(0, |s| s.0);
+            let hi = d.spans.iter().map(|s| s.1).max().unwrap_or(lo);
+            d.base = lo;
             // SAFETY: as in `net_bytes`.
-            d.val
-                .copy_from_slice(unsafe { std::slice::from_raw_parts(n.cur, n.len) });
-            d.next.copy_from_slice(&d.val);
-            d.full = d.mask.iter().all(|&m| m);
+            d.val = unsafe { std::slice::from_raw_parts(n.cur.add(lo), hi - lo) }.to_vec();
+            d.next = d.val.clone();
+            n.cover.extend(d.spans.iter().map(|s| (s.0, s.1, i as u32)));
+        }
+        for n in &mut self.nets {
+            if matches!(n.drivers.as_slice(), [d] if self.drivers[*d as usize].full) {
+                n.cover = vec![];
+            }
+            n.cover.sort();
+            n.widest = n.cover.iter().map(|c| c.1 - c.0).max().unwrap_or(0);
         }
     }
 
@@ -673,7 +707,8 @@ impl Kernel {
                         {
                             let pending = &mut self.drivers[d as usize].pending;
                             let (_, off, bytes) = pending.pop_front().unwrap();
-                            self.drivers[d as usize].next[off as usize..off as usize + bytes.len()]
+                            let at = off as usize - self.drivers[d as usize].base;
+                            self.drivers[d as usize].next[at..at + bytes.len()]
                                 .copy_from_slice(&bytes);
                             updates.push((d, off, bytes.len() as u32));
                         }
@@ -1025,7 +1060,8 @@ impl Kernel {
         for (d, off, len) in updates {
             let drv = &mut self.drivers[d as usize];
             let r = off as usize..(off + len) as usize;
-            drv.val[r.clone()].copy_from_slice(&drv.next[r.clone()]);
+            let own = r.start - drv.base..r.end - drv.base;
+            drv.val[own.clone()].copy_from_slice(&drv.next[own]);
             let net = &mut self.nets[drv.net as usize];
             if !net.dirty {
                 net.dirty = true;
@@ -1054,19 +1090,23 @@ impl Kernel {
                 [d] if self.drivers[*d as usize].full => {
                     new.copy_from_slice(&self.drivers[*d as usize].val[lo..hi])
                 }
-                drivers => {
-                    for (b, out) in (lo..hi).zip(new.iter_mut()) {
-                        let mut driven = drivers
-                            .iter()
-                            .map(|&d| &self.drivers[d as usize])
-                            .filter(|d| d.mask[b]);
-                        if let Some(first) = driven.next() {
-                            *out = first.val[b];
-                            if net.resolved {
-                                *out = driven.fold(*out, |acc, d| {
-                                    RESOLVE[acc as usize * 9 + d.val[b] as usize]
-                                });
+                _ => {
+                    // Only the drivers of these bytes are looked at. For each byte, the
+                    // driver that has it so far: the first one made wins when not resolved.
+                    let mut owner = vec![NONE; hi - lo];
+                    let from = net.cover.partition_point(|c| c.0 + net.widest <= lo);
+                    for &(from, to, d) in net.cover[from..].iter().take_while(|c| c.0 < hi) {
+                        let drv = &self.drivers[d as usize];
+                        for b in from.max(lo)..to.min(hi) {
+                            let (v, i) = (drv.val[b - drv.base], b - lo);
+                            if owner[i] == NONE {
+                                new[i] = v;
+                            } else if net.resolved {
+                                new[i] = RESOLVE[new[i] as usize * 9 + v as usize];
+                            } else if d < owner[i] {
+                                new[i] = v;
                             }
+                            owner[i] = owner[i].min(d);
                         }
                     }
                 }
@@ -1265,15 +1305,19 @@ pub extern "C" fn rt_assign(drv: i64, off: i64, src: i64, len: i64, delay: i64, 
     }
     // SAFETY: compiled code passes a buffer of `len` bytes.
     let value = unsafe { bytes(src, len) };
-    let r = off as usize..(off + len) as usize;
-    if delay <= 0 && d.pending.is_empty() && d.val[r.clone()] == *value && d.next[r] == *value {
+    let r = off as usize - d.base..(off + len) as usize - d.base;
+    if delay <= 0
+        && d.pending.is_empty()
+        && d.val[r.clone()] == *value
+        && d.next[r.clone()] == *value
+    {
         // The driver already has this value and nothing is on its way: no event can come of it.
         // shortcut: the delta cycle such a transaction would cause alone is skipped, so iteration
         // counts can be lower than ModelSim's; schedule an empty delta here if a script depends on them.
         return 0;
     }
     if delay <= 0 {
-        d.next[off as usize..(off + len) as usize].copy_from_slice(value);
+        d.next[r].copy_from_slice(value);
         k.delta_q.push((drv as u32, off as u32, len as u32));
     } else {
         d.pending.push_back((at, off as u32, value.to_vec()));
@@ -2145,7 +2189,7 @@ pub extern "C" fn rt_vl_set(drv: i64, off: i64, src: i64, len: i64) -> i64 {
     // SAFETY: compiled code passes a buffer of `len` bytes.
     let value = unsafe { bytes(src, len) };
     let d = &mut k.drivers[drv as usize];
-    let r = off as usize..(off + len) as usize;
+    let r = off as usize - d.base..(off + len) as usize - d.base;
     if d.val[r.clone()] == *value && d.next[r.clone()] == *value {
         return 0;
     }
@@ -2234,7 +2278,7 @@ pub extern "C" fn rt_vl_readmem(mem: i64, first: i64, last: i64) -> i64 {
             // A word shorter than the memory's is extended with 0, a longer one loses its left.
             let mut value = vec![2; w.saturating_sub(bits.len())];
             value.extend_from_slice(&bits[bits.len().saturating_sub(w)..]);
-            let at = off + (address - left).unsigned_abs() as usize * w;
+            let at = off + (address - left).unsigned_abs() as usize * w - k.drivers[drv].base;
             k.drivers[drv].next[at..at + w].copy_from_slice(&value);
         }
         address += step;

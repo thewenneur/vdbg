@@ -1420,8 +1420,7 @@ impl Fx<'_, '_, '_> {
                     );
                 };
                 let drv = *self.drv.entry(net).or_insert_with(|| k.add_driver(net));
-                k.drivers[drv as usize].mask[pos as usize..pos as usize + sel.w as usize]
-                    .fill(true);
+                k.drive(drv, pos as usize, pos as usize + sel.w as usize);
                 drv
             }
             _ => {
@@ -1432,7 +1431,7 @@ impl Fx<'_, '_, '_> {
                     .entry(net)
                     .or_insert_with(|| k.add_driver(net));
                 // The whole signal, as a part of the net may belong to VHDL.
-                k.drivers[drv as usize].mask[sel.lo as usize..sel.hi as usize].fill(true);
+                k.drive(drv, sel.lo as usize, sel.hi as usize);
                 drv
             }
         };
@@ -1478,7 +1477,7 @@ impl Fx<'_, '_, '_> {
             .drv
             .entry(s.net)
             .or_insert_with(|| k.add_driver(s.net));
-        k.drivers[drv as usize].mask[s.off as usize..(s.off + s.w) as usize].fill(true);
+        k.drive(drv, s.off as usize, (s.off + s.w) as usize);
         self.call(
             rt::rt_vl_set as *const () as usize,
             &[V::K(drv as i64), V::K(s.off as i64), val, V::K(s.w as i64)],
@@ -2085,7 +2084,7 @@ impl Fx<'_, '_, '_> {
                             .entry(s.net)
                             .or_insert_with(|| k.add_driver(s.net));
                         let (lo, hi) = (s.off as usize, (s.off + s.w * s.elems) as usize);
-                        k.drivers[drv as usize].mask[lo..hi].fill(true);
+                        k.drive(drv, lo, hi);
                         k.mems.push(rt::Mem {
                             drv,
                             off: s.off,
@@ -2855,7 +2854,7 @@ fn continuous(cx: &mut Cx, sc: &Scope, label: &str, lhs: Lhs, rhs: &VNode) -> R<
                 let v = fx.vresize(v, m, s.w, false);
                 let k = &mut fx.cx.k;
                 let drv = *fx.drv.entry(s.net).or_insert_with(|| k.add_driver(s.net));
-                k.drivers[drv as usize].mask[s.off as usize..(s.off + s.w) as usize].fill(true);
+                k.drive(drv, s.off as usize, (s.off + s.w) as usize);
                 fx.call(
                     rt::rt_vl_set as *const () as usize,
                     &[V::K(drv as i64), V::K(s.off as i64), v, V::K(s.w as i64)],
@@ -2988,7 +2987,7 @@ fn instantiate(cx: &mut Cx, sc: &Scope, n: &VNode) -> R<()> {
                             .drv
                             .entry(sig.net)
                             .or_insert_with(|| k.add_driver(sig.net));
-                        k.drivers[drv as usize].mask.fill(true);
+                        k.drive(drv, 0, w as usize);
                         fx.call(
                             rt::rt_vl_set as *const () as usize,
                             &[V::K(drv as i64), V::K(0), v, V::K(w as i64)],

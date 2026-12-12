@@ -103,6 +103,13 @@ fn run_time_recursion() {
     check("deep", "deep");
 }
 
+/// 300 instances that each drive one element of the same array signal: the same messages
+/// as GHDL 4.1. Each driver holds its own element only, and the run is linear in the count.
+#[test]
+fn many_drivers() {
+    check("many", "many");
+}
+
 #[test]
 fn records() {
     check("records", "records");

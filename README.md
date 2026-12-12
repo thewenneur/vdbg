@@ -124,8 +124,9 @@ whole command line:
   Verilog; `run` then stops before the statement, in the middle of the
   process, and says where. `examine` shows the values there, `step` runs one
   statement, `run -continue` goes on, `bd <file> <line>` removes the
-  breakpoint, `bp` alone lists them. Subprograms are compiled into their
-  callers, so `step` goes through them and there is no `step -over`.
+  breakpoint, `bp` alone lists them. `step` goes into the subprograms and
+  tasks that a statement calls, `step -over` runs through them; once the
+  process waits, both stop at the next statement of any process.
   Code that can stop at a breakpoint is slower (15% on NEORV32), so a design
   is compiled that way only when asked: by `vsim -debug` (`-novopt` and
   `-voptargs=+acc` of Questa do the same), or by the first `bp` or `step`

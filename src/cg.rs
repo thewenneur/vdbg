@@ -268,6 +268,8 @@ struct Cx<'a> {
     texts: HashMap<DeclId, (FileId, SyntaxNode)>,
     /// Subprograms compiled apart, for calls of themselves that the running code decides.
     apart: Vec<Apart>,
+    /// For each process compiled for debugging: where it counts the subprogram calls it is in.
+    depths: HashMap<u32, usize>,
     vl: vl::State,
     boolean: DeclId,
     string: DeclId,
@@ -898,6 +900,38 @@ impl<'a> Fx<'_, 'a, '_> {
     /// Before a statement of a process at `loc`: a breakpoint or `step` stops here. One
     /// load and one branch when none is set, which still cost 15% of the speed of NEORV32:
     /// only in a design that was loaded for debugging.
+    /// Where this process counts the subprogram calls it is in, when compiled for debugging;
+    /// 8 bytes further, the depth that `step -over` does not go below.
+    fn depth(&mut self) -> Option<V> {
+        if self.proc == NONE || !self.cx.k.debug {
+            return None;
+        }
+        let k = &mut self.cx.k;
+        let at = *self
+            .cx
+            .depths
+            .entry(self.proc)
+            .or_insert_with(|| k.alloc(16) as usize);
+        Some(V::K(at as i64))
+    }
+
+    /// Into a subprogram (1) or out of it (-1).
+    fn deeper(&mut self, by: i64) {
+        let Some(at) = self.depth() else { return };
+        let int = Ty::Int(0);
+        let depth = self.load_at(at, &int);
+        let depth = self.ibin(Op::Add, depth, V::K(by));
+        self.store(at, 0, &int, depth);
+        if by < 0 {
+            // Out of the subprogram where a `step -over` began: its caller is the limit now.
+            let limit = self.ibin(Op::Add, at, V::K(8));
+            let (old, depth) = (self.load_at(limit, &int), self.val(depth));
+            let (old, new) = (self.val(old), depth);
+            let least = self.b.ins().smin(old, new);
+            self.store(limit, 0, &int, V::S(least));
+        }
+    }
+
     fn breakable(&mut self, loc: i64) {
         if self.proc == NONE || !self.cx.k.debug {
             return;
@@ -908,7 +942,8 @@ impl<'a> Fx<'_, 'a, '_> {
         let (stop, go) = (self.b.create_block(), self.b.create_block());
         self.b.ins().brif(on, stop, &[], go, &[]);
         self.b.switch_to_block(stop);
-        self.call(rt::rt_break as *const () as usize, &[V::K(loc)]);
+        let depth = self.depth().unwrap_or(V::K(0));
+        self.call(rt::rt_break as *const () as usize, &[V::K(loc), depth]);
         self.b.ins().jump(go, &[]);
         self.b.switch_to_block(go);
     }
@@ -3097,6 +3132,7 @@ impl<'a> Fx<'_, 'a, '_> {
         });
         let (loops, loc) = (std::mem::take(&mut self.loops), self.loc);
         let dead = std::mem::take(&mut self.dead);
+        self.deeper(1);
         let compiled = self.in_file(file, |fx| fx.body(&body));
         (self.loops, self.loc, self.dead) = (loops, loc, dead);
         let frame = self.frames.pop().unwrap();
@@ -3105,6 +3141,7 @@ impl<'a> Fx<'_, 'a, '_> {
         }
         compiled.map_err(|e| format!("{e}\n  called from {}", self.loc_text(n)))?;
         self.jump_to_new(exit);
+        self.deeper(-1);
         if spec.kind() != K::FUNCTION_SPEC {
             return Ok(None);
         }
@@ -3323,7 +3360,9 @@ impl<'a> Fx<'_, 'a, '_> {
             .then(|| self.val(V::K(0)))
             .into_iter()
             .collect();
+        self.deeper(1);
         self.b.ins().call(f, &state);
+        self.deeper(-1);
         // What the call gave is taken before the memory of this call comes back.
         let kept = |fx: &mut Self, at: V, ty: &Ty| match ty.composite() {
             true => {
@@ -5383,6 +5422,7 @@ pub fn build(
         globals: HashMap::new(),
         texts: HashMap::new(),
         apart: vec![],
+        depths: HashMap::new(),
         vl: vl::State::default(),
         vars: HashSet::new(),
         probe: None,

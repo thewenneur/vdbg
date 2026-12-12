@@ -286,6 +286,12 @@ fn breakpoints() {
     transcript("break", 0);
 }
 
+/// `step -over` in VHDL (expanded and recursive subprograms) and in Verilog (a task).
+#[test]
+fn step_over() {
+    transcript("over", 0);
+}
+
 /// Runs `tests/<name>.do` with the tests directory as `$1` and compares the transcript.
 fn transcript(name: &str, code: i32) {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");

@@ -149,6 +149,10 @@ pub struct Kernel {
     breaks: Vec<bool>,
     /// `step`: the next statement stops.
     step: bool,
+    /// `step -over`: the process of the last stop. The next stop is not deeper in its calls.
+    over: Option<u32>,
+    /// The process of the last stop, and where it counts its calls (0: it does not).
+    stopped: (u32, i64),
     /// One byte that compiled code reads before each statement: not 0 when a breakpoint
     /// is set or `step` is on.
     armed: Option<*mut u8>,
@@ -264,12 +268,15 @@ fn k() -> &'static mut Kernel {
 
 /// Before a statement, when the kernel is armed: stops here if the statement has a
 /// breakpoint or `step` is on, until the session lets `run` go on.
-pub extern "C" fn rt_break(loc: i64) -> i64 {
+pub extern "C" fn rt_break(loc: i64, depth: i64) -> i64 {
     let k = k();
-    if !k.step && k.breaks.get(loc as usize) != Some(&true) {
+    // SAFETY: when not 0, `depth` is the address of the process's depth and of its limit.
+    let deeper = || depth != 0 && unsafe { *(depth as *const i64) > *(depth as *const i64).add(1) };
+    let step = k.step && k.over.is_none_or(|proc| proc != k.cur_proc || !deeper());
+    if !step && k.breaks.get(loc as usize) != Some(&true) {
         return 0;
     }
-    k.step = false;
+    (k.step, k.over, k.stopped) = (false, None, (k.cur_proc, depth));
     k.arm();
     k.transcript("");
     if let Some(w) = &mut k.vcd {
@@ -761,6 +768,17 @@ impl Kernel {
     pub fn step(&mut self) {
         self.step = true;
         self.arm();
+    }
+
+    /// `step -over`: as `step`, but the subprograms that the statement calls run through.
+    pub fn step_over(&mut self) {
+        let (proc, depth) = self.stopped;
+        if depth != 0 {
+            // SAFETY: as in `rt_break`, which gave this address.
+            unsafe { *(depth as *mut i64).add(1) = *(depth as *const i64) };
+            self.over = Some(proc);
+        }
+        self.step();
     }
 
     /// Whether a breakpoint or `step` can stop the next `run`.

@@ -1610,12 +1610,14 @@ impl Fx<'_, '_, '_> {
         self.cx.vl.returns.push((result, end));
         // A `break` in the subprogram is not for a loop around the call.
         let loops = std::mem::take(&mut self.cx.vl.loops);
+        self.deeper(1);
         for stmt in decl.children().filter(|c| !is_declaration(c)) {
             self.vstmt(&inner, &stmt)?;
         }
         self.cx.vl.loops = loops;
         self.cx.vl.returns.pop();
         self.jump_to_new(end);
+        self.deeper(-1);
         for ((dir, formal), arg) in formals.iter().zip(args) {
             if *dir != "input" {
                 let at = V::K(self.cx.k.nets[formal.net as usize].cur as i64);

@@ -437,6 +437,9 @@ impl App {
             if ui.button("Step").on_hover_text("step").clicked() {
                 self.send("step");
             }
+            if ui.button("Step over").on_hover_text("step -over").clicked() {
+                self.send("step -over");
+            }
             if ui.button("Break").on_hover_text("Stops the run").clicked() {
                 rt::STOP.store(true, Ordering::Relaxed);
             }

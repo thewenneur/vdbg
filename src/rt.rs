@@ -135,11 +135,15 @@ pub struct Driver {
     /// Whether the driver drives every byte of the net.
     full: bool,
     pending: VecDeque<(u64, u32, Vec<u8>)>,
+    /// The processes that assign through this driver, with the bytes each one drives.
+    owners: Vec<(u32, usize, usize)>,
 }
 
 pub struct Proc {
     pub func: usize,
     pub path: String,
+    /// Where the process is written, `file(line)`; empty when not known.
+    pub place: String,
     state: i64,
     waiting: u32,
     /// Bumped by each wait, so that an older timeout is ignored.
@@ -204,6 +208,8 @@ pub struct Kernel {
     pub waits: Vec<Wait>,
     /// Functions that compute initial values, run once before the processes.
     pub inits: Vec<usize>,
+    /// While the design is compiled: the process whose code is being made, or `NONE`.
+    pub compiling: Option<u32>,
     /// Implicit signals that follow an expression (GUARD): the function that computes
     /// one, also among `inits`, and the nets it reads. It runs in the cycle where one of
     /// them changes, before the processes.
@@ -606,6 +612,7 @@ impl Kernel {
             next: vec![],
             full: false,
             pending: VecDeque::new(),
+            owners: vec![],
         });
         self.nets[net as usize]
             .drivers
@@ -619,12 +626,49 @@ impl Kernel {
         if !spans.iter().any(|s| s.0 <= lo && hi <= s.1) {
             spans.push((lo, hi));
         }
+        if let Some(proc) = self.compiling {
+            let owners = &mut self.drivers[drv as usize].owners;
+            if !owners.contains(&(proc, lo, hi)) {
+                owners.push((proc, lo, hi));
+            }
+        }
+    }
+
+    /// The processes that drive any of the bytes `off..off + len` of a net: the path of
+    /// each and where it is written, `file(line)`, or nothing when that is not known.
+    pub fn drivers_of(&self, net: u32, off: usize, len: usize) -> Vec<(String, String)> {
+        let drivers = self.nets[net as usize].drivers.iter();
+        let owners = drivers.flat_map(|&d| &self.drivers[d as usize].owners);
+        let hit = owners.filter(|o| o.1 < off + len && off < o.2);
+        self.described(hit.map(|o| o.0))
+    }
+
+    /// The processes that wait on any of the bytes `off..off + len` of a net, by their
+    /// sensitivity list or a `wait`.
+    pub fn readers_of(&self, net: u32, off: usize, len: usize) -> Vec<(String, String)> {
+        let on = |s: &&(u32, u32, u32)| {
+            s.0 == net && (s.1 as usize) < off + len && off < (s.1 + s.2) as usize
+        };
+        let waits = self.waits.iter().filter(|w| w.sens.iter().any(|s| on(&s)));
+        self.described(waits.map(|w| w.proc))
+    }
+
+    fn described(&self, procs: impl Iterator<Item = u32>) -> Vec<(String, String)> {
+        let mut procs: Vec<u32> = procs.collect();
+        procs.sort_unstable();
+        procs.dedup();
+        let of = |p: u32| &self.procs[p as usize];
+        procs
+            .iter()
+            .map(|&p| (of(p).path.clone(), of(p).place.clone()))
+            .collect()
     }
 
     pub fn add_proc(&mut self, path: String) -> u32 {
         self.procs.push(Proc {
             func: 0,
             path,
+            place: String::new(),
             state: 0,
             waiting: NONE,
             token: 0,

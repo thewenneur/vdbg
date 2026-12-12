@@ -227,6 +227,9 @@ whole command line:
   ns. A command of a script shows what it returns, so `examine count` alone
   prints the value and `quietly` hides it. The text `examine` returns was not compared with ModelSim's; `-drive` is
   taken as `-freeze`.
+- `drivers <signal>...` lists the processes that assign a signal, and `readers
+  <signal>...` those that wait on it, each with the place where it is written. The
+  layout of the text is not ModelSim's.
 - `when [-label <label>] {condition} {commands}` runs the commands each time
   the condition becomes true during a `run`; `stop` in them ends the run where
   it is, and the next `run` goes on from there. `when` alone lists them,

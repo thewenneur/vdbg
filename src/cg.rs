@@ -581,6 +581,8 @@ impl<'a> Cx<'a> {
             off: off as usize,
             len: ty.size() as usize,
             kind,
+            left: ty.arr().map_or(0, |a| a.left),
+            down: ty.arr().is_none_or(|a| a.down),
         });
         Ok(())
     }
@@ -1596,9 +1598,12 @@ impl<'a> Fx<'_, 'a, '_> {
                     None if decl.kind == DeclKind::Constant => {
                         // A package constant: computed once, at its first use.
                         let node = self.decl_node(decl, &[K::CONSTANT_DECL])?;
-                        let Some(init) = after(&node, K::COLON_EQ) else { return self.unsupported(n, "a deferred constant") };
+                        let Some(init) = after(&node, K::COLON_EQ) else {
+                            return self.unsupported(n, "a deferred constant");
+                        };
                         let obj = self.in_file(decl.file, |fx| {
-                            let ind = child(&node, K::SUBTYPE_INDICATION).ok_or("internal: constant without a subtype")?;
+                            let ind = child(&node, K::SUBTYPE_INDICATION)
+                                .ok_or("internal: constant without a subtype")?;
                             let ty = fx.subtype(&ind)?;
                             fx.eager(Some(&ty), &init)
                         })?;
@@ -1606,13 +1611,23 @@ impl<'a> Fx<'_, 'a, '_> {
                         obj
                     }
                     None if self.cx.std_name(d) == Some("output") => Obj::Const(-1, Ty::File),
-                    None if self.cx.texts.contains_key(&d) => return self.unsupported(n, &format!("the string `{}`, whose length is only known at run time, outside of a message", n.text())),
-                    None => return self.unsupported(n, &format!("`{}` ({})", n.text(), decl.kind.describe())),
+                    None if self.cx.texts.contains_key(&d) => {
+                        let (ty, v) = self.text_value(n)?;
+                        Obj::At(v, ty)
+                    }
+                    None => {
+                        return self
+                            .unsupported(n, &format!("`{}` ({})", n.text(), decl.kind.describe()));
+                    }
                 };
                 let run_time = matches!(obj, Obj::Sig { .. } | Obj::At(..))
                     || matches!(obj, Obj::Mem(..)) && self.cx.vars.contains(&d);
                 if let Some((local, tainted)) = &mut self.cx.probe {
                     *tainted |= run_time && !local.contains(&d);
+                    // Its address is a value of the code around, which the code tried here cannot use.
+                    if matches!(obj, Obj::At(V::S(_), _)) && !local.contains(&d) {
+                        return Err("not known at elaboration".into());
+                    }
                 }
                 match obj {
                     Obj::Const(k, ty) => Ok(Place {
@@ -1637,6 +1652,31 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             K::CALL_EXPR => {
                 let head = n.children().next().ok_or("internal: call without a name")?;
+                // The result of a call, to index or slice: `to_string(x)(1)`.
+                let ids = last_ident(&head)
+                    .filter(|_| matches!(head.kind(), K::NAME | K::SELECTED_NAME))
+                    .map(|t| self.targets(&t))
+                    .unwrap_or_default();
+                let function = !ids.is_empty()
+                    && ids.iter().all(|d| {
+                        let kind = self.cx.an.decl(*d).map(|x| x.kind);
+                        kind == Some(DeclKind::Function)
+                    });
+                if function || head.kind() == K::ATTRIBUTE_NAME {
+                    let (ty, addr) = self.expr(n, None)?;
+                    if !ty.composite() {
+                        return self.err(n, "expected a name");
+                    }
+                    return Ok(Place {
+                        sig: None,
+                        addr,
+                        noff: V::K(0),
+                        konst: None,
+                        fixed: (0, ty.extent()),
+                        frozen: true,
+                        ty,
+                    });
+                }
                 let mut p = self.place(&head)?;
                 let indexes = args(n);
                 let [arg] = indexes.as_slice() else {
@@ -1926,6 +1966,9 @@ impl<'a> Fx<'_, 'a, '_> {
             K::CALL_EXPR => {
                 let head = n.children().next().ok_or("internal: call without a name")?;
                 if head.kind() == K::ATTRIBUTE_NAME {
+                    if attr_name(&head) == "image" {
+                        return self.text_value(n);
+                    }
                     return self.attribute(&head, &args(n));
                 }
                 let named = matches!(head.kind(), K::NAME | K::SELECTED_NAME);
@@ -2366,6 +2409,11 @@ impl<'a> Fx<'_, 'a, '_> {
                     .unwrap() as i64;
                 Ok((lt, self.real(code, lv, rv)))
             }
+            // `mod` of `ieee.math_real`.
+            (Cls::Real, Cls::Real) if op == Op::Mod => {
+                let code = rt::R_MATH + rt::MATH.iter().position(|f| *f == "fmod").unwrap() as i64;
+                Ok((lt, self.real(code, lv, rv)))
+            }
             (Cls::Time, Cls::Real) if matches!(op, Op::Mul | Op::Div) => {
                 // Computed as a real number of femtoseconds, then rounded.
                 let t = self.real(rt::R_FROM_INT, lv, V::K(0));
@@ -2479,6 +2527,10 @@ impl<'a> Fx<'_, 'a, '_> {
             return self.err(n, "concatenation of different types");
         }
         let esize = a.elem.size().max(1);
+        // The result starts at the left of the index subtype.
+        // shortcut: 1 for strings and 0 for the rest; read the index subtype of the array type
+        // when a design concatenates arrays of its own indexed from another value.
+        let first = (a.base == self.cx.string) as i64;
         if l.0.dynamic() || r.0.dynamic() {
             let (ls, rs) = (self.size_v(&l.0), self.size_v(&r.0));
             let total = self.ibin(Op::Add, ls, rs);
@@ -2487,10 +2539,10 @@ impl<'a> Fx<'_, 'a, '_> {
             let second = self.ibin(Op::Add, out, ls);
             self.store(second, 0, &r.0, r.1);
             let len = self.ibin(Op::Div, total, V::K(esize as i64));
-            return Ok((self.sized(a, V::K(0), false, len), out));
+            return Ok((self.sized(a, V::K(first), false, len), out));
         }
         let total = l.0.size() + r.0.size();
-        let ty = a.with(0, false, total / esize);
+        let ty = a.with(first, false, total / esize);
         let out = self.temp(total);
         self.store(out, 0, &l.0, l.1);
         self.store(out, l.0.size() as i64, &r.0, r.1);
@@ -2803,6 +2855,11 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                     *slot = v;
                 }
+                let name = match (name, args.len()) {
+                    ("arctan", 2) => "arctan2",
+                    ("log", 2) => "logb",
+                    _ => name,
+                };
                 let code = rt::R_MATH + rt::MATH.iter().position(|f| *f == name).unwrap() as i64;
                 Ok((Ty::Real, self.real(code, vals[0], vals[1])))
             }
@@ -3598,7 +3655,9 @@ impl<'a> Fx<'_, 'a, '_> {
                 let image = head.kind() == K::ATTRIBUTE_NAME && name == "image";
                 if let ([arg], true) = (
                     args(n).as_slice(),
-                    image || matches!(name.as_str(), "to_string" | "to_hstring"),
+                    image
+                        || matches!(name.as_str(), "to_string" | "to_hstring")
+                            && !self.string_fn(n),
                 ) {
                     let want = if image {
                         Some(self.prefix_ty(&head.children().next().ok_or("internal: no prefix")?)?)
@@ -3607,6 +3666,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     };
                     let (ty, v) = self.expr(arg, want.as_ref())?;
                     let len = V::K(ty.size() as i64);
+                    let mut builtin = true;
                     match (self.cx.cls(&ty), &ty) {
                         (Cls::Int, _) => self.call(rt::rt_msg_int as *const () as usize, &[v]),
                         (Cls::Time, _) => self.call(rt::rt_msg_time as *const () as usize, &[v]),
@@ -3637,9 +3697,16 @@ impl<'a> Fx<'_, 'a, '_> {
                                 &[v, len, V::K(table as i64)],
                             )
                         }
+                        // A `to_string` of the design's own, for a type of its own.
+                        _ if !image => {
+                            builtin = false;
+                            V::K(0)
+                        }
                         _ => return self.unsupported(n, "the text image of this type"),
                     };
-                    return Ok(());
+                    if builtin {
+                        return Ok(());
+                    }
                 }
             }
             _ => {}
@@ -3681,6 +3748,28 @@ impl<'a> Fx<'_, 'a, '_> {
             _ => return self.err(n, "expected a string"),
         };
         Ok(())
+    }
+
+    /// A text whose length is only known when the simulation runs (`integer'image(x)`), as a
+    /// string: built like a message, then moved to memory that lasts until the statement ends.
+    fn text_value(&mut self, n: &SyntaxNode) -> R<(Ty, V)> {
+        let mark = self.call(rt::rt_msg_mark as *const () as usize, &[]);
+        self.msg(n)?;
+        let slot = self.cx.k.alloc(16) as usize;
+        self.temps = true;
+        let v = self.call(
+            rt::rt_msg_take as *const () as usize,
+            &[mark, V::K(slot as i64)],
+        );
+        let ty = Ty::Arr(Rc::new(Arr {
+            base: self.cx.string,
+            elem: Ty::Enum(self.cx.character),
+            left: 0,
+            down: false,
+            len: 0,
+            dynamic: slot,
+        }));
+        Ok((ty, v))
     }
 
     /// The text a string parameter stands for, when its length is only known at run time.
@@ -3981,15 +4070,29 @@ impl<'a> Fx<'_, 'a, '_> {
     fn eager(&mut self, ty: Option<&Ty>, init: &SyntaxNode) -> R<Obj> {
         let obj = scratch(self.cx, |fx| {
             let obj = fx.constant_inline(ty, init)?;
-            if matches!(obj, Obj::At(..)) {
-                // shortcut: such a value lives in the code that computes it; copy it out with
-                // its bounds once elaboration has run that code when a design needs it.
-                return fx.unsupported(init, "a constant whose size is computed, here");
+            if let Obj::At(addr, ty) = &obj {
+                // Its size is computed by the code: the code leaves its address behind.
+                let slot = fx.cx.k.alloc(8) as i64;
+                fx.store(V::K(slot), 0, &Ty::Int(0), *addr);
+                return Ok(((Obj::At(V::K(slot), ty.clone()), true), true));
             }
             let run = matches!(obj, Obj::Mem(..));
-            Ok((obj, run))
+            Ok(((obj, false), run))
         })?;
-        Ok(Self::folded(obj))
+        let (Obj::At(V::K(slot), Ty::Arr(a)), true) = &obj else {
+            return Ok(Self::folded(obj.0));
+        };
+        // The code has run: the value gets memory of its own, and bounds that are now known.
+        // SAFETY: the code stored the address of the value in `slot`, its left bound and
+        // length at `a.dynamic`, and the value lives until the next statement runs.
+        unsafe {
+            let from = *(*slot as *const i64) as *const u8;
+            let [left, len] = *(a.dynamic as *const [i64; 2]);
+            let ty = a.with(left, a.down, len.max(0) as u32);
+            let to = self.cx.k.alloc(ty.size().max(1) as usize) as usize;
+            std::ptr::copy_nonoverlapping(from, to as *mut u8, ty.size() as usize);
+            Ok(Obj::Mem(to, ty))
+        }
     }
 
     /// A constant: folded when a static scalar, else stored by the code being compiled.
@@ -4835,9 +4938,23 @@ impl<'a> Fx<'_, 'a, '_> {
             {
                 for id in child(&decl, K::IDENT_LIST).iter().flat_map(idents) {
                     let name = identifier_key(id.text());
+                    let d = fx.decl_at(&id)?;
+                    let generic = fx
+                        .cx
+                        .an
+                        .decl(d)
+                        .is_some_and(|x| matches!(x.kind, DeclKind::Generic { .. }));
                     if let Some(obj) = generics.get(&*name) {
-                        let d = fx.decl_at(&id)?;
                         fx.cx.scope.insert(d, obj.clone());
+                    } else if let (true, Some(init), Some(ind)) = (
+                        generic,
+                        after(&decl, K::COLON_EQ),
+                        child(&decl, K::SUBTYPE_INDICATION),
+                    ) {
+                        // A generic left to its default may size a later generic or port.
+                        let ty = fx.subtype(&ind)?;
+                        let obj = fx.constant(Some(&ty), &init)?;
+                        fx.cx.scope.insert(d, obj);
                     }
                     if *name == *key {
                         found = child(&decl, K::SUBTYPE_INDICATION);
@@ -5213,6 +5330,16 @@ impl<'a> Fx<'_, 'a, '_> {
                     .map(|t| identifier_key(t.text()))
                     .unwrap_or_default();
                 if self.textio(n, &name, &args(&callee))? {
+                    return Ok(());
+                }
+                if let ("uniform", [s1, s2, x]) = (name.as_str(), args(&callee).as_slice()) {
+                    let places = [self.place(s1)?, self.place(s2)?, self.place(x)?];
+                    let int = |t: &Ty| matches!(t, Ty::Int(_));
+                    if !int(&places[0].ty) || !int(&places[1].ty) || places[2].ty != Ty::Real {
+                        return self.err(n, "`uniform` takes two integer variables and a real one");
+                    }
+                    let addrs = places.map(|p| p.addr);
+                    self.call(rt::rt_uniform as *const () as usize, &addrs);
                     return Ok(());
                 }
                 if !matches!(name.as_str(), "finish" | "stop") {

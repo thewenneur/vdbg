@@ -30,6 +30,9 @@ pub struct Probe {
     pub off: usize,
     pub len: usize,
     pub kind: Kind,
+    /// The index of the first element of a vector, and whether its range goes `downto`.
+    pub left: i64,
+    pub down: bool,
 }
 
 pub struct Net {
@@ -527,7 +530,16 @@ impl Kernel {
                 Kind::Enum(e) if self.enums[e as usize].len() == 2 => ("wire", 1),
                 _ => ("integer", 32),
             };
-            writeln!(w, "$var {ty} {bits} p{i} {leaf} $end")?;
+            // A vector carries its range, as in ModelSim's files: `data [7:0]`.
+            let range = match p.kind {
+                Kind::Logic if p.len > 1 => {
+                    let span = p.len as i64 - 1;
+                    let right = if p.down { p.left - span } else { p.left + span };
+                    format!(" [{}:{right}]", p.left)
+                }
+                _ => String::new(),
+            };
+            writeln!(w, "$var {ty} {bits} p{i} {leaf}{range} $end")?;
         }
         for _ in &scope {
             writeln!(w, "$upscope $end")?;
@@ -1404,6 +1416,29 @@ pub extern "C" fn rt_msg_str(p: i64, len: i64) -> i64 {
     0
 }
 
+/// Where the message under construction ends, for `rt_msg_take`.
+pub extern "C" fn rt_msg_mark() -> i64 {
+    k().msg.len() as i64
+}
+
+/// Takes what was appended to the message since `mark` as a string of its own: its bounds
+/// (1 and the length) go to `slot`, its characters to memory of the statement.
+pub extern "C" fn rt_msg_take(mark: i64, slot: i64) -> i64 {
+    let text: Vec<u8> = k()
+        .msg
+        .split_off(mark as usize)
+        .chars()
+        .map(|c| c as u8)
+        .collect();
+    let at = rt_tmp(text.len() as i64);
+    // SAFETY: `rt_tmp` gave at least `text.len()` bytes, and compiled code a 16 byte slot.
+    unsafe {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), at as *mut u8, text.len());
+        *(slot as *mut [i64; 2]) = [1, text.len() as i64];
+    }
+    at
+}
+
 pub extern "C" fn rt_msg_int(v: i64) -> i64 {
     k().msg.push_str(&v.to_string());
     0
@@ -2100,10 +2135,40 @@ pub const R_POWI: i64 = 10;
 pub const R_POW: i64 = 11;
 /// The functions of `ieee.math_real`, from operation `R_MATH` on.
 pub const R_MATH: i64 = 16;
-pub const MATH: [&str; 20] = [
+pub const MATH: [&str; 28] = [
     "round", "ceil", "floor", "trunc", "sqrt", "cbrt", "exp", "log", "log2", "log10", "sin", "cos",
-    "tan", "arcsin", "arccos", "arctan", "sign", "realmax", "realmin", "fmod",
+    "tan", "arcsin", "arccos", "arctan", "sign", "realmax", "realmin", "fmod", "sinh", "cosh",
+    "tanh", "arcsinh", "arccosh", "arctanh", "arctan2", "logb",
 ];
+
+/// `uniform` of `ieee.math_real`: the next value of its generator, in the open range 0 to 1.
+/// The arithmetic is the one the package gives, so a seed yields the numbers of any simulator.
+pub extern "C" fn rt_uniform(seed1: i64, seed2: i64, x: i64) -> i64 {
+    // SAFETY: compiled code passes the addresses of two integers and a real.
+    let (s1, s2, x) = unsafe {
+        (
+            &mut *(seed1 as *mut i64),
+            &mut *(seed2 as *mut i64),
+            &mut *(x as *mut f64),
+        )
+    };
+    let k = *s1 / 53668;
+    *s1 = 40014 * (*s1 - k * 53668) - k * 12211;
+    if *s1 < 0 {
+        *s1 += 2147483563;
+    }
+    let k = *s2 / 52774;
+    *s2 = 40692 * (*s2 - k * 52774) - k * 3791;
+    if *s2 < 0 {
+        *s2 += 2147483399;
+    }
+    let mut z = *s1 - *s2;
+    if z < 1 {
+        z += 2147483562;
+    }
+    *x = z as f64 * 4.656613e-10;
+    0
+}
 
 /// One operation on reals: 0 adds, the `R_*` constants name the others.
 /// Comparisons give 0 or 1, `R_TO_INT` an integer, `R_FROM_INT` takes one.
@@ -2151,6 +2216,15 @@ pub extern "C" fn rt_real(op: i64, a: i64, b: i64) -> i64 {
                         0.0
                     }
                 }
+                "sinh" => x.sinh(),
+                "cosh" => x.cosh(),
+                "tanh" => x.tanh(),
+                "arcsinh" => x.asinh(),
+                "arccosh" => x.acosh(),
+                "arctanh" => x.atanh(),
+                // `arctan(y, x)` and `log(x, base)`.
+                "arctan2" => x.atan2(y),
+                "logb" => x.ln() / y.ln(),
                 "realmax" => x.max(y),
                 "realmin" => x.min(y),
                 // The sign of the result is the sign of the divisor, as for `mod`.

@@ -2296,6 +2296,8 @@ fn new_signal(
             off: 0,
             len,
             kind: Kind::Logic,
+            left,
+            down: left >= right,
         });
     }
     Sig {
@@ -2578,6 +2580,8 @@ pub(super) fn instance(
                     off: c.off as usize,
                     len: c.w as usize,
                     kind: Kind::Logic,
+                    left: range.0,
+                    down: range.0 >= range.1,
                 });
                 Sig {
                     left: range.0,

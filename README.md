@@ -224,7 +224,7 @@ the design.
   `rising_edge`, `falling_edge`), `numeric_std` (`+ - * / rem mod`,
   comparisons, `to_integer`, `to_unsigned`, `to_signed`, `resize`,
   `shift_left`, `shift_right`, `rotate_left`, `rotate_right`), `math_real`
-  (`round`, `ceil`, `floor`, `sqrt`, `log2`, `sin`, ...), conversions between
+  (all of it, `uniform` with the arithmetic of the package), conversions between
   `bit` and `std_ulogic`, constants in packages.
 - `std.textio`: text files (`file_open`, `file_close`, `endfile`, `readline`,
   `writeline`, also to `output`), `write`, `hwrite`, `read`, `hread` for
@@ -237,7 +237,8 @@ the design.
   (`word(i*8+7 downto i*8)`).
 - Aggregates, slices, indexing (checked at run time), concatenation, bit
   string literals, `'event`, `'range`, `'length`, `'left`, `'right`, `'high`,
-  `'low`, `'image`, `to_string`, `to_hstring`.
+  `'low`, `'image`, `to_string`, `to_hstring` (their results are strings like any
+  other: compared, sliced, passed on, kept in a constant or given to a generic).
 
 The files in `tests/` exercise all of it. Their
 transcripts are identical to GHDL 4.1's (same messages at the same simulation times); `cargo test` checks
@@ -360,8 +361,9 @@ nothing is silently ignored. The main gaps, in the order planned:
    computes. User-defined operators.
 3. Generics, ports and guards of a `block`, configurations, aliases, deferred constants,
    shared variables.
-4. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,
-   `std_logic_arith`, fixed and floating point).
+4. The rest of the IEEE packages (`math_complex`, `numeric_std_unsigned`,
+   `numeric_bit`, `std_logic_arith`, fixed and floating point), logic and
+   shift operators on `bit_vector`, `numeric_std` operands wider than 127 bits.
 5. The rest of Verilog and SystemVerilog (see "Verilog").
 6. The window: waveform files to open later, a tree of scopes.
 

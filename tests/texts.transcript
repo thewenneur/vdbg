@@ -1,0 +1,63 @@
+# vsim -c -do do <tests>/texts.do <tests>
+-- Compiling entity txt
+-- Compiling architecture a
+-- Compiling entity lo
+-- Compiling architecture a
+-- Compiling entity leaf
+-- Compiling architecture a
+-- Compiling entity fw
+-- Compiling architecture a
+-- Compiling package pk
+-- Compiling package body pk
+-- Compiling entity leaf2
+-- Compiling architecture a
+-- Compiling entity fv
+-- Compiling architecture a
+-- Compiling entity mr
+-- Compiling architecture a
+-- Compiling entity pcl
+-- Compiling architecture a
+-- Compiling entity pc
+-- Compiling architecture a
+# Loading txt
+# ** Note: (1,-3,12) 9
+#    Time: 2 ns  Iteration: 0  Process: /txt/line__32 File: <tests>/texts.vhd(40)
+# ** Note: 42|2 ns
+#    Time: 2 ns  Iteration: 0  Process: /txt/line__32 File: <tests>/texts.vhd(41)
+# ** Note: 2 5
+#    Time: 2 ns  Iteration: 0  Process: /txt/line__32 File: <tests>/texts.vhd(42)
+# ** Note: 42......12344
+#    Time: 2 ns  Iteration: 0  Process: /txt/line__32 File: <tests>/texts.vhd(44)
+# ** Note: equal true 421010
+#    Time: 2 ns  Iteration: 0  Process: /txt/line__32 File: <tests>/texts.vhd(46)
+# Loading lo
+# ** Note: 1414 1414 1313 1111 1212
+#    Time: 1 ns  Iteration: 0  Process: /lo/line__71 File: <tests>/texts.vhd(75)
+# ** Note: 3533 1414 4542 4774 0708 0203
+#    Time: 1 ns  Iteration: 0  Process: /lo/line__71 File: <tests>/texts.vhd(76)
+# Loading fw
+# ** Note: (1,0,15)1 9 9
+#    Time: 0 ns  Iteration: 0  Process: /fw/i/g/i/line__89 File: <tests>/texts.vhd(91)
+# ** Note: (1,0,15) 8 8
+#    Time: 0 ns  Iteration: 0  Process: /fw/i/line__89 File: <tests>/texts.vhd(91)
+# Loading fv
+# ** Note: (1,0,15) 32
+#    Time: 0 ns  Iteration: 0  Process: /fv/i/line__148 File: <tests>/texts.vhd(150)
+# Loading mr
+# ** Note: 480168 140631552 934737
+#    Time: 0 ns  Iteration: 0  Process: /mr/line__178 File: <tests>/texts.vhd(186)
+# ** Note: 2033573848 1683339048 163091
+#    Time: 0 ns  Iteration: 0  Process: /mr/line__178 File: <tests>/texts.vhd(186)
+# ** Note: 1124268239 154563313 451554
+#    Time: 0 ns  Iteration: 0  Process: /mr/line__178 File: <tests>/texts.vhd(186)
+# ** Note: 983637622 1658940324 685538
+#    Time: 0 ns  Iteration: 0  Process: /mr/line__178 File: <tests>/texts.vhd(186)
+# ** Note: 197064044 1606500042 343680
+#    Time: 0 ns  Iteration: 0  Process: /mr/line__178 File: <tests>/texts.vhd(186)
+# ** Note: 521095 1127626 462117 481212 962424 549306
+#    Time: 0 ns  Iteration: 0  Process: /mr/line__178 File: <tests>/texts.vhd(188)
+# ** Note: 2677945 3000000 3141593 1500000 500000 1414214 -1000000 3000000 3321928
+#    Time: 0 ns  Iteration: 0  Process: /mr/line__178 File: <tests>/texts.vhd(190)
+# Loading pc
+# ** Note: '1''0'
+#    Time: 1 ns  Iteration: 0  Process: /pc/line__209 File: <tests>/texts.vhd(213)

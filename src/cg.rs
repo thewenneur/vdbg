@@ -295,7 +295,6 @@ struct Cx<'a> {
     /// GUARD and the file.
     guard: Option<(SyntaxNode, u32, FileId)>,
     /// While the maps of a binding are read: the generics and ports of its component.
-    stand_in: HashMap<String, DeclId>,
     /// Those given with `-G`: they also replace the value of a generic map.
     forced: HashSet<String>,
     /// For each process compiled for debugging: where it counts the subprogram calls it is in.
@@ -1214,21 +1213,14 @@ impl<'a> Fx<'_, 'a, '_> {
             .cx
             .ref_at
             .get(&(self.cx.file, t.text_range().start().into()));
-        let found = r.map_or(vec![], |r| {
+        r.map_or(vec![], |r| {
             (r.targets.iter())
                 .filter_map(|t| match t {
                     Target::Decl(d) => Some(*d),
                     _ => None,
                 })
                 .collect()
-        });
-        if found.is_empty() {
-            // Stopgap: vfl does not resolve the generics and ports of the component in the
-            // maps of a binding written in a configuration unit; remove with its fix.
-            let named = self.cx.stand_in.get(&*identifier_key(t.text()));
-            return named.into_iter().copied().collect();
-        }
-        found
+        })
     }
 
     /// The declaration a name refers to.
@@ -5710,7 +5702,6 @@ impl<'a> Fx<'_, 'a, '_> {
     fn block(&mut self, n: &SyntaxNode, maps: Option<[HashMap<String, Obj>; 2]>) -> R<()> {
         if let Some(maps) = maps {
             self.interface(n, self.cx.file, &maps)?;
-            self.cx.stand_in.clear();
             // A port left open is a signal of the block.
             for decl in (child(n, K::PORT_CLAUSE).iter())
                 .flat_map(|c| c.descendants())
@@ -6024,7 +6015,6 @@ impl<'a> Fx<'_, 'a, '_> {
                 self.interface(&component, cfile, &given)?;
                 let mut maps = self.in_file(file, |fx| fx.associate(&ind, &entity, efile, name));
                 self.cx.scope = saved;
-                self.cx.stand_in.clear();
                 // An aspect that the binding leaves out: each formal takes the one of the
                 // same name.
                 if let Ok(maps) = &mut maps {
@@ -6233,7 +6223,6 @@ impl<'a> Fx<'_, 'a, '_> {
                         _ => continue,
                     };
                     fx.cx.scope.insert(d, obj);
-                    fx.cx.stand_in.insert(key.to_string(), d);
                 }
             }
             Ok(())
@@ -7482,7 +7471,6 @@ pub fn build(
         next_config: None,
         implied: vec![],
         guard: None,
-        stand_in: HashMap::new(),
         forced: HashSet::new(),
         depths: HashMap::new(),
         vl: vl::State::default(),

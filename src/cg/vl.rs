@@ -1682,49 +1682,15 @@ impl Fx<'_, '_, '_> {
     }
 }
 
-/// The text of a file with the files it includes in place of each `` `include ``.
-/// shortcut: an `` `include `` is one at the start of a line, even in a comment or where an
-/// `` `ifdef `` is off; lex the file to find them when that bites.
-fn splice(
-    path: &std::path::Path,
-    dirs: &[std::path::PathBuf],
-    depth: u32,
-    text: &mut String,
-    lines: &mut Lines,
-) -> R<()> {
-    let source = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
-    let name: Rc<str> = path.display().to_string().into();
-    for (i, line) in source.lines().enumerate() {
-        let quoted = line.trim_start().strip_prefix("`include");
-        let file = quoted
-            .and_then(|r| r.trim_start().strip_prefix('"'))
-            .and_then(|r| r.split_once('"'))
-            .and_then(|(file, _)| {
-                // Next to the including file first, then in the directories of +incdir+.
-                let here = path.parent().map(|d| d.to_path_buf());
-                let places = here.into_iter().chain(dirs.iter().cloned());
-                places.map(|d| d.join(file)).find(|p| p.is_file())
-            });
-        match file {
-            Some(file) if depth < 16 => splice(&file, dirs, depth + 1, text, lines)?,
-            _ => {
-                text.push_str(line);
-                text.push('\n');
-                lines.push((name.clone(), i as u32 + 1));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Parses a file as it is simulated: `options` are the `+incdir+` and `+define+` of `vlog`.
-/// Gives the tree with its macros expanded, or the errors.
+/// Gives the tree with its macros expanded and its included files in place, or the errors.
 pub(super) fn read(
     path: &std::path::Path,
     options: &[String],
 ) -> Result<(VNode, Rc<Lines>), Vec<String>> {
     let (mut dirs, mut defines) = (vec![], vec![]);
+    // An included file is looked for next to the file first.
+    dirs.extend(path.parent().map(|d| d.to_path_buf()));
     for o in options {
         if let Some(d) = o.strip_prefix("+incdir+") {
             dirs.extend(d.split('+').map(std::path::PathBuf::from));
@@ -1732,31 +1698,34 @@ pub(super) fn read(
             defines.extend(d.split('+').map(String::from));
         }
     }
-    let (mut text, mut lines) = (String::new(), vec![]);
-    splice(path, &dirs, 0, &mut text, &mut lines).map_err(|e| vec![e])?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| vec![format!("cannot read `{}`: {e}", path.display())])?;
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("v");
     let standard =
         vfl_verilog_syntax::default_standard_for_extension(extension).unwrap_or_default();
-    // What is still an `include here was not found.
-    let missing = |_: &str| None;
-    let parsed = vfl_verilog_syntax::parse_expanded(
+    // Where each included file was found, by the name written after `include.
+    // shortcut: a file included by an included file is looked for in the same places, not
+    // next to the latter.
+    let found = std::cell::RefCell::new(HashMap::<String, Rc<str>>::new());
+    let include = |name: &str| {
+        let file = dirs.iter().map(|d| d.join(name)).find(|p| p.is_file())?;
+        let text = std::fs::read_to_string(&file).ok()?;
+        let file = file.display().to_string().into();
+        found.borrow_mut().insert(name.to_string(), file);
+        Some(text)
+    };
+    let parsed = vfl_verilog_syntax::parse_compiled(
         &text,
         &vfl_verilog_syntax::Options {
             standard,
             defines: &defines,
-            include: Some(&missing),
+            include: Some(&include),
             predefined: None,
         },
     );
-    // Each line of the file is one line of the expanded text.
-    let seen = parsed.expanded().map_or(text.as_str(), |e| e.text());
-    let at = |offset: usize| {
-        let line = seen[..offset.min(seen.len())].matches('\n').count();
-        match lines.get(line) {
-            Some((file, line)) => format!("{file}({line})"),
-            None => format!("{}({})", path.display(), line + 1),
-        }
-    };
+    let line_of = |offset: usize| text[..offset.min(text.len())].matches('\n').count() as u32 + 1;
+    // vfl reports an error at the place of the file, and names the included file it is in.
+    let at = |offset: usize| format!("{}({})", path.display(), line_of(offset));
     let mut errors: Vec<String> = (parsed.errors().iter())
         .map(|e| format!("{}: {}", at(e.range.start().into()), e.message))
         .collect();
@@ -1766,10 +1735,31 @@ pub(super) fn read(
             at(r.start().into())
         )
     }));
-    match errors.is_empty() {
-        true => Ok((parsed.expanded_syntax(), Rc::new(lines))),
-        false => Err(errors),
+    if !errors.is_empty() {
+        return Err(errors);
     }
+    // The file and the line of each line of the expanded code: that of its first token.
+    let mut lines = vec![];
+    let (main, found) = (Rc::<str>::from(path.display().to_string()), found.borrow());
+    let mut start = 0;
+    for line in parsed
+        .expanded()
+        .map_or("", |e| e.text())
+        .split_inclusive('\n')
+    {
+        let expanded = parsed.expanded().expect("it has text");
+        let first = start + (line.len() - line.trim_start().len()).min(line.len() - 1);
+        let at = vfl_verilog_syntax::TextSize::from(first as u32);
+        lines.push(match expanded.included(at) {
+            Some((name, line)) => (found.get(name).unwrap_or(&main).clone(), line + 1),
+            None => {
+                let range = vfl_verilog_syntax::TextRange::at(at, 1.into());
+                (main.clone(), line_of(expanded.range(range).start().into()))
+            }
+        });
+        start += line.len();
+    }
+    Ok((parsed.expanded_syntax(), Rc::new(lines)))
 }
 
 /// The names of the modules of a file.

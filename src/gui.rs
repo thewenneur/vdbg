@@ -158,7 +158,12 @@ enum Tab {
     Shell,
     Script,
     Source,
+    List,
 }
+
+/// What the List tab shows: for what it was made, then a line for each time one of the
+/// signals changes, with the values of all of them.
+type Listing = ((u64, usize, Vec<String>, u64), Vec<(u64, Vec<String>)>);
 
 struct App {
     shared: Arc<Mutex<Shared>>,
@@ -195,6 +200,10 @@ struct App {
     dividers: Vec<String>,
     /// The dividers whose signals, down to the next divider, are folded away.
     folded: HashSet<usize>,
+    /// The List tab: the time it starts from, how many lines it has, and what it shows.
+    list_from: u64,
+    list_lines: usize,
+    listing: Option<Listing>,
     /// The vectors whose bits have rows of their own under them.
     expanded: HashSet<usize>,
     /// The row that is being dragged to another place.
@@ -921,13 +930,100 @@ impl App {
         self.rows.extend(add);
     }
 
+    /// The List tab: the signals of the wave view as a table, a line for each time one of
+    /// them changes. It holds a few hundred lines from a time on, whatever the length of
+    /// the run: each line costs a look into the store for each signal.
+    fn list(&mut self, ui: &mut egui::Ui) {
+        let Some(store) = self.store.clone() else {
+            ui.label("No design yet.");
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.label(format!("From {}", time_text(self.list_from)));
+            if ui.button("From the start").clicked() {
+                self.list_from = 0;
+            }
+            if ui.button("From the cursor").clicked() {
+                self.list_from = self.cursor;
+            }
+            if ui.button("More lines").clicked() {
+                self.list_lines += 200;
+            }
+            ui.label("A click on a line moves the cursor there.");
+        });
+        let sigs: Vec<usize> = (self.rows.iter().copied().filter(|v| *v < DIVIDER)).collect();
+        if sigs.is_empty() {
+            ui.label("No signal yet: the List shows those of the wave view.");
+            return;
+        }
+        let key = (self.list_from, self.list_lines, self.row_paths(), self.now);
+        if self
+            .listing
+            .as_ref()
+            .is_none_or(|(made_for, _)| *made_for != key)
+        {
+            let radix = |v: &usize| self.radix.get(v).or(self.all.as_ref());
+            let values = |time: u64| -> Vec<String> {
+                let value = |v: &usize| {
+                    let value = store.at(*v, time);
+                    value.map_or(String::new(), |value| {
+                        shown(&store, *v, &value, radix(v).map(String::as_str))
+                    })
+                };
+                sigs.iter().map(value).collect()
+            };
+            let mut lines = vec![(self.list_from, values(self.list_from))];
+            while lines.len() < self.list_lines {
+                let time = lines[lines.len() - 1].0;
+                let next = sigs.iter().filter_map(|v| store.edge(*v, time, true)).min();
+                let Some(next) = next else { break };
+                lines.push((next, values(next)));
+            }
+            self.listing = Some((key, lines));
+        }
+        let Some((_, lines)) = &self.listing else {
+            return;
+        };
+        let mut clicked = None;
+        egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+            egui::Grid::new("list").striped(true).show(ui, |ui| {
+                ui.strong("Time");
+                for v in &sigs {
+                    ui.strong(&store.sigs[*v].name);
+                }
+                ui.end_row();
+                for (time, values) in lines {
+                    let at = egui::Label::new(egui::RichText::new(time_text(*time)).monospace());
+                    if ui.add(at.sense(egui::Sense::click())).clicked() {
+                        clicked = Some(*time);
+                    }
+                    for value in values {
+                        ui.monospace(value);
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        if let Some(time) = clicked {
+            self.cursor = time;
+            let width = self.traces.unwrap_or(600.0) as f64 * self.scale;
+            if (time as f64) < self.start || time as f64 > self.start + width {
+                self.start = (time as f64 - width / 2.0).max(0.0);
+            }
+        }
+    }
+
     fn shell(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Shell, "Tcl shell");
             ui.selectable_value(&mut self.tab, Tab::Script, "Script");
             ui.selectable_value(&mut self.tab, Tab::Source, "Source");
+            ui.selectable_value(&mut self.tab, Tab::List, "List");
         });
         ui.separator();
+        if self.tab == Tab::List {
+            return self.list(ui);
+        }
         if self.tab == Tab::Source {
             return self.source_view(ui);
         }
@@ -1280,8 +1376,21 @@ impl App {
                     && let Some(from) = self.drag.take()
                     && let Some(to) = drop.filter(|to| *to != from)
                 {
-                    let row = self.rows.remove(from);
-                    self.rows.insert(to, row);
+                    // A selected row takes the other selected ones with it, in their order.
+                    let (row, target) = (self.rows[from], self.rows[to]);
+                    let moving = match self.selection.contains(&row) {
+                        true => (self.rows.iter().copied())
+                            .filter(|v| self.selection.contains(v))
+                            .collect(),
+                        false => vec![row],
+                    };
+                    if !moving.contains(&target) {
+                        self.rows.retain(|v| !moving.contains(v));
+                        let at = self.rows.iter().position(|v| *v == target).unwrap_or(0);
+                        // Dragged down, they land after the row under the pointer.
+                        let at = at + usize::from(from < to);
+                        self.rows.splice(at..at, moving);
+                    }
                 }
                 if self.rows.is_empty() {
                     ui.label("No signal yet: double click one in Objects, or `add wave <signal>`.");
@@ -1562,6 +1671,9 @@ pub fn run(
             rows: vec![],
             dividers: vec![],
             folded: HashSet::new(),
+            list_from: 0,
+            list_lines: 200,
+            listing: None,
             expanded: HashSet::new(),
             drag: None,
             wanted: vec![],

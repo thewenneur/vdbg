@@ -803,7 +803,11 @@ impl Session {
             // Every signal is recorded: none is missing when it turns out to matter.
             let waves = std::env::temp_dir().join(format!("vdbg-{}.waves", std::process::id()));
             match design.k.log(&waves) {
-                Ok(store) => rt::note(rt::Note::Loaded(store, design.k.sources())),
+                Ok(store) => {
+                    rt::note(rt::Note::Loaded(store, design.k.sources()));
+                    let names = design.k.arrays.iter().map(|a| a.name.clone());
+                    rt::note(rt::Note::Memories(names.collect()));
+                }
                 Err(e) => out!("# ** Warning: no waveforms: {e}"),
             }
         }
@@ -947,6 +951,7 @@ impl tcl::Host for Session {
                             let k = &self.design.as_ref().unwrap().k;
                             let (process, at) = k.whereabouts(loc);
                             rt::note(rt::Note::Break(at.to_string()));
+                            rt::note(rt::Note::Stopped(k.stack(), k.locals_now()));
                             let (file, line) = at.rsplit_once('(').unwrap_or((at, ""));
                             let line = line.trim_end_matches(')');
                             say(&format!("Break in Process {process} at {file} line {line}"));
@@ -1455,6 +1460,74 @@ impl tcl::Host for Session {
             // `write list <file>`: the List of the window, from the start, as text.
             ("write", ["list", .., file]) => window(format!("list {file}")),
             ("onerror", [handler]) => self.on_error = handler.to_string(),
+            // `mem list`: the memories of the design.
+            ("mem", ["list", ..]) => {
+                let Some(design) = &self.design else {
+                    return no_design();
+                };
+                let names: Vec<&str> = design.k.arrays.iter().map(|a| a.name.as_str()).collect();
+                return Some(Ok(names.join("\n")));
+            }
+            // `mem display [-startaddress <i>] [-endaddress <i>] [-format <radix>] <memory>`:
+            // its elements, eight on a line after the index of the first.
+            ("mem", ["display", options @ ..]) => {
+                let Some(design) = &mut self.design else {
+                    return no_design();
+                };
+                let (mut from, mut to, mut radix, mut name) = (None, None, "hex", "");
+                let mut words = options.iter().copied();
+                while let Some(word) = words.next() {
+                    let mut index = || words.next().and_then(|w| w.parse::<i64>().ok());
+                    match word {
+                        "-startaddress" => from = index(),
+                        "-endaddress" => to = index(),
+                        "-format" | "-dataradix" => radix = words.next().unwrap_or("hex"),
+                        "-addressradix" | "-wordsperline" => _ = words.next(),
+                        _ => name = word,
+                    }
+                }
+                let radix = match radix {
+                    r if r.starts_with("hex") => "hex",
+                    r if r.starts_with("bin") => "binary",
+                    r if r.starts_with("oct") => "octal",
+                    r => r,
+                };
+                let wanted = name.trim_start_matches('/');
+                let named = |a: &&rt::Array| {
+                    let have = a.name.trim_start_matches('/');
+                    have.eq_ignore_ascii_case(wanted)
+                        || have
+                            .to_ascii_lowercase()
+                            .ends_with(&format!("/{wanted}").to_ascii_lowercase())
+                };
+                let Some(a) = design.k.arrays.iter().find(named).cloned() else {
+                    return fail(format!("mem display: no memory `{name}`"));
+                };
+                // The indexes in the order of the declaration, between the two asked for.
+                let last = a.count as i64 - 1;
+                let (low, high) = if a.down {
+                    (a.left - last, a.left)
+                } else {
+                    (a.left, a.left + last)
+                };
+                let (from, to) = (from.unwrap_or(low).max(low), to.unwrap_or(high).min(high));
+                let indexes: Vec<i64> = match a.down {
+                    true => (from..=to).rev().collect(),
+                    false => (from..=to).collect(),
+                };
+                let cell = |i: &i64| {
+                    let value = design.k.examine_array(&format!("{}({i})", a.name), radix);
+                    [i.to_string(), value.unwrap_or_default()]
+                };
+                let cells: Vec<[String; 2]> = indexes.iter().map(cell).collect();
+                let line = |row: &[[String; 2]]| {
+                    let values: Vec<&str> = row.iter().map(|c| c[1].as_str()).collect();
+                    format!("{}: {}", row[0][0], values.join(" "))
+                };
+                let text: Vec<String> = cells.chunks(8).map(line).collect();
+                rt::note(rt::Note::Memory(a.name.clone(), cells));
+                return Some(Ok(text.join("\n")));
+            }
             ("quietly", [_, ..]) => {
                 // The command loop turns it back on after this command.
                 tcl.echo = false;

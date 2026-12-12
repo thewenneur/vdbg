@@ -187,6 +187,8 @@ enum Tab {
     List,
     Fsm,
     Library,
+    Locals,
+    Memory,
 }
 
 /// What the FSM tab shows of an enumeration signal: for which signal and time it was
@@ -201,6 +203,19 @@ struct App {
     shared: Arc<Mutex<Shared>>,
     /// The design units of the libraries, once the Library tab asked for them.
     units: Option<Vec<[String; 3]>>,
+    /// Where the run is stopped: the calls, and the variables with their values.
+    stack: Vec<String>,
+    locals: Vec<[String; 2]>,
+    /// The memories of the design, the one shown, from which index and in which radix.
+    memories: Vec<String>,
+    chosen: Option<String>,
+    mem_from: String,
+    mem_radix: &'static str,
+    /// The elements read, each with its index.
+    cells: Vec<[String; 2]>,
+    /// They must be read again; the reading is going on.
+    mem_stale: bool,
+    mem_wait: bool,
     /// A compilation changed the libraries since the list was read.
     stale: bool,
     commands: mpsc::Sender<String>,
@@ -305,6 +320,8 @@ fn cell(ui: &mut egui::Ui, width: f32, widget: impl egui::Widget) -> egui::Respo
 }
 
 const ROW: f32 = 20.0;
+/// How many elements of a memory the Memory tab shows.
+const MEMORY: i64 = 256;
 
 /// Where a value of a curve is drawn between the lowest and the highest of the view.
 fn level(value: f64, (low, high): (f64, f64), (top, bottom): (f32, f32)) -> f32 {
@@ -329,6 +346,7 @@ impl App {
             .extend(command.lines().map(|l| format!("VSIM> {l}")));
         // Where the run stopped holds until the next command.
         (self.busy, self.stopped) = (true, None);
+        (self.stack, self.locals) = (vec![], vec![]);
         let _ = self.commands.send(format!("{command}\n"));
     }
 
@@ -343,6 +361,16 @@ impl App {
                 Note::Line(line) => self.lines.push(line),
                 Note::Wave(name) => self.wanted.push(name),
                 Note::Units(units) => self.units = Some(units),
+                Note::Stopped(stack, locals) => (self.stack, self.locals) = (stack, locals),
+                Note::Memories(names) => {
+                    self.chosen = names.first().cloned();
+                    (self.memories, self.cells, self.mem_stale) = (names, vec![], true);
+                }
+                Note::Memory(name, cells) => {
+                    if self.chosen.as_ref() == Some(&name) {
+                        self.cells = cells;
+                    }
+                }
                 Note::Break(at) => {
                     if let Some((file, line)) = at.rsplit_once('(') {
                         self.open(file);
@@ -393,6 +421,10 @@ impl App {
                 }
                 Note::Idle(now) => {
                     (self.busy, self.now) = (false, now);
+                    // The memory may have changed, unless this ends the reading of it.
+                    if !std::mem::take(&mut self.mem_wait) {
+                        self.mem_stale = true;
+                    }
                     // Opened without a design: the first thing to do is to pick one.
                     if self.store.is_none() && self.units.is_none() && self.lines.is_empty() {
                         self.tab = Tab::Library;
@@ -1339,6 +1371,96 @@ impl App {
         }
     }
 
+    /// The Locals tab: where the run is stopped, and the variables of that process.
+    fn locals(&mut self, ui: &mut egui::Ui) {
+        if self.stack.is_empty() {
+            ui.weak("Shown while the run is stopped at a breakpoint or after a step.");
+            return;
+        }
+        let mut go = None;
+        // Side by side: both are short, and are read together.
+        ui.columns(2, |sides| {
+            let calls = egui::ScrollArea::vertical().id_salt("calls");
+            calls.auto_shrink(false).show(&mut sides[0], |ui| {
+                ui.strong("Call stack");
+                for (i, call) in self.stack.iter().enumerate() {
+                    // `name at file(line)`: a click shows the line.
+                    if ui.selectable_label(false, format!("{i}: {call}")).clicked() {
+                        go = call.rsplit_once(" at ").map(|(_, at)| at.to_string());
+                    }
+                }
+            });
+            let variables = egui::ScrollArea::vertical().id_salt("variables");
+            variables.auto_shrink(false).show(&mut sides[1], |ui| {
+                ui.strong("Variables");
+                if self.locals.is_empty() {
+                    ui.weak("This process has no variable.");
+                }
+                egui::Grid::new("locals").striped(true).show(ui, |ui| {
+                    for [name, value] in &self.locals {
+                        ui.label(name);
+                        ui.monospace(value);
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+        if let Some((file, line)) = go.as_deref().and_then(|at| at.rsplit_once('(')) {
+            self.open(file);
+            self.jump = line.trim_end_matches(')').parse().ok();
+            self.tab = Tab::Source;
+        }
+    }
+
+    /// The Memory tab: the elements of a memory, `MEMORY` of them from an index.
+    fn memory(&mut self, ui: &mut egui::Ui) {
+        if self.memories.is_empty() {
+            ui.weak("This design has no memory (an array too large to show as signals).");
+            return;
+        }
+        ui.horizontal(|ui| {
+            let before = (self.chosen.clone(), self.mem_from.clone(), self.mem_radix);
+            let shown = self.chosen.clone().unwrap_or_default();
+            egui::ComboBox::from_id_salt("memory")
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    for name in &self.memories {
+                        ui.selectable_value(&mut self.chosen, Some(name.clone()), name);
+                    }
+                });
+            ui.label("from index");
+            ui.add(egui::TextEdit::singleline(&mut self.mem_from).desired_width(80.0));
+            for radix in ["hex", "binary", "decimal", "unsigned"] {
+                ui.selectable_value(&mut self.mem_radix, radix, radix);
+            }
+            self.mem_stale |=
+                before != (self.chosen.clone(), self.mem_from.clone(), self.mem_radix);
+        });
+        if let (true, false, Some(name)) = (self.mem_stale, self.busy, &self.chosen) {
+            // An index that is not a number yet: from the first element.
+            let from = self.mem_from.trim().parse::<i64>().ok();
+            let range = from.map_or(String::new(), |from| {
+                format!("-startaddress {from} -endaddress {} ", from + MEMORY - 1)
+            });
+            let radix = self.mem_radix;
+            let command = format!("quietly mem display {range}-format {radix} {{{name}}}\n");
+            (self.mem_stale, self.mem_wait, self.busy) = (false, true, true);
+            let _ = self.commands.send(command);
+        }
+        egui::ScrollArea::both()
+            .id_salt("cells")
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                egui::Grid::new("memory").striped(true).show(ui, |ui| {
+                    for row in self.cells.chunks(8).take(MEMORY as usize / 8) {
+                        ui.weak(&row[0][0]);
+                        row.iter().for_each(|cell| _ = ui.monospace(&cell[1]));
+                        ui.end_row();
+                    }
+                });
+            });
+    }
+
     /// The Library tab: the design units of each library; a double click on an entity or
     /// a module simulates it.
     fn library(&mut self, ui: &mut egui::Ui) {
@@ -1397,6 +1519,8 @@ impl App {
             ui.selectable_value(&mut self.tab, Tab::List, "List");
             ui.selectable_value(&mut self.tab, Tab::Fsm, "FSM");
             ui.selectable_value(&mut self.tab, Tab::Library, "Library");
+            ui.selectable_value(&mut self.tab, Tab::Locals, "Locals");
+            ui.selectable_value(&mut self.tab, Tab::Memory, "Memory");
         });
         ui.separator();
         if self.tab == Tab::List {
@@ -1407,6 +1531,12 @@ impl App {
         }
         if self.tab == Tab::Library {
             return self.library(ui);
+        }
+        if self.tab == Tab::Locals {
+            return self.locals(ui);
+        }
+        if self.tab == Tab::Memory {
+            return self.memory(ui);
         }
         if self.tab == Tab::Source {
             return self.source_view(ui);
@@ -2183,6 +2313,15 @@ pub fn run(
             visits: None,
             units: None,
             stale: false,
+            stack: vec![],
+            locals: vec![],
+            memories: vec![],
+            chosen: None,
+            mem_from: String::new(),
+            mem_radix: "hex",
+            cells: vec![],
+            mem_stale: false,
+            mem_wait: false,
             reference: None,
             differ: HashMap::new(),
             find: String::new(),

@@ -23,6 +23,8 @@ bp locals.vhd 39
 run -continue
 examine count /loc/main/p.hi flag
 examine /loc/ram(5) -hex ram(127) /loc/ram(0)
+mem list
+mem display -startaddress 4 -endaddress 6 -format hex ram
 vsim -c locals_v
 run -all
 examine -hex /locals_v/mem {mem[2]} /locals_v/up up(3) {up[1]}

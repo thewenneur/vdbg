@@ -287,6 +287,13 @@ the design.
   string literals, `'event`, `'range`, `'length`, `'left`, `'right`, `'high`,
   `'low`, `'image`, `to_string`, `to_hstring` (their results are strings like any
   other: compared, sliced, passed on, kept in a constant or given to a generic).
+- Aliases of objects and types, deferred constants. The attributes of types (`'succ`,
+  `'pred`, `'leftof`, `'rightof`, `'value`, `'ascending`, `'pos`, `'val`), of names
+  (`'simple_name`, `'path_name`, `'instance_name`) and of signals (`'last_value`,
+  `'last_event`, `'last_active`, `'active`, `'stable`, `'quiet`, `'driving_value`, and
+  the signals `'delayed` and `'transaction`). `to_01`, `to_x01`, `to_x01z`, `to_ux01`,
+  `is_x`, `std_match`, `find_leftmost`, `find_rightmost`, `to_bstring`, `to_ostring`,
+  `to_string(real, digits)`, `to_string(time, unit)`.
 
 The files in `tests/` exercise all of it. Their
 transcripts are identical to GHDL 4.1's (same messages at the same simulation times); `cargo test` checks
@@ -406,8 +413,9 @@ nothing is silently ignored. The main gaps, in the order planned:
 2. In a subprogram that calls itself to a depth that only the running code
    decides: a `wait`, signal parameters, parameters of a size that the code
    computes. User-defined operators.
-3. Generics, ports and guards of a `block`, configurations, aliases, deferred constants,
-   shared variables.
+3. Generics, ports and guards of a `block`, configurations, shared variables, protected
+   and access types, arrays of several dimensions. `'stable` and `'quiet` are values, not
+   signals: a process cannot wait on them.
 4. The rest of the IEEE packages (`math_complex`, `numeric_std_unsigned`,
    `numeric_bit`, `std_logic_arith`, fixed and floating point).
 5. The rest of Verilog and SystemVerilog (see "Verilog").

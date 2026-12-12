@@ -101,6 +101,24 @@ pub struct Net {
     /// drives, by their start, and the longest of these spans.
     cover: Vec<(usize, usize, u32)>,
     widest: usize,
+    /// The parts whose history is kept.
+    tracks: Vec<u32>,
+}
+
+/// A part of a net whose history is kept, for the attributes of a signal: 'last_value,
+/// 'last_event, 'stable, 'active, 'quiet, and the signals 'delayed and 'transaction.
+pub struct Track {
+    net: u32,
+    off: usize,
+    len: usize,
+    last_value: Vec<u8>,
+    /// The time and the cycle of the last event, and of the last transaction.
+    event: (u64, u64),
+    active: (u64, u64),
+    /// S'delayed(t): the driver that gives the value of this part, `t` later.
+    follow: Option<(u32, u64)>,
+    /// S'transaction: the driver of a bit that each transaction inverts.
+    toggle: Option<u32>,
 }
 
 pub struct Driver {
@@ -186,6 +204,7 @@ pub struct Kernel {
     pub waits: Vec<Wait>,
     /// Functions that compute initial values, run once before the processes.
     pub inits: Vec<usize>,
+    tracks: Vec<Track>,
     pub enums: Vec<Vec<String>>,
     pub locs: Vec<String>,
     /// Transactions for the next delta cycle: driver, offset, length. The bytes are in the driver's `next`.
@@ -490,8 +509,86 @@ impl Kernel {
             stale: (0, 0),
             cover: vec![],
             widest: 0,
+            tracks: vec![],
         });
         self.nets.len() as u32 - 1
+    }
+
+    /// Keeps the history of `len` bytes of a net. `delay`: also makes the net of
+    /// S'delayed(delay); `toggle`: that of S'transaction. Returns the track and that net.
+    pub fn track(
+        &mut self,
+        net: u32,
+        off: usize,
+        len: usize,
+        delay: Option<u64>,
+        toggle: bool,
+    ) -> (u32, u32) {
+        let mut made = NONE;
+        let mut driver = None;
+        if delay.is_some() || toggle {
+            made = self.add_net(if toggle { 1 } else { len }, false);
+            let d = self.add_driver(made);
+            self.drive(d, 0, self.nets[made as usize].len);
+            driver = Some(d);
+        }
+        self.tracks.push(Track {
+            net,
+            off,
+            len,
+            last_value: vec![0; len],
+            event: (u64::MAX, u64::MAX),
+            active: (u64::MAX, u64::MAX),
+            follow: driver.zip(delay),
+            toggle: driver.filter(|_| toggle),
+        });
+        let track = self.tracks.len() as u32 - 1;
+        self.nets[net as usize].tracks.push(track);
+        (track, made)
+    }
+
+    /// A transaction on some of the bytes `lo..hi` of a net, and an event if `changed`.
+    fn tracked(&mut self, i: usize, lo: usize, hi: usize, stamp: u64, changed: bool) {
+        let (cur, prev) = self.net_bytes(i);
+        for t in self.nets[i].tracks.clone() {
+            let track = &mut self.tracks[t as usize];
+            let r = track.off..track.off + track.len;
+            if r.start >= hi || lo >= r.end {
+                continue;
+            }
+            if !changed {
+                track.active = (self.now, stamp);
+                if let Some(d) = track.toggle {
+                    // S'transaction changes in the cycle of the transaction itself.
+                    let drv = &mut self.drivers[d as usize];
+                    drv.val[0] = 1 - drv.val[0];
+                    let made = drv.net as usize;
+                    self.nets[made].touched = (0, 1);
+                    self.settle(made, stamp);
+                }
+            } else if cur[r.clone()] != prev[r.clone()] {
+                track.last_value.copy_from_slice(&prev[r.clone()]);
+                track.event = (self.now, stamp);
+                if let Some((d, delay)) = track.follow {
+                    self.transact(d, 0, &cur[r], delay);
+                }
+            }
+        }
+    }
+
+    /// Schedules a value on a driver, `delay` from now.
+    fn transact(&mut self, drv: u32, off: usize, value: &[u8], delay: u64) {
+        let d = &mut self.drivers[drv as usize];
+        if delay == 0 {
+            let at = off - d.base;
+            d.next[at..at + value.len()].copy_from_slice(value);
+            self.delta_q.push((drv, off as u32, value.len() as u32));
+        } else {
+            let at = self.now + delay;
+            d.pending.push_back((at, off as u32, value.to_vec()));
+            self.seq += 1;
+            self.timed.push(Reverse((at, self.seq, Ev::Drv(drv))));
+        }
     }
 
     pub fn add_driver(&mut self, net: u32) -> u32 {
@@ -707,6 +804,17 @@ impl Kernel {
         for f in self.inits.clone() {
             // SAFETY: `f` is a finalized function of this signature.
             unsafe { std::mem::transmute::<usize, extern "C" fn() -> i64>(f)() };
+        }
+        // Before any event, the last value is the first one, and S'delayed has it too.
+        for t in 0..self.tracks.len() {
+            let track = &self.tracks[t];
+            let (off, len, follow) = (track.off, track.len, track.follow);
+            let value = self.net_bytes(track.net as usize).0[off..off + len].to_vec();
+            if let Some((d, _)) = follow {
+                let made = self.drivers[d as usize].net as usize;
+                self.net_bytes(made).0.copy_from_slice(&value);
+            }
+            self.tracks[t].last_value = value;
         }
         for i in 0..self.nets.len() {
             let (cur, prev) = self.net_bytes(i);
@@ -1357,6 +1465,9 @@ impl Kernel {
                 }
             }
             self.nets[i].dirty = false;
+            if !self.nets[i].tracks.is_empty() {
+                self.tracked(i, lo, hi, stamp, false);
+            }
             if new[..] == cur[lo..hi] {
                 return;
             }
@@ -1367,6 +1478,9 @@ impl Kernel {
             cur[lo..hi].copy_from_slice(&new);
             self.nets[i].stale = (lo, hi);
             self.nets[i].stamp = stamp;
+            if !self.nets[i].tracks.is_empty() {
+                self.tracked(i, lo, hi, stamp, true);
+            }
             self.hit |= self.nets[i].watch;
             self.dump(i, false);
             for &w in &self.nets[i].waits {
@@ -1574,6 +1688,8 @@ pub extern "C" fn rt_assign(drv: i64, off: i64, src: i64, len: i64, delay: i64, 
         && d.pending.is_empty()
         && d.val[r.clone()] == *value
         && d.next[r.clone()] == *value
+        // Unless an attribute of the signal counts its transactions.
+        && k.nets[d.net as usize].tracks.is_empty()
     {
         // The driver already has this value and nothing is on its way: no event can come of it.
         // shortcut: the delta cycle such a transaction would cause alone is skipped, so iteration
@@ -1615,6 +1731,36 @@ pub extern "C" fn rt_wait(wait: i64, timeout: i64) -> i64 {
 pub extern "C" fn rt_timed_out() -> i64 {
     let k = k();
     k.procs[k.cur_proc as usize].timed_out as i64
+}
+
+/// The attributes of a signal that need its history. `what`: 0 the address of 'last_value,
+/// 1 'last_event, 2 'last_active, 3 'active, 4 'stable(t), 5 'quiet(t).
+pub extern "C" fn rt_track(track: i64, what: i64, t: i64) -> i64 {
+    let k = k();
+    let track = &k.tracks[track as usize];
+    let since = |at: u64| match at {
+        u64::MAX => i64::MAX,
+        at => (k.now - at) as i64,
+    };
+    // Nothing happened for `t`; with no `t`, nothing in this cycle.
+    let calm = |(at, cycle): (u64, u64)| match t {
+        0 => cycle != k.cycle,
+        _ => since(at) >= t,
+    };
+    match what {
+        0 => track.last_value.as_ptr() as i64,
+        1 => since(track.event.0),
+        2 => since(track.active.0),
+        3 => (track.active.1 == k.cycle) as i64,
+        4 => calm(track.event) as i64,
+        _ => calm(track.active) as i64,
+    }
+}
+
+/// S'driving_value: the address of the value that a driver has for the byte `off` of its net.
+pub extern "C" fn rt_driving(drv: i64, off: i64) -> i64 {
+    let d = &k().drivers[drv as usize];
+    d.val[off as usize - d.base..].as_ptr() as i64
 }
 
 pub extern "C" fn rt_event(net: i64, off: i64, len: i64) -> i64 {
@@ -1709,7 +1855,114 @@ pub extern "C" fn rt_msg_enum(v: i64, table: i64) -> i64 {
     0
 }
 
-/// A std_ulogic vector, as `to_string` (`hex` 0) or `to_hstring` (1).
+/// `T'value(text)`: an integer (`kind` -1), the bits of a real (-2), a time (-3), or the
+/// position of a literal of the enumeration `kind`.
+pub extern "C" fn rt_value(p: i64, len: i64, kind: i64, loc: i64) -> i64 {
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    let text: String = unsafe { bytes(p, len) }
+        .iter()
+        .map(|b| *b as char)
+        .collect();
+    let text = text.trim();
+    let plain = text.replace('_', "");
+    let value = match kind {
+        -1 => plain.parse::<i64>().ok(),
+        -2 => plain.parse::<f64>().ok().map(|v| v.to_bits() as i64),
+        -3 => plain.split_once(char::is_whitespace).and_then(|(n, unit)| {
+            let fs = match unit.trim().to_lowercase().as_str() {
+                "fs" => 1.0,
+                "ps" => 1e3,
+                "ns" => 1e6,
+                "us" => 1e9,
+                "ms" => 1e12,
+                "sec" => 1e15,
+                "min" => 6e16,
+                "hr" => 3.6e18,
+                _ => return None,
+            };
+            Some((n.parse::<f64>().ok()? * fs).round() as i64)
+        }),
+        _ => (k().enums[kind as usize].iter())
+            .position(|l| match l.starts_with('\'') {
+                true => l == text,
+                false => l.eq_ignore_ascii_case(text),
+            })
+            .map(|at| at as i64),
+    };
+    value.unwrap_or_else(|| {
+        let k = k();
+        let loc = k.locs[loc as usize].clone();
+        k.fatal(&format!(
+            "'value: \"{text}\" is not a value of the type at {loc}"
+        ))
+    })
+}
+
+/// A real with `digits` digits after the point, as `to_string(value, digits)`.
+pub extern "C" fn rt_msg_real_digits(v: i64, digits: i64) -> i64 {
+    if digits <= 0 {
+        return rt_msg_real(v);
+    }
+    let x = f64::from_bits(v as u64);
+    k().msg.push_str(&format!("{x:.0$}", digits as usize));
+    0
+}
+
+/// A time in a unit given in femtoseconds, as `to_string(value, unit)`.
+pub extern "C" fn rt_msg_time_unit(v: i64, unit: i64) -> i64 {
+    let name = match unit {
+        1 => "fs",
+        1_000 => "ps",
+        1_000_000 => "ns",
+        1_000_000_000 => "us",
+        1_000_000_000_000 => "ms",
+        1_000_000_000_000_000 => "sec",
+        60_000_000_000_000_000 => "min",
+        _ => "hr",
+    };
+    k().msg
+        .push_str(&format!("{} {name}", v as f64 / unit.max(1) as f64));
+    0
+}
+
+/// `to_01` of numeric_std: the levels as '0' and '1', or all `xmap` if one is not a level.
+pub extern "C" fn rt_to_01(out: i64, p: i64, len: i64, xmap: i64) -> i64 {
+    // SAFETY: compiled code passes two buffers of `len` bytes.
+    let (out, v) = unsafe { (bytes_mut(out, len), bytes(p, len)) };
+    if v.iter().all(|b| matches!(b, 2 | 3 | 6 | 7)) {
+        out.iter_mut().zip(v).for_each(|(o, b)| *o = 2 + b % 2);
+    } else {
+        out.fill(xmap as u8);
+    }
+    0
+}
+
+/// `is_x`: whether one of the std_ulogic values is 'U', 'X', 'Z', 'W' or '-'.
+pub extern "C" fn rt_is_x(p: i64, len: i64) -> i64 {
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    unsafe { bytes(p, len) }
+        .iter()
+        .any(|b| !matches!(b, 2 | 3 | 6 | 7)) as i64
+}
+
+/// `find_leftmost` and `find_rightmost` of numeric_std: the index of the first element from
+/// that side that matches `y`, -1 if none does.
+pub extern "C" fn rt_find(p: i64, len: i64, y: i64, left: i64, down: i64, rightmost: i64) -> i64 {
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    let v = unsafe { bytes(p, len) };
+    let hit = |b: &u8| MATCH[*b as usize * 9 + y as usize] == 3;
+    let at = match rightmost {
+        0 => v.iter().position(hit),
+        _ => v.iter().rposition(hit),
+    };
+    match (at, down) {
+        (None, _) => -1,
+        (Some(i), 0) => left + i as i64,
+        (Some(i), _) => left - i as i64,
+    }
+}
+
+/// A std_ulogic vector, as `to_string` (`hex` 0), `to_hstring` (1) or `to_ostring` (2).
 pub extern "C" fn rt_msg_vec(p: i64, len: i64, hex: i64) -> i64 {
     // SAFETY: compiled code passes a buffer of `len` bytes.
     let v = unsafe { bytes(p, len) };
@@ -1718,9 +1971,10 @@ pub extern "C" fn rt_msg_vec(p: i64, len: i64, hex: i64) -> i64 {
         k().msg.extend(v.iter().map(bit));
         return 0;
     }
-    let mut padded = vec![2u8; (4 - v.len() % 4) % 4];
+    let per = if hex == 1 { 4 } else { 3 };
+    let mut padded = vec![2u8; (per - v.len() % per) % per];
     padded.extend_from_slice(v);
-    for nibble in padded.chunks(4) {
+    for nibble in padded.chunks(per) {
         let c = match decode(nibble, false) {
             Some(n) => char::from_digit(n as u32, 16).unwrap().to_ascii_uppercase(),
             None => 'X',

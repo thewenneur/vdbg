@@ -255,6 +255,11 @@ struct Cx<'a> {
     scope: HashMap<DeclId, Obj>,
     file: FileId,
     path: String,
+    /// The histories kept for the attributes of signals: by net, offset, bytes, the delay of
+    /// 'delayed and whether it is 'transaction; the track and the net made.
+    tracks: HashMap<TrackKey, (u32, u32)>,
+    /// For 'instance_name: `entity(architecture)` of each instance, by its path.
+    insts: HashMap<String, String>,
     funcs: Vec<(FuncId, u32)>,
     enum_tables: HashMap<DeclId, u32>,
     /// Package constants, computed at their first use.
@@ -274,6 +279,7 @@ struct Cx<'a> {
     depths: HashMap<u32, usize>,
     vl: vl::State,
     boolean: DeclId,
+    bit: DeclId,
     string: DeclId,
     character: DeclId,
 }
@@ -384,6 +390,19 @@ fn after(n: &SyntaxNode, kind: K) -> Option<SyntaxNode> {
         .children_with_tokens()
         .skip_while(move |e| e.kind() != kind);
     it.find_map(|e| e.into_node())
+}
+
+/// A history that the kernel keeps: net, offset, bytes, delay of 'delayed, 'transaction.
+type TrackKey = (u32, u32, u32, Option<u64>, bool);
+
+/// For the functions that give the text of a value, how `rt_msg_vec` writes a vector.
+fn text_radix(name: &str) -> Option<i64> {
+    match name {
+        "to_string" | "to_bstring" | "to_binary_string" => Some(0),
+        "to_hstring" | "to_hex_string" => Some(1),
+        "to_ostring" | "to_octal_string" => Some(2),
+        _ => None,
+    }
 }
 
 fn idents(n: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> + use<> {
@@ -839,6 +858,12 @@ fn instance(
     // The ports that an instantiation in Verilog connects: net, offset and bytes of each wire.
     mut wires: HashMap<String, (u32, u32, u32)>,
 ) -> R<()> {
+    let units = cx.an.units();
+    let design = format!(
+        "{}({})",
+        units[ent as usize].name, units[arch as usize].name
+    );
+    cx.insts.insert(path.clone(), design.to_lowercase());
     let saved = (
         cx.scope.clone(),
         cx.file,
@@ -1355,8 +1380,16 @@ impl<'a> Fx<'_, 'a, '_> {
     /// The type a type mark denotes.
     fn mark(&mut self, d: DeclId) -> R<Ty> {
         let decl = self.cx.decl(d)?;
-        let node = self.decl_node(decl, &[K::TYPE_DECL, K::SUBTYPE_DECL])?;
+        let node = self.decl_node(decl, &[K::TYPE_DECL, K::SUBTYPE_DECL, K::ALIAS_DECL])?;
         self.in_file(decl.file, |fx| {
+            if node.kind() == K::ALIAS_DECL {
+                // `alias t is some_type;`
+                let named = after(&node, K::IS_KW).and_then(|named| fx.target(&named));
+                return match named {
+                    Some((named, _)) => fx.mark(named),
+                    None => fx.err(&node, "this alias names no type"),
+                };
+            }
             if node.kind() == K::SUBTYPE_DECL {
                 let ind = child(&node, K::SUBTYPE_INDICATION)
                     .ok_or("internal: subtype without indication")?;
@@ -1682,7 +1715,79 @@ impl<'a> Fx<'_, 'a, '_> {
 
     // Names.
 
+    /// The history that the kernel keeps of the signal `prefix`, for its attributes: the
+    /// track, and the signal that 'delayed (with its `delay`) or 'transaction (`toggle`) is.
+    fn history(
+        &mut self,
+        prefix: &SyntaxNode,
+        delay: Option<u64>,
+        toggle: bool,
+    ) -> R<(i64, Place)> {
+        let p = self.place(prefix)?;
+        let (Some(net), V::K(off)) = (p.sig, p.noff) else {
+            return self.unsupported(
+                prefix,
+                "this attribute of something that is not a whole signal",
+            );
+        };
+        let key = (net, off as u32, p.ty.size(), delay, toggle);
+        let (track, made) = match self.cx.tracks.get(&key) {
+            Some(found) => *found,
+            None => {
+                let k = &mut self.cx.k;
+                let new = k.track(net, off as usize, p.ty.size() as usize, delay, toggle);
+                self.cx.tracks.insert(key, new);
+                new
+            }
+        };
+        if made == rt::NONE {
+            return Ok((track as i64, p));
+        }
+        let ty = if toggle { Ty::Enum(self.cx.bit) } else { p.ty };
+        let made_at = self.cx.k.nets[made as usize].cur as i64;
+        let place = Place {
+            sig: Some(made),
+            addr: V::K(made_at),
+            noff: V::K(0),
+            fixed: (0, ty.size()),
+            ty,
+            konst: None,
+            frozen: false,
+        };
+        Ok((track as i64, place))
+    }
+
+    /// The signal that `S'delayed(t)` or `S'transaction` is, if `n` is one.
+    fn implicit(&mut self, n: &SyntaxNode) -> R<Option<Place>> {
+        let call = n.kind() == K::CALL_EXPR;
+        let head = match n.children().next() {
+            Some(head) if call => head,
+            _ => n.clone(),
+        };
+        if head.kind() != K::ATTRIBUTE_NAME {
+            return Ok(None);
+        }
+        let Some(prefix) = head.children().next() else {
+            return Ok(None);
+        };
+        let delay = match (attr_name(&head).as_str(), call) {
+            ("transaction", false) => None,
+            ("delayed", false) => Some(0),
+            ("delayed", true) => match args(n).as_slice() {
+                [t] => Some(self.kint(t)?.max(0) as u64),
+                _ => return self.err(n, "'delayed takes one time"),
+            },
+            _ => return Ok(None),
+        };
+        Ok(Some(self.history(&prefix, delay, delay.is_none())?.1))
+    }
+
     fn place(&mut self, n: &SyntaxNode) -> R<Place> {
+        if matches!(n.kind(), K::ATTRIBUTE_NAME | K::CALL_EXPR)
+            && let Some(place) = self.implicit(n)?
+        {
+            return Ok(place);
+        }
         match n.kind() {
             K::PAREN_EXPR => {
                 let inner = n.children().next().ok_or("internal: empty parentheses")?;
@@ -1713,6 +1818,27 @@ impl<'a> Fx<'_, 'a, '_> {
                 let Some((d, decl)) = self.target(n) else {
                     return self.err(n, &format!("unresolved name `{}`", n.text()));
                 };
+                if decl.kind == DeclKind::Alias {
+                    // The object that the alias names, seen with the bounds the alias gives.
+                    let node = self.decl_node(decl, &[K::ALIAS_DECL])?;
+                    let Some(named) = after(&node, K::IS_KW) else {
+                        return self.err(n, "this alias names nothing");
+                    };
+                    let ind = child(&node, K::SUBTYPE_INDICATION);
+                    return self.in_file(decl.file, |fx| {
+                        let mut p = fx.place(&named)?;
+                        // shortcut: an alias of an array sized by the code keeps the bounds of
+                        // what it names; give it its own when a design numbers one differently.
+                        if let Some(ind) = ind
+                            && let ty @ Ty::Arr(_) = fx.subtype(&ind)?
+                            && let (Some(new), Some(old)) = (ty.arr(), p.ty.arr())
+                            && (new.dynamic, old.dynamic, new.len) == (0, 0, old.len)
+                        {
+                            p.ty = ty;
+                        }
+                        Ok(p)
+                    });
+                }
                 let at = |addr: usize, ty: &Ty| Place {
                     sig: None,
                     addr: V::K(addr as i64),
@@ -1726,11 +1852,28 @@ impl<'a> Fx<'_, 'a, '_> {
                     Some(obj) => obj,
                     None if decl.kind == DeclKind::Constant => {
                         // A package constant: computed once, at its first use.
-                        let node = self.decl_node(decl, &[K::CONSTANT_DECL])?;
+                        let mut node = self.decl_node(decl, &[K::CONSTANT_DECL])?;
+                        let mut file = decl.file;
+                        if after(&node, K::COLON_EQ).is_none() {
+                            // A deferred constant: its value is in the package body.
+                            let named = |c: &SyntaxNode| {
+                                c.kind() == K::CONSTANT_DECL
+                                    && (child(c, K::IDENT_LIST).iter().flat_map(idents))
+                                        .any(|id| id.text().eq_ignore_ascii_case(&decl.name))
+                            };
+                            let full = (self.package_body(d)).and_then(|(file, body)| {
+                                Some((file, body.children().find(named)?))
+                            });
+                            let Some(full) = full else {
+                                return self
+                                    .err(n, "this constant has no value in the package body");
+                            };
+                            (file, node) = full;
+                        }
                         let Some(init) = after(&node, K::COLON_EQ) else {
-                            return self.unsupported(n, "a deferred constant");
+                            return self.err(n, "this constant has no value");
                         };
-                        let obj = self.in_file(decl.file, |fx| {
+                        let obj = self.in_file(file, |fx| {
                             let ind = child(&node, K::SUBTYPE_INDICATION)
                                 .ok_or("internal: constant without a subtype")?;
                             let ty = fx.subtype(&ind)?;
@@ -3046,6 +3189,139 @@ impl<'a> Fx<'_, 'a, '_> {
                 Ok((if attr == "pos" { Ty::Int(i64::MIN) } else { ty }, v))
             }
             "image" => self.unsupported(n, "'image outside of a report message"),
+            "delayed" | "transaction" => {
+                let whole = n.parent().filter(|_| !args.is_empty()).unwrap_or(n.clone());
+                let p = self.place(&whole)?;
+                Ok(self.load(&p))
+            }
+            // shortcut: 'stable and 'quiet are values read when asked for, not signals: a
+            // process cannot wait on them.
+            "last_value" | "last_event" | "last_active" | "active" | "stable" | "quiet" => {
+                let (track, p) = self.history(&prefix, None, false)?;
+                let t = match args {
+                    [t] => self.expr(t, None)?.1,
+                    _ => V::K(0),
+                };
+                let what = [
+                    "last_value",
+                    "last_event",
+                    "last_active",
+                    "active",
+                    "stable",
+                ];
+                let what = what.iter().position(|w| *w == attr).unwrap_or(5) as i64;
+                let v = self.call(
+                    rt::rt_track as *const () as usize,
+                    &[V::K(track), V::K(what), t],
+                );
+                Ok(match attr.as_str() {
+                    "last_value" if p.ty.composite() => (p.ty, v),
+                    "last_value" => (p.ty.clone(), self.load_at(v, &p.ty)),
+                    "last_event" | "last_active" => (Ty::Time, v),
+                    _ => (self.bool_ty(), v),
+                })
+            }
+            // The value that this process drives the signal with.
+            "driving_value" => {
+                let p = self.place(&prefix)?;
+                let drv = p.sig.and_then(|net| self.drv.get(&net).copied());
+                let Some(drv) = drv else {
+                    return self.err(
+                        n,
+                        "'driving_value of a signal that this process does not drive",
+                    );
+                };
+                let at = self.call(
+                    rt::rt_driving as *const () as usize,
+                    &[V::K(drv as i64), p.noff],
+                );
+                Ok(match p.ty.composite() {
+                    true => (p.ty, at),
+                    false => (p.ty.clone(), self.load_at(at, &p.ty)),
+                })
+            }
+            // shortcut: no check that the result is in the range of the type.
+            "succ" | "pred" | "leftof" | "rightof" => {
+                let ty = self.prefix_ty(&prefix)?;
+                let [arg] = args else {
+                    return self.err(n, "expected one argument");
+                };
+                let down = matches!(self.type_range(&prefix)?, Some((_, true, _)));
+                let (_, v) = self.expr(arg, Some(&ty))?;
+                let up = match attr.as_str() {
+                    "succ" => true,
+                    "pred" => false,
+                    side => (side == "rightof") != down,
+                };
+                Ok((ty, self.ibin(Op::Add, v, V::K(if up { 1 } else { -1 }))))
+            }
+            "ascending" => {
+                let down = match self.prefix_ty(&prefix)? {
+                    Ty::Arr(a) => a.down,
+                    _ => matches!(self.type_range(&prefix)?, Some((_, true, _))),
+                };
+                Ok((self.bool_ty(), V::K(!down as i64)))
+            }
+            // The value that a text names: `integer'value("12")`.
+            "value" => {
+                let ty = self.prefix_ty(&prefix)?;
+                let [arg] = args else {
+                    return self.err(n, "expected one argument");
+                };
+                let (text, v) = self.expr(arg, None)?;
+                let kind = match &ty {
+                    Ty::Int(_) => -1,
+                    Ty::Real => -2,
+                    Ty::Time => -3,
+                    Ty::Enum(d) => self.cx.enum_table(*d)? as i64,
+                    _ => return self.unsupported(n, "'value of this type"),
+                };
+                let len = self.size_v(&text);
+                let args = [v, len, V::K(kind), V::K(self.loc)];
+                Ok((ty, self.call(rt::rt_value as *const () as usize, &args)))
+            }
+            "simple_name" | "path_name" | "instance_name" => {
+                let name = last_ident(&prefix).map(|t| identifier_key(t.text()));
+                let name = name.unwrap_or_default();
+                let mut text = String::new();
+                if attr != "simple_name" {
+                    // `:top(arch):label@entity(arch):name`; 'path_name leaves the units out.
+                    let mut path = String::new();
+                    for part in self.cx.path.split('/').skip(1) {
+                        path = format!("{path}/{part}");
+                        text += &match self.cx.insts.get(&path) {
+                            Some(design) if attr == "path_name" => {
+                                let top = design.split('(').next().unwrap_or(part);
+                                format!(
+                                    ":{}",
+                                    if path.matches('/').count() == 1 {
+                                        top
+                                    } else {
+                                        part
+                                    }
+                                )
+                            }
+                            Some(design) if path.matches('/').count() == 1 => format!(":{design}"),
+                            Some(design) => format!(":{part}@{design}"),
+                            None => format!(":{part}"),
+                        };
+                    }
+                    text.push(':');
+                }
+                text += &name;
+                let data = self.cx.k.alloc(text.len());
+                // SAFETY: `data` was just allocated with this length.
+                unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), data, text.len()) };
+                let string = Arr {
+                    base: self.cx.string,
+                    elem: Ty::Enum(self.cx.character),
+                    left: 1,
+                    down: false,
+                    len: text.len() as u32,
+                    dynamic: 0,
+                };
+                Ok((Ty::Arr(Rc::new(string)), V::K(data as i64)))
+            }
             _ => self.unsupported(n, &format!("the attribute '{attr}")),
         }
     }
@@ -3123,7 +3399,8 @@ impl<'a> Fx<'_, 'a, '_> {
                 ))
             }
             "to_bit" | "to_bitvector" | "to_stdulogic" | "to_stdulogicvector"
-            | "to_stdlogicvector" | "to_sulv" | "to_slv" | "to_bv" | "to_x01" => {
+            | "to_stdlogicvector" | "to_sulv" | "to_slv" | "to_bv" | "to_x01" | "to_x01z"
+            | "to_ux01" => {
                 // The optional `xmap` of to_bit is taken as its default, '0'.
                 if args.is_empty() {
                     return self.err(n, &format!("`{name}` needs an argument"));
@@ -3131,23 +3408,24 @@ impl<'a> Fx<'_, 'a, '_> {
                 let (from, v) = self.expr(&args[0], None)?;
                 let table: &'static [u8] = match name {
                     "to_x01" => &[1, 1, 2, 3, 1, 1, 2, 3, 1],
+                    "to_x01z" => &[1, 1, 2, 3, 4, 1, 2, 3, 1],
+                    "to_ux01" => &[0, 1, 2, 3, 1, 1, 2, 3, 1],
                     "to_bit" | "to_bitvector" | "to_bv" => &[0, 0, 0, 1, 0, 0, 0, 1, 0],
                     _ => &[2, 3],
                 };
                 let table = V::K(table.as_ptr() as i64);
                 let to = match (name, decl.subtype) {
-                    ("to_x01", _) => from.clone(),
+                    ("to_x01" | "to_x01z" | "to_ux01", _) => from.clone(),
                     (_, Some(d)) => self.mark(d)?,
                     _ => return self.err(n, "internal: unknown result type"),
                 };
                 match (&from, &to) {
-                    (Ty::Arr(f), Ty::Arr(t)) => {
-                        let out = self.temp(from.size());
-                        self.call(
-                            rt::rt_map as *const () as usize,
-                            &[out, v, V::K(from.size() as i64), table],
-                        );
-                        Ok((t.with(f.len as i64 - 1, true, f.len), out))
+                    (Ty::Arr(_), Ty::Arr(t)) => {
+                        let len = self.size_v(&from);
+                        let out = self.temp_v(len);
+                        self.call(rt::rt_map as *const () as usize, &[out, v, len, table]);
+                        let left = self.ibin(Op::Sub, len, V::K(1));
+                        Ok((self.sized(t, left, true, len), out))
                     }
                     (Ty::Enum(_), Ty::Enum(_)) => {
                         let at = self.ibin(Op::Add, table, v);
@@ -3155,6 +3433,49 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                     _ => self.unsupported(n, &format!("`{name}` on this type")),
                 }
+            }
+            "to_01" if !args.is_empty() => {
+                let (ty, v) = self.expr(&args[0], None)?;
+                vector(self, &ty)?;
+                let xmap = match args.get(1) {
+                    Some(x) => self.expr(x, None)?.1,
+                    None => V::K(2),
+                };
+                let len = self.size_v(&ty);
+                let out = self.temp_v(len);
+                self.call(rt::rt_to_01 as *const () as usize, &[out, v, len, xmap]);
+                let left = self.ibin(Op::Sub, len, V::K(1));
+                Ok((self.sized(ty.arr().unwrap(), left, true, len), out))
+            }
+            "is_x" => {
+                argc(self, 1)?;
+                let (ty, v) = self.expr(&args[0], None)?;
+                let (at, len) = (self.addr_of(&ty, v), self.size_v(&ty));
+                let v = self.call(rt::rt_is_x as *const () as usize, &[at, len]);
+                Ok((self.bool_ty(), v))
+            }
+            // Element by element, where '-' matches anything: what `?=` gives is '1'.
+            "std_match" => {
+                argc(self, 2)?;
+                let (lt, lv) = self.expr(&args[0], None)?;
+                let (rt_, rv) = self.expr(&args[1], Some(&lt))?;
+                self.same_size(n, &lt, &rt_)?;
+                let size = self.size_v(&lt);
+                let (a, b) = (self.addr_of(&lt, lv), self.addr_of(&rt_, rv));
+                let v = self.call(rt::rt_match as *const () as usize, &[a, b, size, V::K(0)]);
+                Ok((self.bool_ty(), self.ibin(Op::Eq, v, V::K(3))))
+            }
+            "find_leftmost" | "find_rightmost" => {
+                argc(self, 2)?;
+                let (ty, v) = self.expr(&args[0], None)?;
+                vector(self, &ty)?;
+                let arr = ty.arr().unwrap().clone();
+                let (_, y) = self.expr(&args[1], Some(&arr.elem))?;
+                let (left, _, len) = self.bounds(&arr);
+                let side = V::K((name == "find_rightmost") as i64);
+                let args = [v, len, y, left, V::K(arr.down as i64), side];
+                let v = self.call(rt::rt_find as *const () as usize, &args);
+                Ok((Ty::Int(i64::MIN), v))
             }
             _ if rt::MATH.contains(&name) => {
                 let mut vals = [V::K(0); 2];
@@ -3367,6 +3688,12 @@ impl<'a> Fx<'_, 'a, '_> {
         if let Some(body) = node.parent().as_ref().and_then(matching) {
             return Ok((decl.file, body));
         }
+        let found = (self.package_body(d)).and_then(|(file, body)| Some((file, matching(&body)?)));
+        found.ok_or_else(|| format!("no body found for the subprogram `{}`", decl.name))
+    }
+
+    /// The body of the package that declares `d`, and its file.
+    fn package_body(&self, d: DeclId) -> Option<(FileId, SyntaxNode)> {
         let units = self.cx.an.units();
         let package = &units[d.unit as usize];
         let is_body = |u: &vfl_sema::UnitInfo| {
@@ -3374,13 +3701,8 @@ impl<'a> Fx<'_, 'a, '_> {
                 && u.primary.as_deref() == Some(package.name.as_str())
                 && u.library == package.library
         };
-        let found = units.iter().position(is_body).and_then(|u| {
-            Some((
-                units[u].file,
-                matching(&self.cx.unit_node(u as UnitId).ok()?)?,
-            ))
-        });
-        found.ok_or_else(|| format!("no body found for the subprogram `{}`", decl.name))
+        let u = units.iter().position(is_body)?;
+        Some((units[u].file, self.cx.unit_node(u as UnitId).ok()?))
     }
 
     fn compatible(&self, formal: &Ty, actual: &Ty) -> bool {
@@ -4041,11 +4363,23 @@ impl<'a> Fx<'_, 'a, '_> {
                     .map(|t| identifier_key(t.text()))
                     .unwrap_or_default();
                 let image = head.kind() == K::ATTRIBUTE_NAME && name == "image";
+                // `to_string(real, digits)` and `to_string(time, unit)`.
+                if let ([arg, how], "to_string", false) =
+                    (args(n).as_slice(), name.as_str(), self.string_fn(n))
+                {
+                    let (ty, v) = self.expr(arg, None)?;
+                    let (how_ty, how) = self.expr(how, None)?;
+                    let f = match (&ty, &how_ty) {
+                        (Ty::Real, Ty::Int(_)) => rt::rt_msg_real_digits as *const () as usize,
+                        (Ty::Time, Ty::Time) => rt::rt_msg_time_unit as *const () as usize,
+                        _ => return self.unsupported(n, "`to_string` with these arguments"),
+                    };
+                    self.call(f, &[v, how]);
+                    return Ok(());
+                }
                 if let ([arg], true) = (
                     args(n).as_slice(),
-                    image
-                        || matches!(name.as_str(), "to_string" | "to_hstring")
-                            && !self.string_fn(n),
+                    image || text_radix(&name).is_some() && !self.string_fn(n),
                 ) {
                     let want = if image {
                         Some(self.prefix_ty(&head.children().next().ok_or("internal: no prefix")?)?)
@@ -4061,7 +4395,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         (Cls::Real, _) => self.call(rt::rt_msg_real as *const () as usize, &[v]),
                         (Cls::LVec | Cls::Uns | Cls::Sgn, _) if !image => self.call(
                             rt::rt_msg_vec as *const () as usize,
-                            &[v, len, V::K((name == "to_hstring") as i64)],
+                            &[v, len, V::K(text_radix(&name).unwrap_or(0))],
                         ),
                         (Cls::Logic, _) if !image => {
                             let at = self.addr_of(&ty, v);
@@ -4175,7 +4509,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 .map(|t| identifier_key(t.text()))
                 .unwrap_or_default();
             (d.kind() == K::ATTRIBUTE_NAME && name == "image")
-                || (head.is_some() && matches!(name.as_str(), "to_string" | "to_hstring"))
+                || (head.is_some() && text_radix(&name).is_some())
                 || (d.kind() == K::SELECTED_NAME && has(&d, K::ALL_KW))
                 || self.text_param(&d).is_some()
                 || self.string_fn(&d)
@@ -4556,7 +4890,8 @@ impl<'a> Fx<'_, 'a, '_> {
             let obj = match (kind, &init) {
                 _ if is_fixed => fixed.unwrap(),
                 (K::CONSTANT_DECL, Some(init)) => self.constant(Some(&ty), init)?,
-                (K::CONSTANT_DECL, None) => return self.unsupported(n, "a deferred constant"),
+                // A deferred constant: its value is found in the package body when it is used.
+                (K::CONSTANT_DECL, None) => return Ok(()),
                 _ if !ty.constrained() => return self.err(n, "an object needs a constrained type"),
                 (K::SIGNAL_DECL, _) => {
                     let net = self.cx.new_net(
@@ -6181,6 +6516,8 @@ pub fn build(
         scope: HashMap::new(),
         file: 0,
         path: String::new(),
+        insts: HashMap::new(),
+        tracks: HashMap::new(),
         funcs: vec![],
         enum_tables: HashMap::new(),
         globals: HashMap::new(),
@@ -6192,6 +6529,7 @@ pub fn build(
         vars: HashSet::new(),
         probe: None,
         boolean: standard("boolean")?,
+        bit: standard("bit")?,
         string: standard("string")?,
         character: standard("character")?,
     };

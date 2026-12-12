@@ -1,0 +1,76 @@
+# vsim -c -do do <tests>/attributes.do <tests>
+-- Compiling package pk
+-- Compiling package body pk
+-- Compiling entity alias1
+-- Compiling architecture a
+-- Compiling entity defer
+-- Compiling architecture a
+-- Compiling entity attr1
+-- Compiling architecture a
+-- Compiling entity fn1
+-- Compiling architecture a
+-- Compiling entity names1
+-- Compiling architecture a
+-- Compiling entity sigattr
+-- Compiling architecture a
+-- Compiling entity sig2
+-- Compiling architecture a
+# Loading alias1
+# ** Note: A'1'3'0'
+#    Time: 1 ns  Iteration: 0  Process: /alias1/line__16 File: <tests>/attributes.vhd(17)
+# ** Note: F5
+#    Time: 2 ns  Iteration: 0  Process: /alias1/line__16 File: <tests>/attributes.vhd(17)
+# Loading defer
+# ** Note: 421010
+#    Time: 0 ns  Iteration: 0  Process: /defer/line__26 File: <tests>/attributes.vhd(27)
+# Loading attr1
+# ** Note: false'0'1 nstrue
+#    Time: 3 ns  Iteration: 0  Process: /attr1/line__36 File: <tests>/attributes.vhd(37)
+# ** Note: greengreengreen12greentrue
+#    Time: 3 ns  Iteration: 0  Process: /attr1/line__36 File: <tests>/attributes.vhd(37)
+# ** Note: 1
+#    Time: 3 ns  Iteration: 0  Process: /attr1/line__36 File: <tests>/attributes.vhd(37)
+# Loading fn1
+# ** Note: true10111X0X1X0Z1X0Xfalsetrue321X0Z13
+#    Time: 1 ns  Iteration: 0  Process: /fn1/line__46 File: <tests>/attributes.vhd(47)
+# Loading names1
+# ** Note: s :names1:s :names1(a):s
+#    Time: 0 ns  Iteration: 0  Process: /names1/line__56 File: <tests>/attributes.vhd(57)
+# ** Note: 1.501.5 ns3 ns
+#    Time: 0 ns  Iteration: 0  Process: /names1/line__56 File: <tests>/attributes.vhd(57)
+# Loading sigattr
+# ** Note: truetrue1 ns
+#    Time: 1 ns  Iteration: 0  Process: /sigattr/line__66 File: <tests>/attributes.vhd(67)
+# ** Note: 1true1
+#    Time: 1 ns  Iteration: 1  Process: /sigattr/line__66 File: <tests>/attributes.vhd(67)
+# Loading sig2
+# ** Note: q 0000 0 ns
+#    Time: 0 ns  Iteration: 0  Process: /sig2/line__93 File: <tests>/attributes.vhd(93)
+# ** Note: dd 00000000
+#    Time: 0 ns  Iteration: 0  Process: /sig2/line__94 File: <tests>/attributes.vhd(94)
+# ** Note: tx 0 3 nstruetrue
+#    Time: 3 ns  Iteration: 0  Process: /sig2/line__89 File: <tests>/attributes.vhd(91)
+# ** Note: dd 00010001
+#    Time: 3 ns  Iteration: 1  Process: /sig2/line__94 File: <tests>/attributes.vhd(94)
+# ** Note: rise 0001 0000 2 ns false true 0000 2 ns falsetrue
+#    Time: 5 ns  Iteration: 0  Process: /sig2/line__82 File: <tests>/attributes.vhd(84)
+# ** Note: q 0001 5 ns
+#    Time: 5 ns  Iteration: 1  Process: /sig2/line__93 File: <tests>/attributes.vhd(93)
+# ** Note: tx 1 12 nstruetrue
+#    Time: 12 ns  Iteration: 0  Process: /sig2/line__89 File: <tests>/attributes.vhd(91)
+# ** Note: dd 00110011
+#    Time: 12 ns  Iteration: 1  Process: /sig2/line__94 File: <tests>/attributes.vhd(94)
+# ** Note: tx 2 14 nstruefalse
+#    Time: 14 ns  Iteration: 0  Process: /sig2/line__89 File: <tests>/attributes.vhd(91)
+# ** Note: q 0011 14 ns
+#    Time: 14 ns  Iteration: 1  Process: /sig2/line__93 File: <tests>/attributes.vhd(93)
+# ** Note: rise 0011 0001 3 ns false false 0011 1 ns falsetrue
+#    Time: 15 ns  Iteration: 0  Process: /sig2/line__82 File: <tests>/attributes.vhd(84)
+# ** Note: tx 3 23 nstruetrue
+#    Time: 23 ns  Iteration: 0  Process: /sig2/line__89 File: <tests>/attributes.vhd(91)
+# ** Note: dd 01110111
+#    Time: 23 ns  Iteration: 1  Process: /sig2/line__94 File: <tests>/attributes.vhd(94)
+# ** Note: rise 0111 0011 2 ns false true 0011 2 ns falsetrue
+#    Time: 25 ns  Iteration: 0  Process: /sig2/line__82 File: <tests>/attributes.vhd(84)
+# ** Note: q 0111 25 ns
+#    Time: 25 ns  Iteration: 1  Process: /sig2/line__93 File: <tests>/attributes.vhd(93)

@@ -287,15 +287,13 @@ machine. No comparison with ModelSim/Questa has been made yet.
 Anything else is refused with an error that names the construct and its line;
 nothing is silently ignored. The main gaps, in the order planned:
 
-1. Strings and arrays whose length is only known when the simulation runs,
-   outside of a message or of a `write` to a line (there, a function may
-   return strings of any length, and such a text can be passed on through
-   `string` parameters; `l.all` works in messages only),
+1. Arithmetic and logic operators, aggregates other than `(others => x)`,
+   and signals, on arrays whose length is only known when the simulation runs
+   (slices, variables, parameters, results, compares and `&` work, inside
+   subprograms); `l.all` outside of a message,
    access types other than `line`, binary files, multi-dimensional arrays,
    record elements of an unconstrained type.
-2. Recursive subprograms, user-defined operators, functions whose result
-   length differs from one `return` to another (except string functions
-   called in a message or a `write`).
+2. Recursive subprograms, user-defined operators.
 3. `block`, configurations, aliases, deferred constants,
    shared variables.
 4. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,

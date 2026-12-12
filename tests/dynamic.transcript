@@ -1,0 +1,34 @@
+# vsim -c -do vcd file out.vcd; run -all; quit dynamic
+# Loading dynamic
+# ** Note: generated
+#    Time: 0 ns  Iteration: 0  Process: /dynamic/g/line__134 File: <tests>/dynamic.vhd(134)
+# ** Note: ones in 1 downto 1 = 1
+#    Time: 1 ns  Iteration: 0  Process: /dynamic/line__82 File: <tests>/dynamic.vhd(94)
+# ** Note: ones in 3 downto 2 = 0
+#    Time: 1 ns  Iteration: 0  Process: /dynamic/line__82 File: <tests>/dynamic.vhd(94)
+# ** Note: ones in 5 downto 3 = 0
+#    Time: 1 ns  Iteration: 0  Process: /dynamic/line__82 File: <tests>/dynamic.vhd(94)
+# ** Note: ones in 7 downto 4 = 2
+#    Time: 1 ns  Iteration: 0  Process: /dynamic/line__82 File: <tests>/dynamic.vhd(94)
+# ** Note: ones in 9 downto 5 = 3
+#    Time: 1 ns  Iteration: 0  Process: /dynamic/line__82 File: <tests>/dynamic.vhd(94)
+# ** Note: v = 285
+#    Time: 1 ns  Iteration: 0  Process: /dynamic/line__82 File: <tests>/dynamic.vhd(105)
+# ** Note: word: HELLO (5)
+#    Time: 1 ns  Iteration: 0  Process: /dynamic/line__82 File: <tests>/dynamic.vhd(114)
+# ** Note: word: WORLD (5)
+#    Time: 1 ns  Iteration: 0  Process: /dynamic/line__82 File: <tests>/dynamic.vhd(114)
+# ** Note: pick: [one] 3
+#    Time: 1 ns  Iteration: 0  Process: /dynamic/line__82 File: <tests>/dynamic.vhd(120)
+# ** Note: pick: [three] 5
+#    Time: 1 ns  Iteration: 0  Process: /dynamic/line__82 File: <tests>/dynamic.vhd(120)
+# ** Note: trim: [Auto] and [xyz]
+#    Time: 1 ns  Iteration: 0  Process: /dynamic/line__82 File: <tests>/dynamic.vhd(122)
+# ** Note: same: true false true
+#    Time: 1 ns  Iteration: 0  Process: /dynamic/line__82 File: <tests>/dynamic.vhd(123)
+# ** Note: zeros: 1 false
+#    Time: 1 ns  Iteration: 0  Process: /dynamic/line__82 File: <tests>/dynamic.vhd(127)
+# ** Note: zeros: 2 true
+#    Time: 1 ns  Iteration: 0  Process: /dynamic/line__82 File: <tests>/dynamic.vhd(127)
+# ** Note: zeros: 3 false
+#    Time: 1 ns  Iteration: 0  Process: /dynamic/line__82 File: <tests>/dynamic.vhd(127)

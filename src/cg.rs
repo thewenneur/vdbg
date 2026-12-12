@@ -65,16 +65,41 @@ struct Arr {
     left: i64,
     down: bool,
     len: u32,
+    /// Not 0 when the code computes the bounds: the address of two integers, the left bound
+    /// and the length. `left` and `len` then say nothing.
+    dynamic: usize,
 }
+
+/// How many times a size that only the running code knows was asked for as a number.
+/// Code that takes sizes as numbers is not right for such a value: `function` refuses it.
+static UNSIZED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl Ty {
     fn size(&self) -> u32 {
         match self {
             Ty::Enum(_) => 1,
             Ty::Int(_) | Ty::Time | Ty::Real | Ty::Line | Ty::File => 8,
+            Ty::Arr(a) if a.dynamic != 0 => {
+                UNSIZED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // For whoever adds the missing support: where the size was asked for.
+                if std::env::var_os("VDBG_UNSIZED").is_some() {
+                    eprintln!("{}", std::backtrace::Backtrace::force_capture());
+                }
+                a.elem.size()
+            }
             Ty::Arr(a) => a.len * a.elem.size(),
             Ty::Rec(r) => r.fields.iter().map(|(_, _, t)| t.size()).sum(),
         }
+    }
+
+    /// An array whose size only the running code knows.
+    fn dynamic(&self) -> bool {
+        matches!(self, Ty::Arr(a) if a.dynamic != 0)
+    }
+
+    /// The size when it is known, else 0.
+    fn extent(&self) -> u32 {
+        if self.dynamic() { 0 } else { self.size() }
     }
 
     fn arr(&self) -> Option<&Arr> {
@@ -127,6 +152,16 @@ impl Arr {
             left,
             down,
             len,
+            dynamic: 0,
+        }))
+    }
+
+    /// This array type with the bounds of `other`, as a type conversion gives.
+    fn like(&self, other: &Arr) -> Ty {
+        Ty::Arr(Rc::new(Arr {
+            base: self.base,
+            elem: self.elem.clone(),
+            ..*other
         }))
     }
 }
@@ -256,6 +291,8 @@ struct Frame {
     ret: Option<Ty>,
     /// Where `return` stores the result, once its type is known.
     result: Option<(usize, Ty)>,
+    /// A later `return` gave another length than the first: its pointer and bounds slots.
+    varying: Option<(usize, usize)>,
     /// `return` appends its string to the message buffer instead: the length is free.
     text: bool,
 }
@@ -268,6 +305,8 @@ struct Fx<'c, 'a, 'b> {
     reads: Vec<(u32, u32, u32)>,
     drv: HashMap<u32, u32>,
     resumes: Vec<Block>,
+    /// The statement asked the kernel for temporary memory: it gives it back at its end.
+    temps: bool,
     loops: Vec<(Option<String>, Block, Block)>,
     /// The statement being compiled, for run-time error messages.
     loc: i64,
@@ -567,6 +606,7 @@ fn function<T>(
     proc: u32,
     body: impl FnOnce(&mut Fx) -> R<(T, bool)>,
 ) -> R<(T, Option<FuncId>)> {
+    let unsized_before = UNSIZED.load(std::sync::atomic::Ordering::Relaxed);
     let mut ctx = cx.module.make_context();
     let mut fbc = FunctionBuilderContext::new();
     ctx.func.signature.call_conv = cx.call_conv;
@@ -589,8 +629,23 @@ fn function<T>(
         loc: 0,
         frames: vec![],
         text_call: None,
+        temps: false,
     };
-    let (out, keep) = body(&mut fx)?;
+    let done = body(&mut fx);
+    // What a caller that tries another way after an error did not ask for is forgotten.
+    if UNSIZED.swap(unsized_before, std::sync::atomic::Ordering::Relaxed) != unsized_before {
+        let at = fx
+            .cx
+            .k
+            .locs
+            .get(fx.loc as usize)
+            .cloned()
+            .unwrap_or_default();
+        return Err(done.err().unwrap_or(format!(
+            "{at}: a size that is only known when the simulation runs is not supported here yet"
+        )));
+    }
+    let (out, keep) = done?;
     fx.b.seal_all_blocks();
     fx.b.finalize();
     if !keep {
@@ -706,6 +761,7 @@ fn instance(
                             left: bytes as i64 - 1,
                             down: true,
                             len: bytes / a.elem.size().max(1),
+                            dynamic: 0,
                         })),
                         _ => ty.clone(),
                     };
@@ -957,6 +1013,76 @@ impl<'a> Fx<'_, 'a, '_> {
         V::S(self.b.ins().stack_addr(I64, slot, 0))
     }
 
+    /// Memory for a value whose size the code computes, until the statement ends.
+    fn temp_v(&mut self, bytes: V) -> V {
+        match bytes {
+            V::K(k) => self.temp(k as u32),
+            _ => {
+                self.temps = true;
+                self.call(rt::rt_tmp as *const () as usize, &[bytes])
+            }
+        }
+    }
+
+    /// The left bound, the right bound and the length of an array.
+    fn bounds(&mut self, a: &Arr) -> (V, V, V) {
+        if a.dynamic == 0 {
+            return (V::K(a.left), V::K(a.right()), V::K(a.len as i64));
+        }
+        let int = Ty::Int(0);
+        let left = self.load_at(V::K(a.dynamic as i64), &int);
+        let len = self.load_at(V::K(a.dynamic as i64 + 8), &int);
+        let span = self.ibin(Op::Sub, len, V::K(1));
+        let right = self.ibin(if a.down { Op::Sub } else { Op::Add }, left, span);
+        (left, right, len)
+    }
+
+    /// The size of a value in bytes.
+    fn size_v(&mut self, ty: &Ty) -> V {
+        match ty {
+            Ty::Arr(a) if a.dynamic != 0 => {
+                let (_, _, len) = self.bounds(a);
+                self.ibin(Op::Mul, len, V::K(a.elem.size() as i64))
+            }
+            _ => V::K(ty.size() as i64),
+        }
+    }
+
+    /// The type of `like` with these bounds: computed by the code unless both are known.
+    fn sized(&mut self, like: &Arr, left: V, down: bool, len: V) -> Ty {
+        if let (V::K(left), V::K(len)) = (left, len) {
+            return like.with(left, down, len.max(0) as u32);
+        }
+        let slot = self.cx.k.alloc(16) as usize;
+        self.store(V::K(slot as i64), 0, &Ty::Int(0), left);
+        self.store(V::K(slot as i64), 8, &Ty::Int(0), len);
+        Ty::Arr(Rc::new(Arr {
+            base: like.base,
+            elem: like.elem.clone(),
+            left: 0,
+            down,
+            len: 0,
+            dynamic: slot,
+        }))
+    }
+
+    /// Two arrays must have the same length: checked now, or by the code.
+    fn same_size(&mut self, n: &SyntaxNode, a: &Ty, b: &Ty) -> R<()> {
+        let dynamic = |t: &Ty| t.arr().is_some_and(|a| a.dynamic != 0);
+        if !dynamic(a) && !dynamic(b) {
+            return match a.size() == b.size() {
+                true => Ok(()),
+                false => self.err(n, "value of the wrong length"),
+            };
+        }
+        let (a, b) = (self.size_v(a), self.size_v(b));
+        self.call(
+            rt::rt_same_size as *const () as usize,
+            &[a, b, V::K(self.loc)],
+        );
+        Ok(())
+    }
+
     fn load_at(&mut self, addr: V, ty: &Ty) -> V {
         let a = self.val(addr);
         V::S(match ty {
@@ -969,10 +1095,8 @@ impl<'a> Fx<'_, 'a, '_> {
     fn store(&mut self, addr: V, off: i64, ty: &Ty, v: V) {
         let addr = self.ibin(Op::Add, addr, V::K(off));
         if ty.composite() {
-            self.call(
-                rt::rt_copy as *const () as usize,
-                &[addr, v, V::K(ty.size() as i64)],
-            );
+            let size = self.size_v(ty);
+            self.call(rt::rt_copy as *const () as usize, &[addr, v, size]);
             return;
         }
         let (a, v) = (self.val(addr), self.val(v));
@@ -1065,6 +1189,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         left,
                         down,
                         len,
+                        dynamic: 0,
                     })))
                 }
                 K::ACCESS_TYPE_DEF if fx.cx.std_name(d) == Some("line") => Ok(Ty::Line),
@@ -1114,8 +1239,24 @@ impl<'a> Fx<'_, 'a, '_> {
             let Some(a) = ty.arr() else {
                 return self.err(&c, "constraint on a type that is not an array");
             };
-            let (left, down, len) = self.krange(&c)?;
-            ty = a.with(left, down, len);
+            ty = match self.krange(&c) {
+                Ok((left, down, len)) => a.with(left, down, len),
+                Err(e) if self.frames.is_empty() => return Err(e),
+                // In a subprogram, bounds may depend on what the code computes.
+                Err(_) => {
+                    let (l, down, r) = self.range(&c)?;
+                    let len = match down {
+                        true => self.ibin(Op::Sub, l, r),
+                        false => self.ibin(Op::Sub, r, l),
+                    };
+                    let len = self.ibin(Op::Add, len, V::K(1));
+                    let len = self.call(
+                        rt::rt_slice as *const () as usize,
+                        &[V::K(0), len, len, V::K(self.loc)],
+                    );
+                    self.sized(a, l, down, len)
+                }
+            };
         }
         if let (Ty::Int(_), Some(rc)) = (&ty, child(ind, K::RANGE_CONSTRAINT))
             && let Some(left) = rc
@@ -1141,7 +1282,10 @@ impl<'a> Fx<'_, 'a, '_> {
                 // The type of an object is known whatever its value is.
                 let tainted = self.cx.probe.as_ref().map(|p| p.1);
                 let ty = self.place(n)?.ty;
-                if let (Some(probe), Some(tainted)) = (&mut self.cx.probe, tainted) {
+                // Unless the code computes its bounds.
+                if let (Some(probe), Some(tainted), false) =
+                    (&mut self.cx.probe, tainted, ty.dynamic())
+                {
                     probe.1 = tainted;
                 }
                 Ok(ty)
@@ -1173,9 +1317,11 @@ impl<'a> Fx<'_, 'a, '_> {
                 let Some(a) = ty.arr() else {
                     return self.err(n, "'range of something that is not an array");
                 };
+                let down = a.down;
+                let (left, right, _) = self.bounds(a);
                 match attr.as_str() {
-                    "range" => Ok((V::K(a.left), a.down, V::K(a.right()))),
-                    "reverse_range" => Ok((V::K(a.right()), !a.down, V::K(a.left))),
+                    "range" => Ok((left, down, right)),
+                    "reverse_range" => Ok((right, !down, left)),
                     _ => self.err(n, "expected a range"),
                 }
             }
@@ -1302,7 +1448,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     noff: V::K(0),
                     ty: ty.clone(),
                     konst: None,
-                    fixed: (0, ty.size()),
+                    fixed: (0, ty.extent()),
                     frozen: false,
                 };
                 let obj = match self.cx.scope.get(&d).or(self.cx.globals.get(&d)).cloned() {
@@ -1343,7 +1489,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         Ok(Place {
                             sig: Some(net),
                             noff: V::K(off as i64),
-                            fixed: (off, ty.size()),
+                            fixed: (off, ty.extent()),
                             ..at(cur + off as usize, &ty)
                         })
                     }
@@ -1356,16 +1502,26 @@ impl<'a> Fx<'_, 'a, '_> {
                 let [arg] = indexes.as_slice() else {
                     return self.unsupported(n, "indexing with several indexes");
                 };
-                let Some(a) = p.ty.arr().filter(|_| p.konst.is_none()) else {
+                let whole = p.ty.clone();
+                let Some(a) = whole.arr().filter(|_| p.konst.is_none()) else {
                     return self.err(n, &format!("`{}` is not an array", head.text()));
                 };
                 let (left, down, len, esize) = (a.left, a.down, a.len as i64, a.elem.size() as i64);
+                let fixed = a.dynamic == 0;
                 // A slice that moves with a value the code computes; a static one keeps its exact bounds below.
-                let slide = sliding(arg).or_else(|| self.slide(arg));
+                let slide = sliding(arg).or_else(|| self.slide(arg)).filter(|_| fixed);
                 let moving = match slide.zip(arg.children().next()) {
                     Some((diff, first)) => Some((diff, self.expr(&first, None)?.1))
                         .filter(|(_, l)| matches!(l, V::S(_))),
                     None => None,
+                };
+                let is_range = arg.kind() == K::RANGE_EXPR
+                    || arg.kind() == K::ATTRIBUTE_NAME && self.range(arg).is_ok();
+                // The bounds of a slice known now, if they are.
+                let known = match (is_range && fixed && moving.is_none()).then(|| self.krange(arg))
+                {
+                    Some(Ok(range)) => Some(range),
+                    _ => None,
                 };
                 let (off, ty) = if let Some((diff, l)) = moving {
                     // `x(i+7 downto i)`: the position is computed by the code, the length is static.
@@ -1389,31 +1545,54 @@ impl<'a> Fx<'_, 'a, '_> {
                         self.ibin(Op::Mul, pos, V::K(esize)),
                         a.with(if down { slen - 1 } else { 0 }, down, slen as u32),
                     )
-                } else if arg.kind() == K::RANGE_EXPR
-                    || arg.kind() == K::ATTRIBUTE_NAME && self.range(arg).is_ok()
-                {
-                    let (l, sdown, slen) = self.krange(arg)?;
+                } else if let Some((l, sdown, slen)) = known {
                     let pos = if down { left - l } else { l - left };
                     if slen > 0 && (sdown != down || pos < 0 || pos + slen as i64 > len) {
                         return self.err(n, "slice out of the array's range");
                     }
                     (V::K(pos * esize), a.with(l, down, slen))
+                } else if is_range {
+                    // The code computes the bounds, of the slice or of the array.
+                    let (l, sdown, r) = self.range(arg)?;
+                    if sdown != down {
+                        return self.err(n, "slice in the other direction than the array");
+                    }
+                    let (left, _, len) = self.bounds(a);
+                    let slen = match down {
+                        true => self.ibin(Op::Sub, l, r),
+                        false => self.ibin(Op::Sub, r, l),
+                    };
+                    let slen = self.ibin(Op::Add, slen, V::K(1));
+                    let pos = match down {
+                        true => self.ibin(Op::Sub, left, l),
+                        false => self.ibin(Op::Sub, l, left),
+                    };
+                    // Checks the slice, and gives its length: 0 for a null range.
+                    let slen = self.call(
+                        rt::rt_slice as *const () as usize,
+                        &[pos, slen, len, V::K(self.loc)],
+                    );
+                    (
+                        self.ibin(Op::Mul, pos, V::K(esize)),
+                        self.sized(a, l, down, slen),
+                    )
                 } else {
                     let elem = a.elem.clone();
                     let (_, i) = self.expr(arg, None)?;
+                    let (left, _, len) = self.bounds(a);
                     let pos = if down {
-                        self.ibin(Op::Sub, V::K(left), i)
+                        self.ibin(Op::Sub, left, i)
                     } else {
-                        self.ibin(Op::Sub, i, V::K(left))
+                        self.ibin(Op::Sub, i, left)
                     };
-                    let pos = match pos {
-                        V::K(k) if k < 0 || k >= len => {
+                    let pos = match (pos, len) {
+                        (V::K(k), V::K(len)) if k < 0 || k >= len => {
                             return self.err(n, "index out of the array's range");
                         }
-                        V::K(_) => pos,
-                        V::S(_) => self.call(
+                        (V::K(_), V::K(_)) => pos,
+                        _ => self.call(
                             rt::rt_index as *const () as usize,
-                            &[pos, V::K(len), V::K(self.loc)],
+                            &[pos, len, V::K(self.loc)],
                         ),
                     };
                     (self.ibin(Op::Mul, pos, V::K(esize)), elem)
@@ -1421,7 +1600,9 @@ impl<'a> Fx<'_, 'a, '_> {
                 p.addr = self.ibin(Op::Add, p.addr, off);
                 p.noff = self.ibin(Op::Add, p.noff, off);
                 p.ty = ty;
-                if let V::K(o) = p.noff {
+                // A part whose size the code computes: the whole prefix stands for it.
+                let sized = p.ty.arr().is_none_or(|a| a.dynamic == 0);
+                if let (V::K(o), true) = (p.noff, sized) {
                     p.fixed = (o as u32, p.ty.size());
                 }
                 Ok(p)
@@ -1622,9 +1803,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         })?;
                         let (from, v) = self.expr(&arg, None)?;
                         match (&to, &from) {
-                            (Ty::Arr(t), Ty::Arr(f)) if t.elem == f.elem => {
-                                Ok((t.with(f.left, f.down, f.len), v))
-                            }
+                            (Ty::Arr(t), Ty::Arr(f)) if t.elem == f.elem => Ok((t.like(f), v)),
                             (Ty::Int(_), Ty::Int(_)) | (Ty::Time, Ty::Time) => Ok((to, v)),
                             (Ty::Real, Ty::Int(_)) => {
                                 Ok((to, self.real(rt::R_FROM_INT, v, V::K(0))))
@@ -1719,6 +1898,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     left: 1,
                     down: false,
                     len: 0,
+                    dynamic: 0,
                 };
                 // Next to a lone element, as in `"00" & bit`: an array of that element, of a type not known yet.
                 let lone = match want {
@@ -1728,6 +1908,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         left: 0,
                         down: false,
                         len: 0,
+                        dynamic: 0,
                     }),
                     _ => None,
                 };
@@ -1824,8 +2005,8 @@ impl<'a> Fx<'_, 'a, '_> {
     fn num_operand(&mut self, n: &SyntaxNode, ty: &Ty, v: V) -> R<[V; 3]> {
         match self.cx.cls(ty) {
             Cls::Int => Ok([v, V::K(0), V::K(2)]),
-            Cls::Uns => Ok([v, V::K(ty.size() as i64), V::K(0)]),
-            Cls::Sgn => Ok([v, V::K(ty.size() as i64), V::K(1)]),
+            Cls::Uns => Ok([v, self.size_v(ty), V::K(0)]),
+            Cls::Sgn => Ok([v, self.size_v(ty), V::K(1)]),
             _ => self.unsupported(n, "this operator on these types"),
         }
     }
@@ -1895,7 +2076,8 @@ impl<'a> Fx<'_, 'a, '_> {
         let is_num =
             (numeric(lc) && (numeric(rc) || rc == Cls::Int)) || (lc == Cls::Int && numeric(rc));
         let scalar = !lt.composite() && !rt_.composite();
-        let (ls, rs) = (lt.size(), rt_.size());
+        let (ls, rs) = (lt.extent(), rt_.extent());
+        let dynamic = lt.dynamic() || rt_.dynamic();
         let op = match opk {
             K::PLUS => Op::Add,
             K::MINUS => Op::Sub,
@@ -1930,7 +2112,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     },
                 ));
             }
-            K::SLL_KW | K::SRL_KW if numeric(lc) && rc == Cls::Int => {
+            K::SLL_KW | K::SRL_KW if numeric(lc) && rc == Cls::Int && !dynamic => {
                 let out = self.temp(ls);
                 let right = V::K((opk == K::SRL_KW) as i64);
                 self.call(
@@ -1978,7 +2160,10 @@ impl<'a> Fx<'_, 'a, '_> {
                         .zip(rt_.arr())
                         .is_some_and(|(a, b)| a.elem == b.elem))
             {
-                let eq = if ls == rs {
+                let eq = if dynamic {
+                    let (a, b) = (self.size_v(&lt), self.size_v(&rt_));
+                    self.call(rt::rt_arr_eq as *const () as usize, &[lv, a, rv, b])
+                } else if ls == rs {
                     self.call(
                         rt::rt_mem_eq as *const () as usize,
                         &[lv, rv, V::K(ls as i64)],
@@ -1996,6 +2181,14 @@ impl<'a> Fx<'_, 'a, '_> {
             op,
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::Mod
         );
+        if dynamic {
+            // shortcut: comparisons and `&` only; give the lengths to the kernel's vector
+            // operations as values when a design computes on such vectors.
+            return self.unsupported(
+                n,
+                "this operator on a vector whose size is only known when the simulation runs",
+            );
+        }
         let division = matches!(op, Op::Div | Op::Rem | Op::Mod);
         if division && matches!(rv, V::K(0)) && rc == Cls::Int {
             return self.err(n, "division by zero");
@@ -2121,6 +2314,16 @@ impl<'a> Fx<'_, 'a, '_> {
             return self.err(n, "concatenation of different types");
         }
         let esize = a.elem.size().max(1);
+        if l.0.dynamic() || r.0.dynamic() {
+            let (ls, rs) = (self.size_v(&l.0), self.size_v(&r.0));
+            let total = self.ibin(Op::Add, ls, rs);
+            let out = self.temp_v(total);
+            self.store(out, 0, &l.0, l.1);
+            let second = self.ibin(Op::Add, out, ls);
+            self.store(second, 0, &r.0, r.1);
+            let len = self.ibin(Op::Div, total, V::K(esize as i64));
+            return Ok((self.sized(a, V::K(0), false, len), out));
+        }
         let total = l.0.size() + r.0.size();
         let ty = a.with(0, false, total / esize);
         let out = self.temp(total);
@@ -2190,6 +2393,23 @@ impl<'a> Fx<'_, 'a, '_> {
             );
         };
         let (ty, esize) = (want.unwrap().clone(), a.elem.size() as i64);
+        if ty.dynamic() {
+            let lone: Vec<SyntaxNode> = n.children().collect();
+            let others = matches!(lone.as_slice(), [one] if child(one, K::CHOICES).is_some_and(|c| has(&c, K::OTHERS_KW)));
+            let value = lone.first().and_then(|one| one.children().last());
+            let (true, Some(value), 1) = (others, value, esize) else {
+                // shortcut: `(others => x)` only, the usual way to fill such an array.
+                return self.unsupported(
+                    n,
+                    "this aggregate for an array whose size is only known when the simulation runs",
+                );
+            };
+            let (_, v) = self.expr(&value, Some(&a.elem))?;
+            let bytes = self.size_v(&ty);
+            let out = self.temp_v(bytes);
+            self.call(rt::rt_fill as *const () as usize, &[out, v, bytes]);
+            return Ok((ty, out));
+        }
         let out = self.temp(ty.size());
         let mut assocs: Vec<SyntaxNode> = n
             .children()
@@ -2254,6 +2474,19 @@ impl<'a> Fx<'_, 'a, '_> {
             "length" | "left" | "right" | "high" | "low" => {
                 let ty = self.prefix_ty(&prefix)?;
                 match (&ty, attr.as_str()) {
+                    (Ty::Arr(a), _) if a.dynamic != 0 => {
+                        let (left, right, len) = self.bounds(a);
+                        let first = (attr == "low") == a.down;
+                        let v = match attr.as_str() {
+                            "length" => len,
+                            "left" => left,
+                            "right" => right,
+                            // The low bound of a descending range is its right one.
+                            _ if first => right,
+                            _ => left,
+                        };
+                        Ok((Ty::Int(i64::MIN), v))
+                    }
                     (Ty::Arr(a), "length") => int(a.len as i64),
                     (Ty::Arr(a), "left") => int(a.left),
                     (Ty::Arr(a), "right") => int(a.right()),
@@ -2291,11 +2524,11 @@ impl<'a> Fx<'_, 'a, '_> {
             }
         };
         // The length of the result: a number, or the length of a vector.
-        let length = |fx: &mut Self, arg: &SyntaxNode| -> R<u32> {
+        let length = |fx: &mut Self, arg: &SyntaxNode| -> R<V> {
             match fx.expr(arg, None)? {
-                (Ty::Arr(a), _) => Ok(a.len),
-                (_, V::K(k)) if k >= 0 => Ok(k as u32),
-                _ => fx.err(arg, "this length must be known at elaboration"),
+                (Ty::Arr(a), _) => Ok(fx.bounds(&a).2),
+                (_, V::K(k)) if k < 0 => fx.err(arg, "a negative length"),
+                (_, len) => Ok(len),
             }
         };
         let vector = |fx: &Self, ty: &Ty| -> R<i64> {
@@ -2418,30 +2651,24 @@ impl<'a> Fx<'_, 'a, '_> {
                 let Some(Ty::Arr(a)) = decl.subtype.map(|d| self.mark(d)).transpose()? else {
                     return self.err(n, "internal: unknown result type");
                 };
-                let out = self.temp(len);
-                self.call(
-                    rt::rt_num_from_int as *const () as usize,
-                    &[out, V::K(len as i64), v],
-                );
-                Ok((a.with(len as i64 - 1, true, len), out))
+                let out = self.temp_v(len);
+                self.call(rt::rt_num_from_int as *const () as usize, &[out, len, v]);
+                let left = self.ibin(Op::Sub, len, V::K(1));
+                Ok((self.sized(&a, left, true, len), out))
             }
             "resize" => {
                 argc(self, 2)?;
                 let (ty, v) = self.expr(&args[0], None)?;
                 let signed = vector(self, &ty)?;
                 let len = length(self, &args[1])?;
-                let out = self.temp(len);
+                let out = self.temp_v(len);
+                let size = self.size_v(&ty);
                 self.call(
                     rt::rt_num_resize as *const () as usize,
-                    &[
-                        out,
-                        V::K(len as i64),
-                        v,
-                        V::K(ty.size() as i64),
-                        V::K(signed),
-                    ],
+                    &[out, len, v, size, V::K(signed)],
                 );
-                Ok((ty.arr().unwrap().with(len as i64 - 1, true, len), out))
+                let left = self.ibin(Op::Sub, len, V::K(1));
+                Ok((self.sized(ty.arr().unwrap(), left, true, len), out))
             }
             "shift_left" | "shift_right" | "rotate_left" | "rotate_right" => {
                 argc(self, 2)?;
@@ -2659,7 +2886,9 @@ impl<'a> Fx<'_, 'a, '_> {
 
         let mut bound = vec![];
         for (((id, decl), actual), fty) in formals.iter().zip(actuals).zip(&types) {
-            let fits = |fx: &Self, at: &SyntaxNode, ty: &Ty| match fty.constrained()
+            let fits = |fx: &mut Self, at: &SyntaxNode, ty: &Ty| match fty.constrained()
+                && !ty.dynamic()
+                && !fty.dynamic()
                 && fty.size() != ty.size()
                 || fty.composite() != ty.composite()
             {
@@ -2667,11 +2896,11 @@ impl<'a> Fx<'_, 'a, '_> {
                     at,
                     &format!("the value does not fit the parameter `{}`", id.text()),
                 ),
-                false => Ok(if fty.constrained() {
-                    fty.clone()
-                } else {
-                    ty.clone()
-                }),
+                false if fty.constrained() => {
+                    fx.same_size(at, fty, ty)?;
+                    Ok(fty.clone())
+                }
+                false => Ok(ty.clone()),
             };
             let mut aliased = false;
             let obj = match actual {
@@ -2719,7 +2948,16 @@ impl<'a> Fx<'_, 'a, '_> {
                     continue;
                 }
                 Some(a) => {
-                    let (t, v) = self.expr(&a, Some(fty))?;
+                    // What depends on nothing the simulation computes is known now, as
+                    // `log2ceil(Width_g)`: the parameter can then size what the body declares.
+                    let known = match !fty.composite() && a.children().next().is_some() {
+                        true => self.fixed(Some(fty), &a),
+                        false => None,
+                    };
+                    let (t, v) = match known {
+                        Some(Obj::Const(k, t)) => (t, V::K(k)),
+                        _ => self.expr(&a, Some(fty))?,
+                    };
                     let ty = fits(self, &a, &t)?;
                     // A constant in memory never changes: the parameter can be the constant itself.
                     let constant = match (self.target(&a).filter(|_| a.kind() == K::NAME), v) {
@@ -2740,6 +2978,12 @@ impl<'a> Fx<'_, 'a, '_> {
                             Obj::Mem(constant.unwrap(), ty)
                         }
                         V::K(k) if !ty.composite() => Obj::Const(k, ty),
+                        _ if ty.dynamic() => {
+                            let bytes = self.size_v(&ty);
+                            let addr = self.temp_v(bytes);
+                            self.store(addr, 0, &ty, v);
+                            Obj::At(addr, ty)
+                        }
                         _ => {
                             // A copy: the parameter keeps its value whatever happens to the actual.
                             let addr = self.cx.k.alloc(ty.size() as usize) as usize;
@@ -2773,6 +3017,7 @@ impl<'a> Fx<'_, 'a, '_> {
             exit,
             ret,
             result: None,
+            varying: None,
             text,
         });
         let (loops, loc) = (std::mem::take(&mut self.loops), self.loc);
@@ -2803,10 +3048,25 @@ impl<'a> Fx<'_, 'a, '_> {
         let Some((addr, ty)) = frame.result else {
             return self.err(n, "the function has no return statement with a value");
         };
-        let v = if ty.composite() {
-            V::K(addr as i64)
-        } else {
-            self.load_at(V::K(addr as i64), &ty)
+        if let (Some((pointer, slot)), Some(a)) = (frame.varying, ty.arr()) {
+            let args =
+                [pointer, addr, a.left as usize, a.len as usize, slot].map(|x| V::K(x as i64));
+            let v = self.call(rt::rt_result as *const () as usize, &args);
+            let ty = Ty::Arr(Rc::new(Arr {
+                dynamic: slot,
+                left: 0,
+                len: 0,
+                base: a.base,
+                elem: a.elem.clone(),
+                down: a.down,
+            }));
+            return Ok(Some((ty, v)));
+        }
+        let v = match &ty {
+            // Reached by a pointer.
+            Ty::Arr(a) if a.dynamic != 0 => self.load_at(V::K(addr as i64), &Ty::Int(0)),
+            _ if ty.composite() => V::K(addr as i64),
+            _ => self.load_at(V::K(addr as i64), &ty),
         };
         Ok(Some((ty, v)))
     }
@@ -2917,10 +3177,10 @@ impl<'a> Fx<'_, 'a, '_> {
         }
         let (ty, v) = self.expr(n, None)?;
         match (self.cx.cls(&ty), &ty) {
-            (Cls::Str, _) => self.call(
-                rt::rt_msg_str as *const () as usize,
-                &[v, V::K(ty.size() as i64)],
-            ),
+            (Cls::Str, _) => {
+                let bytes = self.size_v(&ty);
+                self.call(rt::rt_msg_str as *const () as usize, &[v, bytes])
+            }
             (_, Ty::Enum(d)) if *d == self.cx.character => {
                 let table = self.cx.enum_table(*d)?;
                 self.call(
@@ -3203,7 +3463,7 @@ impl<'a> Fx<'_, 'a, '_> {
         let outer = self.cx.probe.replace((HashSet::new(), false));
         let obj = scratch(self.cx, |fx| {
             let obj = fx.constant_inline(ty, init)?;
-            if fx.cx.probe.as_ref().is_some_and(|p| p.1) {
+            if fx.cx.probe.as_ref().is_some_and(|p| p.1) || matches!(obj, Obj::At(..)) {
                 return Err("not known at elaboration".into());
             }
             let run = matches!(obj, Obj::Mem(..));
@@ -3231,6 +3491,11 @@ impl<'a> Fx<'_, 'a, '_> {
     fn eager(&mut self, ty: Option<&Ty>, init: &SyntaxNode) -> R<Obj> {
         let obj = scratch(self.cx, |fx| {
             let obj = fx.constant_inline(ty, init)?;
+            if matches!(obj, Obj::At(..)) {
+                // shortcut: such a value lives in the code that computes it; copy it out with
+                // its bounds once elaboration has run that code when a design needs it.
+                return fx.unsupported(init, "a constant whose size is computed, here");
+            }
             let run = matches!(obj, Obj::Mem(..));
             Ok((obj, run))
         })?;
@@ -3241,6 +3506,13 @@ impl<'a> Fx<'_, 'a, '_> {
     fn constant_inline(&mut self, ty: Option<&Ty>, init: &SyntaxNode) -> R<Obj> {
         let (t, v) = self.expr(init, ty)?;
         let ty = ty.filter(|ty| ty.constrained()).unwrap_or(&t).clone();
+        if t.dynamic() || ty.dynamic() {
+            self.same_size(init, &t, &ty)?;
+            let bytes = self.size_v(&ty);
+            let addr = self.temp_v(bytes);
+            self.store(addr, 0, &ty, v);
+            return Ok(Obj::At(addr, ty));
+        }
         if t.size() != ty.size() || t.composite() != ty.composite() {
             return self.err(init, "the value does not fit the type");
         }
@@ -3319,6 +3591,27 @@ impl<'a> Fx<'_, 'a, '_> {
                         ty: ty.clone(),
                     }
                 }
+                _ if ty.arr().is_some_and(|a| a.dynamic != 0) => {
+                    let a = ty.arr().unwrap();
+                    if !matches!(a.elem, Ty::Enum(_)) {
+                        return self.unsupported(
+                            n,
+                            "an array of this type with bounds only known when the simulation runs",
+                        );
+                    }
+                    // Zeroed: the first literal of the element type, its default value.
+                    // shortcut: the memory lasts until the statement that called the subprogram
+                    // ends, and its address does not survive a wait in a procedure.
+                    let size = self.size_v(&ty);
+                    self.temps = true;
+                    let addr = self.call(rt::rt_tmp as *const () as usize, &[size]);
+                    if let Some(init) = &init {
+                        let (t, v) = self.expr(init, Some(&ty))?;
+                        self.same_size(init, &t, &ty)?;
+                        self.store(addr, 0, &ty, v);
+                    }
+                    Obj::At(addr, ty.clone())
+                }
                 _ => {
                     let addr = self.cx.k.alloc(ty.size() as usize);
                     // SAFETY: `addr` was just allocated with this length.
@@ -3352,7 +3645,9 @@ impl<'a> Fx<'_, 'a, '_> {
                 }
             };
             let variable = kind == K::VARIABLE_DECL
-                || matches!(obj, Obj::Mem(..)) && !self.frames.is_empty() && !is_fixed;
+                || matches!(obj, Obj::Mem(..) | Obj::At(..))
+                    && !self.frames.is_empty()
+                    && !is_fixed;
             self.cx.define(d, obj, variable);
         }
         Ok(())
@@ -3690,7 +3985,7 @@ impl<'a> Fx<'_, 'a, '_> {
                             noff: V::K(0),
                             ty: ty.clone(),
                             konst: None,
-                            fixed: (0, ty.size()),
+                            fixed: (0, ty.extent()),
                             frozen: false,
                         };
                         fx.assign(&actual, &p, value, V::K(0), 0)?;
@@ -3997,6 +4292,15 @@ impl<'a> Fx<'_, 'a, '_> {
     }
 
     fn stmt(&mut self, n: &SyntaxNode) -> R<()> {
+        let done = self.statement(n);
+        // What the statement took for values whose size the code computed.
+        if self.frames.is_empty() && std::mem::take(&mut self.temps) {
+            self.call(rt::rt_tmp_free as *const () as usize, &[]);
+        }
+        done
+    }
+
+    fn statement(&mut self, n: &SyntaxNode) -> R<()> {
         self.set_loc(n);
         self.breakable(self.loc);
         match n.kind() {
@@ -4080,9 +4384,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     return self.err(n, &format!("`{}` is not a variable", target.text()));
                 }
                 let (ty, v) = self.expr(&value, Some(&p.ty))?;
-                if ty.size() != p.ty.size() {
-                    return self.err(n, "value of the wrong length");
-                }
+                self.same_size(n, &ty, &p.ty)?;
                 self.store(p.addr, 0, &p.ty, v);
                 Ok(())
             }
@@ -4339,22 +4641,60 @@ impl<'a> Fx<'_, 'a, '_> {
                         .map(|r| r.1.clone())
                         .or(self.frames[i].ret.clone());
                     let (t, v) = self.expr(&value, want.as_ref())?;
+                    let dynamic = |t: &Ty| t.arr().filter(|a| a.dynamic != 0).is_some();
                     let (addr, ty) = match self.frames[i].result.clone() {
                         Some(result) => result,
                         None => {
                             // The result of this call lives in memory of its own: calls do not nest in themselves.
                             let ty = want.filter(|w| w.constrained()).unwrap_or(t.clone());
-                            let result = (self.cx.k.alloc(ty.size() as usize) as usize, ty);
+                            let result = match ty.arr().filter(|a| a.dynamic != 0) {
+                                // A length that the code computes: the result is reached by a
+                                // pointer, and has bounds of its own.
+                                Some(a) => {
+                                    let ty = Ty::Arr(Rc::new(Arr {
+                                        base: a.base,
+                                        elem: a.elem.clone(),
+                                        dynamic: self.cx.k.alloc(16) as usize,
+                                        ..*a
+                                    }));
+                                    (self.cx.k.alloc(8) as usize, ty)
+                                }
+                                None => (self.cx.k.alloc(ty.size() as usize) as usize, ty),
+                            };
                             self.frames[i].result = Some(result.clone());
                             result
                         }
                     };
-                    if t.size() != ty.size() {
-                        // shortcut: one result length per call; needs results of dynamic length.
-                        return self
-                            .unsupported(n, "a function that returns arrays of different lengths");
+                    if let Some(a) = ty.arr().filter(|a| a.dynamic != 0) {
+                        let (size, slot) = (self.size_v(&t), V::K(a.dynamic as i64));
+                        let kept = self.temp_v(size);
+                        self.call(rt::rt_copy as *const () as usize, &[kept, v, size]);
+                        self.store(V::K(addr as i64), 0, &Ty::Int(0), kept);
+                        let (left, _, len) = self.bounds(t.arr().ok_or("internal: not an array")?);
+                        self.store(slot, 0, &Ty::Int(0), left);
+                        self.store(slot, 8, &Ty::Int(0), len);
+                    } else {
+                        if ty.arr().is_some() && (dynamic(&t) || t.size() != ty.size()) {
+                            // Not the length of the first `return`: this result is kept apart,
+                            // and the call picks it when it is the one that ran.
+                            let (pointer, slot) = match self.frames[i].varying {
+                                Some(slots) => slots,
+                                None => (self.cx.k.alloc(8) as usize, self.cx.k.alloc(16) as usize),
+                            };
+                            self.frames[i].varying = Some((pointer, slot));
+                            let size = self.size_v(&t);
+                            let kept = self.temp_v(size);
+                            self.call(rt::rt_copy as *const () as usize, &[kept, v, size]);
+                            self.store(V::K(pointer as i64), 0, &Ty::Int(0), kept);
+                            let (left, _, len) =
+                                self.bounds(t.arr().ok_or("internal: not an array")?);
+                            self.store(V::K(slot as i64), 0, &Ty::Int(0), left);
+                            self.store(V::K(slot as i64), 8, &Ty::Int(0), len);
+                        } else {
+                            self.same_size(n, &t, &ty)?;
+                            self.store(V::K(addr as i64), 0, &ty, v);
+                        }
                     }
-                    self.store(V::K(addr as i64), 0, &ty, v);
                 }
                 self.b.ins().jump(self.frames[i].exit, &[]);
                 let dead = self.b.create_block();

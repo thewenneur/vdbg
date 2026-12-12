@@ -81,6 +81,13 @@ fn static_sizes() {
     check("sizes", "sizes");
 }
 
+/// Sizes that the running code computes (slices by variables, `to_unsigned(x, n)`, strings
+/// cut and returned, returns of different lengths): the same messages as GHDL 4.1.
+#[test]
+fn run_time_sizes() {
+    check("dynamic", "dynamic");
+}
+
 #[test]
 fn records() {
     check("records", "records");

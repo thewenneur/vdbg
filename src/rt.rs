@@ -176,6 +176,10 @@ pub struct Kernel {
     vcd: Option<std::io::BufWriter<std::fs::File>>,
     vcd_time: u64,
     arena: Vec<Box<[u8]>>,
+    /// What `rt_tmp` gave since the last `rt_tmp_free`.
+    tmp: Vec<Box<[u8]>>,
+    /// How much of the last of them is in use: they are filled one after the other.
+    tmp_used: usize,
     /// The text of `line` variables; a variable holds its index plus one, or 0 before its first use.
     lines: Vec<String>,
     /// Open text files; a file object holds its index plus one, 0 when closed, -1 for `output`.
@@ -1351,6 +1355,53 @@ pub extern "C" fn rt_index(pos: i64, len: i64, loc: i64) -> i64 {
     pos
 }
 
+/// Memory that the code asked for a value whose size it computed, zeroed; `rt_tmp_free`
+/// gives it all back.
+pub extern "C" fn rt_tmp(bytes: i64) -> i64 {
+    let k = k();
+    let bytes = (bytes.max(1) as usize).next_multiple_of(8);
+    if k.tmp
+        .last()
+        .is_none_or(|last| last.len() - k.tmp_used < bytes)
+    {
+        k.tmp.push(vec![0; bytes.max(1 << 16)].into_boxed_slice());
+        k.tmp_used = 0;
+    }
+    let at = &mut k.tmp.last_mut().unwrap()[k.tmp_used..k.tmp_used + bytes];
+    at.fill(0);
+    k.tmp_used += bytes;
+    at.as_mut_ptr() as i64
+}
+
+pub extern "C" fn rt_tmp_free() -> i64 {
+    let k = k();
+    // The largest is kept for the next statement.
+    let last = k.tmp.len().saturating_sub(1);
+    k.tmp.drain(..last);
+    k.tmp_used = 0;
+    0
+}
+
+/// Checks a slice whose bounds the code computed: its position and length in an array of
+/// `len` elements. Gives its length, 0 for a null range.
+pub extern "C" fn rt_slice(pos: i64, slen: i64, len: i64, loc: i64) -> i64 {
+    if slen > 0 && (pos < 0 || pos + slen > len) {
+        let k = k();
+        let loc = k.locs[loc as usize].clone();
+        k.fatal(&format!("slice out of range at {loc}"));
+    }
+    slen.max(0)
+}
+
+pub extern "C" fn rt_same_size(a: i64, b: i64, loc: i64) -> i64 {
+    if a != b {
+        let k = k();
+        let loc = k.locs[loc as usize].clone();
+        k.fatal(&format!("value of the wrong length at {loc}"));
+    }
+    0
+}
+
 pub extern "C" fn rt_nonzero(v: i64, loc: i64) -> i64 {
     if v == 0 {
         let k = k();
@@ -1369,6 +1420,31 @@ pub extern "C" fn rt_copy(dst: i64, src: i64, len: i64) -> i64 {
 pub extern "C" fn rt_mem_eq(a: i64, b: i64, len: i64) -> i64 {
     // SAFETY: compiled code passes two buffers of `len` bytes.
     unsafe { (bytes(a, len) == bytes(b, len)) as i64 }
+}
+
+/// The result of a function whose `return`s give different lengths: the one kept apart
+/// when it ran, else the usual one, whose bounds are then written to `slot`.
+pub extern "C" fn rt_result(pointer: i64, usual: i64, left: i64, len: i64, slot: i64) -> i64 {
+    // SAFETY: compiled code passes an 8 byte slot and a 16 byte one.
+    unsafe {
+        let kept = std::ptr::replace(pointer as *mut i64, 0);
+        if kept != 0 {
+            return kept;
+        }
+        *(slot as *mut [i64; 2]) = [left, len];
+    }
+    usual
+}
+
+pub extern "C" fn rt_arr_eq(a: i64, alen: i64, b: i64, blen: i64) -> i64 {
+    // SAFETY: compiled code passes two buffers of these lengths.
+    unsafe { (bytes(a, alen) == bytes(b, blen)) as i64 }
+}
+
+pub extern "C" fn rt_fill(dst: i64, value: i64, len: i64) -> i64 {
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    unsafe { std::ptr::write_bytes(dst as *mut u8, value as u8, len.max(0) as usize) };
+    0
 }
 
 pub extern "C" fn rt_vec_logic(table: i64, dst: i64, a: i64, b: i64, len: i64) -> i64 {

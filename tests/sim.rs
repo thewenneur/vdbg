@@ -186,7 +186,10 @@ fn check_verilog_with(
     for file in data {
         std::fs::copy(tests.join(file), dir.join(file)).unwrap();
     }
-    let source = tests.join(format!("{name}.v"));
+    let mut source = tests.join(format!("{name}.v"));
+    if !source.exists() {
+        source.set_extension("sv");
+    }
     let mut args = vec!["vlog"];
     args.extend(vlog);
     args.push(source.to_str().unwrap());
@@ -248,6 +251,13 @@ fn verilog_include() {
 #[test]
 fn verilog_hierarchy() {
     check_verilog("verilog_hier", "hier_tb", false);
+}
+
+/// SystemVerilog for RTL (packages, `typedef`, `enum`, packed structs, casts, `inside`,
+/// `++`, `break`, `return`, `.*`): the same `$display` lines as Verilator 5.020.
+#[test]
+fn systemverilog_basics() {
+    check_verilog("sv_basic", "sv_basic_tb", false);
 }
 
 /// A VHDL entity instantiated from a Verilog testbench; the values were checked by hand.

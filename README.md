@@ -122,6 +122,20 @@ generics set by the parameters; a port without a range takes that of its wire.
 - names across the hierarchy, to read, assign or wait on: `dut.ready` from a
   testbench, `tb.limit` from an instance, `tb.dut.core.state` from the top.
 
+From SystemVerilog, in `.sv` files, what RTL usually needs:
+
+- packages with constants, types and functions, `import pkg::*;`,
+  `import pkg::name;` and `pkg::name` (compile a package before what uses it);
+- `typedef`, `enum` (its members are constants), packed `struct` with
+  `item.member` to read and assign, `logic`, `bit`, `int`, `byte`, `shortint`,
+  `longint` (types of two states start at 0);
+- `always_ff`, `always_comb`, `always_latch`, `unique`/`priority case`;
+- `'0`, `'1`, `'x`, `'z`, casts (`word_t'(x)`, `8'(x)`, `int'(x)`,
+  `signed'(x)`), `inside`, `$bits`;
+- `i++`, `i--`, `a += b` and the like, `for (int i = 0; ...)`, `break`,
+  `continue`, `return`;
+- `.*` and `.name` port connections.
+
 Nonblocking assignments take effect once everything that blocking and
 continuous assignments wake has run, as Verilog orders them: a clock made from
 another one (`assign gated = clk & en;`) still reads what the registers held
@@ -130,6 +144,8 @@ is an event at time 0; in a `.sv` file it is not.
 
 `tests/verilog.v`, `tests/verilog_gen.v`, `tests/verilog_inc.v` and
 `tests/verilog_hier.v` give the same `$display` lines as Icarus Verilog 12.
+`tests/sv_basic.sv` gives the same lines as Verilator 5.020 (which has two
+states only: where vdbg prints `x`, Verilator prints 0, and the test avoids it).
 
 ### A real design: PicoRV32
 
@@ -142,7 +158,9 @@ files hold, at every time after 0 except the one where `$finish` is called
 (Icarus finishes that time step, vdbg stops at once). 200 000 clock cycles
 take 2.3 s (Icarus: 3.2 s).
 
-Not yet: SystemVerilog types (`struct`, `enum`, interfaces, packages),
+Not yet: interfaces, classes, assertions, unpacked structs, unions, arrays
+of structs or of several dimensions, variables in a package, `inside` with
+unknown bits (gives 0 where the standard gives `x`),
 recursive tasks and functions, names into a generate block or into VHDL
 (`block.name`, a signal of an entity), string parameters (the file name of
 `$readmemh` is a literal), strengths, delays on assignments, vectors wider

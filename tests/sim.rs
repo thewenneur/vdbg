@@ -151,6 +151,10 @@ fn clean_up() {
         ini,
         "[Library]\nother = other\nold = x\n[vsim]\nResolution = ns\n"
     );
+    assert_eq!(
+        run(&dir, &["vdir", "-lib", "other"]).trim(),
+        "Library other\nARCHITECTURE rtl of counter\nARCHITECTURE sim of counter_tb\nENTITY counter\nENTITY counter_tb"
+    );
     run(&dir, &["vdel", "-all"]);
     assert!(!dir.join("work").exists());
     run(&dir, &["clean"]);

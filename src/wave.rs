@@ -8,16 +8,24 @@
 //! is not read at all, it is drawn as "many changes". So a view costs what the screen can
 //! show, not what the run wrote.
 //!
+//! The simulation does none of that itself: it appends each change as it is to a chunk
+//! of memory, and a thread of the store's own sorts the chunks into the blocks. What a
+//! view reads is what that thread has got to; `sync` waits for it.
+//!
 //! shortcut: the index lives in memory only, so the file serves the session that wrote it;
 //! write the index at the end of the file when waveforms are to be opened later.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 
 use crate::rt::Kind;
 
 const BLOCK: usize = 4096;
+/// How much the simulation hands over at a time.
+const CHUNK: usize = 1 << 16;
+/// In a chunk, in place of a signal: the time of the changes that follow.
+const TIME: u32 = u32::MAX;
 
 /// A signal: its name from the root, `/top/dut/signal`, and the bytes of its value, which
 /// are those of the kernel, `len` bytes from `off` in a net: one for each element of
@@ -60,12 +68,38 @@ struct Written {
     failed: Option<String>,
 }
 
+/// What the simulation has recorded since the last chunk it handed over: for each change
+/// the signal and its bytes, after the time when that differs from the change before.
+struct Pending {
+    chunk: Vec<u8>,
+    time: Option<u64>,
+    chunks: mpsc::SyncSender<Handed>,
+}
+
+enum Handed {
+    Chunk(Vec<u8>),
+    /// Answers when all that was handed over before is in the blocks.
+    Sync(mpsc::Sender<()>),
+}
+
+impl Pending {
+    fn hand_over(&mut self) {
+        let chunk = std::mem::replace(&mut self.chunk, Vec::with_capacity(CHUNK));
+        self.time = None;
+        if !chunk.is_empty() {
+            // The thread is gone with the store only.
+            let _ = self.chunks.send(Handed::Chunk(chunk));
+        }
+    }
+}
+
 pub struct Store {
     pub sigs: Vec<Sig>,
     /// The literals of the enumerations that `Kind::Enum` names.
     pub enums: Vec<Vec<String>>,
     /// The signals of each net: where their bytes start and end, and which they are.
     nets: Vec<Vec<(u32, u32, u32)>>,
+    pending: Mutex<Pending>,
     written: Mutex<Written>,
     reader: Mutex<File>,
 }
@@ -80,11 +114,10 @@ pub struct Seg {
     pub many: bool,
 }
 
-/// The kernel's side: holds the store while the changes of a net are written.
+/// The kernel's side: holds what is pending while the changes of a net are recorded.
 pub struct Changes<'a> {
-    sigs: &'a [Sig],
     nets: &'a [Vec<(u32, u32, u32)>],
-    written: MutexGuard<'a, Written>,
+    pending: MutexGuard<'a, Pending>,
 }
 
 fn varint(out: &mut Vec<u8>, mut n: u64) {
@@ -118,10 +151,43 @@ impl Changes<'_> {
         }
     }
 
+    pub fn change(&mut self, sig: usize, time: u64, value: &[u8]) {
+        let pending = &mut *self.pending;
+        if pending.time != Some(time) {
+            pending.time = Some(time);
+            pending.chunk.extend_from_slice(&TIME.to_le_bytes());
+            pending.chunk.extend_from_slice(&time.to_le_bytes());
+        }
+        pending.chunk.extend_from_slice(&(sig as u32).to_le_bytes());
+        pending.chunk.extend_from_slice(value);
+        if pending.chunk.len() >= CHUNK {
+            pending.hand_over();
+        }
+    }
+}
+
+impl Written {
+    /// The changes of a chunk, each to the block of its signal.
+    fn index(&mut self, sigs: &[Sig], chunk: &[u8]) {
+        let (mut at, mut time) = (0, 0);
+        while at < chunk.len() {
+            let sig = u32::from_le_bytes(chunk[at..at + 4].try_into().unwrap());
+            at += 4;
+            if sig == TIME {
+                time = u64::from_le_bytes(chunk[at..at + 8].try_into().unwrap());
+                at += 8;
+                continue;
+            }
+            let sig = sig as usize;
+            self.change(sig, &sigs[sig].kind, time, &chunk[at..at + sigs[sig].len]);
+            at += sigs[sig].len;
+        }
+    }
+
     /// A change is the time since the last one of the signal, twice, plus one when the
     /// value follows as it is; else the value is all '0' and '1' and follows as bits.
-    pub fn change(&mut self, sig: usize, time: u64, value: &[u8]) {
-        let w = &mut *self.written;
+    fn change(&mut self, sig: usize, kind: &Kind, time: u64, value: &[u8]) {
+        let w = self;
         if w.failed.is_some() {
             return;
         }
@@ -130,7 +196,7 @@ impl Changes<'_> {
             (track.first, track.last, track.gap) = (time, time, 0);
         }
         track.gap = track.gap.max(time - track.last);
-        let bits = self.sigs[sig].kind == Kind::Logic && value.iter().all(|b| matches!(b, 2 | 3));
+        let bits = *kind == Kind::Logic && value.iter().all(|b| matches!(b, 2 | 3));
         varint(&mut track.tail, (time - track.last) << 1 | !bits as u64);
         if bits {
             let byte = |bits: &[u8]| bits.iter().fold(0, |byte, b| byte << 1 | (b & 1));
@@ -214,20 +280,55 @@ impl Store {
             now: 0,
             failed: None,
         };
-        Ok(Arc::new(Store {
+        // A few chunks ahead at most: a simulation that records faster than the blocks
+        // are made waits, it does not fill the memory.
+        let (chunks, handed) = mpsc::sync_channel(16);
+        let pending = Pending {
+            chunk: Vec::with_capacity(CHUNK),
+            time: None,
+            chunks,
+        };
+        let store = Arc::new(Store {
             sigs,
             enums,
             nets,
+            pending: Mutex::new(pending),
             written: Mutex::new(written),
             reader: Mutex::new(reader),
-        }))
+        });
+        // The thread ends when the store goes, and its side of the channel with it.
+        let weak = Arc::downgrade(&store);
+        std::thread::Builder::new().spawn(move || {
+            for handed in handed {
+                match (handed, weak.upgrade()) {
+                    (Handed::Chunk(chunk), Some(store)) => {
+                        store.written.lock().unwrap().index(&store.sigs, &chunk)
+                    }
+                    (Handed::Sync(done), _) => _ = done.send(()),
+                    (_, None) => break,
+                }
+            }
+        })?;
+        Ok(store)
+    }
+
+    /// Waits until all that was recorded can be read. Not for each frame of a run that
+    /// is going on, which this would hold back.
+    pub fn sync(&self) {
+        let (done, wait) = mpsc::channel();
+        let mut pending = self.pending.lock().unwrap();
+        pending.hand_over();
+        let sent = pending.chunks.send(Handed::Sync(done));
+        drop(pending);
+        if sent.is_ok() {
+            let _ = wait.recv();
+        }
     }
 
     pub fn changes(&self) -> Changes<'_> {
         Changes {
-            sigs: &self.sigs,
             nets: &self.nets,
-            written: self.written.lock().unwrap(),
+            pending: self.pending.lock().unwrap(),
         }
     }
 
@@ -398,6 +499,7 @@ mod tests {
         w.change(1, 10, &bus(0x2C3)); // a second change at the same time
         w.change(1, 25, &[4; 11]); // all 'Z'
         drop(w);
+        store.sync();
         assert_eq!(store.at(1, 0), Some(vec![0; 11]));
         assert_eq!(store.at(1, 9), Some(vec![0; 11]));
         assert_eq!(store.at(1, 10), Some(bus(0x2C3)));
@@ -428,12 +530,14 @@ mod tests {
         cur[2] = 3;
         // Bytes 0 to 3 were written, and byte 2 changed: the bus, not the clock.
         store.changes().net(0, (0, 3), 7, &cur, Some(&prev));
+        store.sync();
         assert_eq!(store.at(0, 7), None);
         assert_eq!(store.at(1, 7), Some(cur[1..12].to_vec()));
         assert_eq!(store.at(2, 7), None, "its bytes were not written");
         cur[5] = 3;
         store.changes().net(0, (4, 12), 9, &cur, Some(&prev));
         store.changes().net(0, (0, 12), 11, &prev, None);
+        store.sync();
         assert_eq!(
             store.at(0, 11),
             Some(vec![2]),
@@ -453,6 +557,7 @@ mod tests {
             w.change(0, i * 5, &[2 + (i % 2) as u8]);
         }
         drop(w);
+        store.sync();
         let blocks = store.written.lock().unwrap().tracks[0].blocks.len();
         assert!(blocks > 100, "{blocks} blocks");
         // Zoomed in: each edge.

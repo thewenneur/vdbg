@@ -68,7 +68,14 @@ fn find(store: &Store, name: &str) -> Vec<usize> {
             });
             leaf.is_some_and(|leaf| !leaf.contains('/'))
         }
-        None => path.eq_ignore_ascii_case(wanted),
+        // The signal, or the elements of a record or of an array of this name.
+        None => {
+            let rest = path.get(wanted.len()..).filter(|_| {
+                path.get(..wanted.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(wanted))
+            });
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '(']))
+        }
     };
     let found = |wanted: &String| -> Vec<usize> {
         let sigs = store.sigs.iter().enumerate();
@@ -115,6 +122,12 @@ fn scopes(store: &Store) -> Vec<Scope> {
         scopes[i - 1].parent = scopes[i].depth > scopes[i - 1].depth;
     }
     scopes
+}
+
+/// The file and the line that a line of the transcript ends with: `... File: <file>(<line>)`.
+fn source_line(line: &str) -> Option<(&str, usize)> {
+    let (file, number) = line.rsplit_once(" File: ")?.1.rsplit_once('(')?;
+    Some((file, number.strip_suffix(')')?.parse().ok()?))
 }
 
 /// The wave setup as a script, which `do` also reads: an `add wave` for each signal.
@@ -203,6 +216,8 @@ struct App {
     cursor: u64,
     /// A second cursor, to measure from.
     marker: Option<u64>,
+    /// Where a drag on the ruler started and where it is: the times to zoom to.
+    range: Option<(f32, f32)>,
     /// The signal of the wave view that the keys work on.
     selected: Option<usize>,
     now: u64,
@@ -285,6 +300,10 @@ impl App {
                 }
                 Note::Idle(now) => {
                     (self.busy, self.now) = (false, now);
+                    // The run has stopped: all of it is there to read.
+                    if let Some(store) = &self.store {
+                        store.sync();
+                    }
                     self.forget();
                     if let Some(e) = self.store.as_ref().and_then(|s| s.failed()) {
                         self.lines
@@ -496,6 +515,13 @@ impl App {
             if ui.button("Step over").on_hover_text("step -over").clicked() {
                 self.send("step -over");
             }
+            if ui
+                .button("Restart")
+                .on_hover_text("restart -f: from time 0, with the same waves and breakpoints")
+                .clicked()
+            {
+                self.send("restart -f");
+            }
             if ui.button("Break").on_hover_text("Stops the run").clicked() {
                 rt::STOP.store(true, Ordering::Relaxed);
             }
@@ -526,20 +552,18 @@ impl App {
             }
             ui.separator();
             ui.label(format!("Now: {}", time_text(self.now)));
-            ui.label(format!("Cursor: {}", time_text(self.cursor)));
-            match self.marker {
-                Some(marker) => {
-                    let between = time_text(self.cursor.abs_diff(marker));
-                    ui.label(format!("Marker: {}  Between: {between}", time_text(marker)));
-                    if ui
-                        .small_button("x")
-                        .on_hover_text("Removes the marker")
-                        .clicked()
-                    {
-                        self.marker = None;
-                    }
+            ui.label(format!("Cursor: {}", time_text(self.cursor)))
+                .on_hover_text("Shift and click in the waves sets a marker to measure from");
+            if let Some(marker) = self.marker {
+                let between = time_text(self.cursor.abs_diff(marker));
+                ui.label(format!("Marker: {}  Between: {between}", time_text(marker)));
+                if ui
+                    .small_button("x")
+                    .on_hover_text("Removes the marker")
+                    .clicked()
+                {
+                    self.marker = None;
                 }
-                None => _ = ui.weak("Shift and click: a marker to measure from"),
             }
             if self.busy {
                 ui.spinner();
@@ -825,9 +849,18 @@ impl App {
         let transcript = egui::ScrollArea::vertical()
             .auto_shrink(false)
             .stick_to_bottom(true);
+        let mut show = None;
         transcript.show_rows(ui, row, self.lines.len(), |ui, rows| {
             for line in &self.lines[rows] {
                 let text = egui::RichText::new(line).monospace();
+                // A message tells where it comes from: a click shows that line.
+                if let Some((file, number)) = source_line(line) {
+                    let link = egui::Label::new(text.underline()).sense(egui::Sense::click());
+                    if ui.add(link).on_hover_text("Shows the line").clicked() {
+                        show = Some((file.to_string(), number));
+                    }
+                    continue;
+                }
                 // What went wrong is not to be missed among the notes.
                 ui.label(match line.strip_prefix("# ** ") {
                     Some(l) if l.starts_with("Error") || l.starts_with("Fatal") => {
@@ -840,6 +873,10 @@ impl App {
                 });
             }
         });
+        if let Some((file, number)) = show {
+            self.open(&file);
+            (self.jump, self.tab) = (Some(number), Tab::Source);
+        }
     }
 
     fn wave_view(&mut self, ui: &mut egui::Ui) {
@@ -851,7 +888,30 @@ impl App {
             let (ruler, painter) = ui.allocate_painter(size, egui::Sense::click_and_drag());
             self.traces = Some(ruler.rect.width());
             self.ruler(&painter, ruler.rect);
-            self.pointer(ui, &ruler);
+            // A drag on the ruler zooms to the times it covers.
+            let at = ruler.interact_pointer_pos().map(|p| p.x);
+            match (ruler.dragged() || ruler.drag_stopped(), at, self.range) {
+                (true, Some(x), range) => {
+                    let pressed = ui.input(|i| i.pointer.press_origin());
+                    let from = range.map_or(pressed.map_or(x, |p| p.x), |r| r.0);
+                    self.range = Some((from, x));
+                    let band = egui::Rect::from_x_y_ranges(
+                        from.min(x)..=from.max(x),
+                        ruler.rect.y_range(),
+                    );
+                    painter.rect_filled(band, 0.0, egui::Color32::from_white_alpha(40));
+                }
+                _ => self.pointer(ui, &ruler),
+            }
+            let dragged = self.range.take_if(|_| ruler.drag_stopped());
+            if let Some((from, to)) = dragged
+                && (to - from).abs() > 3.0
+            {
+                let left = (from.min(to) - ruler.rect.left()) as f64;
+                self.start += left * self.scale;
+                self.scale =
+                    (self.scale * (to - from).abs() as f64 / ruler.rect.width() as f64).max(1e-3);
+            }
         });
         ui.separator();
         egui::ScrollArea::vertical()
@@ -911,6 +971,15 @@ impl App {
                             self.trace(&painter, trace.rect, &store, v);
                         }
                         self.pointer(ui, &trace);
+                        if let Some(at) = trace.hover_pos() {
+                            let time = (at.x - trace.rect.left()) as f64 * self.scale;
+                            let time = (self.start + time).max(0.0) as u64;
+                            let value = store.at(v, time);
+                            let value = value.map_or(String::new(), |value| {
+                                shown(&store, v, &value, radix.as_deref())
+                            });
+                            trace.on_hover_text_at_pointer(format!("{value}\n{}", time_text(time)));
+                        }
                     });
                 }
                 if self.rows.is_empty() {
@@ -1167,6 +1236,7 @@ pub fn run(
             scale: 1e6,
             cursor: 0,
             marker: None,
+            range: None,
             selected: None,
             now: 0,
             busy: true,
@@ -1220,6 +1290,8 @@ mod tests {
         assert_eq!(find(&store, "*"), [0]);
         assert_eq!(find(&store, "/tb/dut/*"), [1, 2, 3]);
         assert_eq!(find(&store, "dut/r.count"), [3], "an element of a record");
+        assert_eq!(find(&store, "dut/r"), [3], "a record is its elements");
+        assert!(find(&store, "dut/sta").is_empty());
         assert_eq!(find(&store, "tb.dut.state"), [2]);
         assert!(find(&store, "nosuch").is_empty());
         let scopes = scopes(&store);
@@ -1240,6 +1312,9 @@ mod tests {
             "add wave /tb/clk\nadd wave /tb/dut/count\n"
         );
         assert_eq!(setup_paths(&setup_text(&setup)), setup);
+        let note = "#    Time: 216 ns  Iteration: 0  Process: /tb/stim File: /src/a b.vhd(62)";
+        assert_eq!(source_line(note), Some(("/src/a b.vhd", 62)));
+        assert_eq!(source_line("# ** Note: count = 4"), None);
         assert_eq!(time_text(0), "0 fs");
         assert_eq!(time_text(216_000_000), "216 ns");
         assert_eq!(time_text(7_546_985_000_000), "7.547 ms");

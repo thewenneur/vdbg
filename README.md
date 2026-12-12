@@ -56,7 +56,9 @@ written for ModelSim still runs.
 
 ![The window of vdbg: signals, waveforms and the Tcl shell](docs/window.png)
 
-- **Tcl shell** tab: the transcript, errors in red and warnings in yellow, and a command line that takes every
+- **Tcl shell** tab: the transcript, errors in red and warnings in yellow (a click on
+  a line that ends with `File: <file>(<line>)` shows that line in the Source
+  tab), and a command line that takes every
   command of "Scripts" below (`run 100 ns`, `examine`, `force`, `bp`, `do
   file.do`...), with the up and down arrows for the commands typed before.
   **Script** tab: an editor to write or open a script and run it.
@@ -65,9 +67,11 @@ written for ModelSim still runs.
 - **Objects**: the signals of that scope with their value at the cursor, or,
   with a text in the search box, the signals of the whole design whose path
   has it. Double click adds one to the waves, as `add wave <signal>` or
-  `add wave *` does.
+  `add wave *` does; the name of a record or of an array adds its elements.
 - **Waves**: click sets the cursor, the wheel moves in time, Ctrl and the
-  wheel zooms, as `+`, `-` and `F` (the whole run) do. A click on a name
+  wheel zooms, as `+`, `-` and `F` (the whole run) do; a drag on the ruler
+  zooms to the times it covers, and the pointer over a trace tells the value
+  and the time there. A click on a name
   selects the signal: the left and right arrows, or **< Edge** and **Edge
   >**, move the cursor to its change before or after, and Delete removes it.
   Shift and click sets a marker, and the time between it and the cursor
@@ -81,7 +85,7 @@ written for ModelSim still runs.
   The signals of the wave view stay through `restart` and a design loaded
   again, and come back in the next session: they are kept per top in
   `.vdbg/<top>.wave.do`, a script of `add wave` commands, with their radix.
-- **Run**, **Run all**, **Continue**, **Step**, and **Break**, which stops a
+- **Run**, **Run all**, **Continue**, **Step**, **Restart**, and **Break**, which stops a
   run that is going on.
 - **Source** tab: the source files; a click left of a line sets or removes
   its breakpoint, and a run that stops shows the line where it is.
@@ -91,8 +95,10 @@ The changes go to a store on disk with an index in memory (`src/wave.rs`), of
 which the window reads what it shows and no more: on NEORV32 (10 142 signals,
 154 million changes in 2 ms) a view of the whole run or of a few clock cycles
 is read in a few milliseconds at most, and the waves follow a run while it is
-going on. Recording costs about half the speed of that run again (58 s against
-39 s without, where a VCD file of the same signals takes 78 s).
+going on. The simulation only appends each change to a chunk of memory; a
+thread of the store sorts the chunks into blocks. Recording costs about a
+tenth of that run (48 s against 43 s without, where a VCD file of the same
+signals took twice the time of the run).
 
 A first version: bits and literals as they are, vectors in hexadecimal; the
 store is for the session that wrote it, not a file to open later.

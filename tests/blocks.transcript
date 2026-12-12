@@ -20,3 +20,16 @@
 #    Time: 49 ns  Iteration: 0  Process: /blk1/line__29 File: <tests>/blocks.vhd(32)
 # ** Note: '0''0' 8 5 100
 #    Time: 56 ns  Iteration: 0  Process: /blk1/line__29 File: <tests>/blocks.vhd(32)
+# Drivers for /blk1/n:
+#    Driver /blk1/b1/line__15 <tests>/blocks.vhd(15)
+# Drivers for /blk1/b1/q:
+#    Driver /blk1/b1/line__15 <tests>/blocks.vhd(15)
+# Drivers for /blk1/k:
+#    Driver /blk1/b2/b3/line__26 <tests>/blocks.vhd(26)
+# Readers for /blk1/clk:
+#    Process /blk1/line__5 <tests>/blocks.vhd(5)
+#    Process /blk1/b2/line__23 <tests>/blocks.vhd(23)
+# Readers for /blk1/b2/guard:
+#    Process /blk1/b2/line__21 <tests>/blocks.vhd(21)
+#    Process /blk1/b2/line__22 <tests>/blocks.vhd(22)
+#    Process /blk1/b2/line__23 <tests>/blocks.vhd(23)

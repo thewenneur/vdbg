@@ -849,7 +849,11 @@ fn function_at<T>(
 
 /// Compiles a process, or an instance's initialization (`NONE`), to run during the simulation.
 fn compile(cx: &mut Cx, proc: u32, body: impl FnOnce(&mut Fx) -> R<()>) -> R<()> {
-    let (_, id) = function(cx, proc, |fx| body(fx).map(|()| ((), true)))?;
+    // The kernel notes which process each driver belongs to.
+    let outer = std::mem::replace(&mut cx.k.compiling, Some(proc).filter(|p| *p != NONE));
+    let made = function(cx, proc, |fx| body(fx).map(|()| ((), true)));
+    cx.k.compiling = outer;
+    let (_, id) = made?;
     cx.funcs.extend(id.map(|id| (id, proc)));
     Ok(())
 }
@@ -5689,6 +5693,11 @@ impl<'a> Fx<'_, 'a, '_> {
             {
                 for id in child(&decl, K::IDENT_LIST).iter().flat_map(idents) {
                     let (d, key) = (self.decl_at(&id)?, identifier_key(id.text()));
+                    if let Some(Obj::Sig { net, off, ty }) = maps[1].get(&*key) {
+                        // The port is the signal it is mapped to, under its own name too.
+                        let name = format!("{}/{key}", self.cx.path);
+                        self.cx.probe(name, *net, *off, ty)?;
+                    }
                     if maps[1].contains_key(&*key) {
                         continue;
                     }
@@ -5761,6 +5770,19 @@ impl<'a> Fx<'_, 'a, '_> {
     }
 
     fn concurrent(&mut self, n: &SyntaxNode) -> R<()> {
+        let first = self.cx.k.procs.len();
+        let done = self.concurrent_stmt(n);
+        // Where each process it made is written; those of an instance know already.
+        let place = self.loc_text(n);
+        for proc in &mut self.cx.k.procs[first..] {
+            if proc.place.is_empty() {
+                proc.place = place.clone();
+            }
+        }
+        done
+    }
+
+    fn concurrent_stmt(&mut self, n: &SyntaxNode) -> R<()> {
         self.set_loc(n);
         let name = label(n).unwrap_or_else(|| {
             format!(

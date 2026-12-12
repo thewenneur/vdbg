@@ -1,0 +1,24 @@
+# vsim -c -do vcd file out.vcd; run -all; quit sizes
+# Loading sizes
+# ** Note: flat 0 = 3
+#    Time: 1 ns  Iteration: 0  Process: /sizes/line__42 File: <tests>/sizes.vhd(49)
+# ** Note: up 0 = 12
+#    Time: 1 ns  Iteration: 0  Process: /sizes/line__42 File: <tests>/sizes.vhd(52)
+# ** Note: nonzero
+#    Time: 1 ns  Iteration: 0  Process: /sizes/line__42 File: <tests>/sizes.vhd(54)
+# ** Note: flat 1 = 5
+#    Time: 1 ns  Iteration: 0  Process: /sizes/line__42 File: <tests>/sizes.vhd(49)
+# ** Note: up 1 = 9
+#    Time: 1 ns  Iteration: 0  Process: /sizes/line__42 File: <tests>/sizes.vhd(52)
+# ** Note: nonzero
+#    Time: 1 ns  Iteration: 0  Process: /sizes/line__42 File: <tests>/sizes.vhd(54)
+# ** Note: flat 2 = 10
+#    Time: 1 ns  Iteration: 0  Process: /sizes/line__42 File: <tests>/sizes.vhd(49)
+# ** Note: up 2 = 6
+#    Time: 1 ns  Iteration: 0  Process: /sizes/line__42 File: <tests>/sizes.vhd(52)
+# ** Note: nonzero
+#    Time: 1 ns  Iteration: 0  Process: /sizes/line__42 File: <tests>/sizes.vhd(54)
+# ** Note: v = 858
+#    Time: 1 ns  Iteration: 0  Process: /sizes/line__42 File: <tests>/sizes.vhd(57)
+# ** Note: ones = 6 3 13
+#    Time: 1 ns  Iteration: 0  Process: /sizes/line__42 File: <tests>/sizes.vhd(58)

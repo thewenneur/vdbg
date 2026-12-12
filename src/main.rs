@@ -69,6 +69,13 @@ fn libraries() -> Vec<(String, PathBuf)> {
             libs.push((name, PathBuf::from(path.trim())));
         }
     }
+    // As ModelSim does: a library made by `vlib <name>` here needs no mapping.
+    for entry in std::fs::read_dir(".").into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if entry.path().join(SOURCES).is_file() && libs.iter().all(|(n, _)| *n != name) {
+            libs.push((name, entry.path()));
+        }
+    }
     libs
 }
 

@@ -299,6 +299,12 @@ fn step_over() {
     transcript("over", 0);
 }
 
+/// `-g` values of every type, and the constructs open-logic's base library needed.
+#[test]
+fn generics() {
+    transcript("generics", 1);
+}
+
 /// Runs `tests/<name>.do` with the tests directory as `$1` and compares the transcript.
 fn transcript(name: &str, code: i32) {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");

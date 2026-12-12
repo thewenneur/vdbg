@@ -1,0 +1,46 @@
+# vsim -c -do do <tests>/generics.do <tests>
+-- Compiling entity gen
+-- Compiling architecture a
+-- Compiling entity red
+-- Compiling architecture a
+-- Compiling entity rng
+-- Compiling architecture a
+-- Compiling entity el
+-- Compiling architecture a
+-- Compiling entity blk
+-- Compiling architecture a
+-- Compiling entity fold
+-- Compiling architecture a
+# Loading gen
+# ** Note: width=31 name=hello (5)
+#    Time: 3 ns  Iteration: 0  Process: /gen/line__21 File: <tests>/generics.vhd(24)
+# ** Note: ratio*4=10 mask=165 poly'length=6 poly(left)='1' level='1' flag=true mode=warning code=9 letter=z
+#    Time: 3 ns  Iteration: 0  Process: /gen/line__21 File: <tests>/generics.vhd(25)
+# Loading red
+# ** Note: '0''1''0''1''0''1''1''0''1''0''0'
+#    Time: 1 ns  Iteration: 0  Process: /red/line__40 File: <tests>/generics.vhd(45)
+# ** Note: '1''1''0''0''0''1''1''0''1''1''1'
+#    Time: 2 ns  Iteration: 0  Process: /red/line__40 File: <tests>/generics.vhd(45)
+# ** Note: '0''X''X''1''X''X''1''0''X''0''X'
+#    Time: 3 ns  Iteration: 0  Process: /red/line__40 File: <tests>/generics.vhd(45)
+# Loading rng
+# ** Note: 2147483647 -2147483648 0 1 2147483647
+#    Time: 0 ns  Iteration: 0  Process: /rng/line__67 File: <tests>/generics.vhd(70)
+# ** Note: 5050 92 62
+#    Time: 0 ns  Iteration: 0  Process: /rng/line__67 File: <tests>/generics.vhd(72)
+# ** Note: 95 45 6
+#    Time: 0 ns  Iteration: 0  Process: /rng/line__67 File: <tests>/generics.vhd(80)
+# Loading el
+# ** Note: 5 5 15 283
+#    Time: 1 ns  Iteration: 0  Process: /el/line__93 File: <tests>/generics.vhd(99)
+# Loading blk
+# ** Note: 151
+#    Time: 2 ns  Iteration: 0  Process: /blk/line__123 File: <tests>/generics.vhd(128)
+# 0111
+# Loading fold
+# ** Note: dst'length=8 dst(1)='1'
+#    Time: 1 ns  Iteration: 0  Process: /fold/line__168 File: <tests>/generics.vhd(171)
+# Loading fold
+# ** Note: dst'length=4 dst(1)='1'
+#    Time: 1 ns  Iteration: 0  Process: /fold/line__168 File: <tests>/generics.vhd(171)
+# ** Error: (vsim) /fold: entity has no generic or port `none`

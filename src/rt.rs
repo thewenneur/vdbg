@@ -1608,6 +1608,14 @@ pub extern "C" fn rt_fill(dst: i64, value: i64, len: i64) -> i64 {
     0
 }
 
+/// The elements of a vector combined with the operator of `table`, from `start`.
+pub extern "C" fn rt_vec_reduce(table: i64, src: i64, len: i64, start: i64) -> i64 {
+    // SAFETY: compiled code passes an 81 byte table and a buffer of `len` bytes.
+    let (t, v) = unsafe { (bytes(table, 81), bytes(src, len)) };
+    let fold = |acc: u8, &b: &u8| t[acc as usize * 9 + b as usize];
+    v.iter().fold(start as u8, fold) as i64
+}
+
 pub extern "C" fn rt_vec_logic(table: i64, dst: i64, a: i64, b: i64, len: i64) -> i64 {
     // SAFETY: compiled code passes an 81 byte table and three buffers of `len` bytes.
     unsafe {

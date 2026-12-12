@@ -88,6 +88,13 @@ fn run_time_sizes() {
     check("dynamic", "dynamic");
 }
 
+/// Subprograms that call themselves, where elaboration can tell the depth (a vector halved
+/// at each level, a constant counted down): the same messages as GHDL 4.1.
+#[test]
+fn recursion() {
+    check("recursion", "recursion");
+}
+
 #[test]
 fn records() {
     check("records", "records");

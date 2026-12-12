@@ -293,6 +293,8 @@ struct Frame {
     result: Option<(usize, Ty)>,
     /// A later `return` gave another length than the first: its pointer and bounds slots.
     varying: Option<(usize, usize)>,
+    /// What elaboration knows of each parameter: its type, and its value when constant.
+    facts: Vec<(Option<Ty>, Option<i64>)>,
     /// `return` appends its string to the message buffer instead: the length is free.
     text: bool,
 }
@@ -307,6 +309,8 @@ struct Fx<'c, 'a, 'b> {
     resumes: Vec<Block>,
     /// The statement asked the kernel for temporary memory: it gives it back at its end.
     temps: bool,
+    /// A `return` ran whatever the simulation does: what follows it is not compiled.
+    dead: bool,
     loops: Vec<(Option<String>, Block, Block)>,
     /// The statement being compiled, for run-time error messages.
     loc: i64,
@@ -630,6 +634,7 @@ fn function<T>(
         frames: vec![],
         text_call: None,
         temps: false,
+        dead: false,
     };
     let done = body(&mut fx);
     // What a caller that tries another way after an error did not ask for is forgotten.
@@ -2872,14 +2877,6 @@ impl<'a> Fx<'_, 'a, '_> {
         n: &SyntaxNode,
         (file, body, formals, actuals, types): Candidate,
     ) -> R<Option<(Ty, V)>> {
-        if self
-            .frames
-            .iter()
-            .any(|f| f.file == file && f.body == body.text_range())
-        {
-            // shortcut: bodies are expanded at the call, so a subprogram cannot call itself; needs real calls.
-            return self.unsupported(n, "a recursive subprogram");
-        }
         if self.frames.len() > 64 {
             return self.err(n, "subprogram calls nested too deep");
         }
@@ -2996,6 +2993,39 @@ impl<'a> Fx<'_, 'a, '_> {
             let variable = matches!(obj, Obj::Mem(..)) && !aliased;
             bound.push((self.in_file(file, |fx| fx.decl_at(id))?, obj, variable));
         }
+        // A subprogram that calls itself is expanded in itself as long as elaboration knows
+        // something new of the parameters at each level (a shorter vector, another constant):
+        // the `if` that ends the recursion is then decided now.
+        let facts: Vec<(Option<Ty>, Option<i64>)> = bound
+            .iter()
+            .map(|(_, obj, _)| match obj {
+                Obj::Const(k, ty) => (Some(ty.clone()), Some(*k)),
+                Obj::Mem(_, ty) | Obj::At(_, ty) | Obj::Sig { ty, .. } => {
+                    (Some(ty.clone()).filter(|t| !t.dynamic()), None)
+                }
+            })
+            .collect();
+        let mut inside = self
+            .frames
+            .iter()
+            .filter(|f| f.file == file && f.body == body.text_range())
+            .peekable();
+        let again = inside.peek().is_some();
+        if inside.any(|f| f.facts == facts) {
+            // shortcut: needs subprograms compiled apart and called, with a frame for each call.
+            return self.unsupported(
+                n,
+                "a recursive subprogram whose depth is only known when the simulation runs",
+            );
+        }
+        // The names of the body stand for this call's objects until it ends.
+        let outer = again.then(|| {
+            (
+                self.cx.scope.clone(),
+                self.cx.vars.clone(),
+                self.cx.texts.clone(),
+            )
+        });
         for (d, obj, variable) in bound {
             self.cx.texts.remove(&d);
             self.cx.define(d, obj, variable);
@@ -3018,9 +3048,11 @@ impl<'a> Fx<'_, 'a, '_> {
             ret,
             result: None,
             varying: None,
+            facts,
             text,
         });
         let (loops, loc) = (std::mem::take(&mut self.loops), self.loc);
+        let dead = std::mem::take(&mut self.dead);
         let compiled = self.in_file(file, |fx| {
             let mut statements = false;
             for el in body.children_with_tokens() {
@@ -3034,8 +3066,11 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             Ok(())
         });
-        (self.loops, self.loc) = (loops, loc);
+        (self.loops, self.loc, self.dead) = (loops, loc, dead);
         let frame = self.frames.pop().unwrap();
+        if let Some((scope, vars, texts)) = outer {
+            (self.cx.scope, self.cx.vars, self.cx.texts) = (scope, vars, texts);
+        }
         compiled.map_err(|e| format!("{e}\n  called from {}", self.loc_text(n)))?;
         self.jump_to_new(exit);
         if spec.kind() != K::FUNCTION_SPEC {
@@ -4288,11 +4323,20 @@ impl<'a> Fx<'_, 'a, '_> {
         for s in nodes {
             self.stmt(&s)?;
         }
+        // The body of a loop or of a `case` alternative: what comes after may still run.
+        self.dead = false;
         Ok(())
     }
 
     fn stmt(&mut self, n: &SyntaxNode) -> R<()> {
+        if self.dead {
+            return Ok(());
+        }
         let done = self.statement(n);
+        // Only a `return`, or an `if` decided now around one, ends what follows for sure.
+        if !matches!(n.kind(), K::RETURN_STMT | K::IF_STMT | K::CASE_STMT) {
+            self.dead = false;
+        }
         // What the statement took for values whose size the code computed.
         if self.frames.is_empty() && std::mem::take(&mut self.temps) {
             self.call(rt::rt_tmp_free as *const () as usize, &[]);
@@ -4393,6 +4437,8 @@ impl<'a> Fx<'_, 'a, '_> {
                 let end = self.b.create_block();
                 let mut other: Option<Block> = None;
                 let (mut live, mut decided, mut open) = (true, false, true);
+                // A condition that the code tests: a `return` in a branch ends that branch only.
+                let mut tested = false;
                 for el in n.children_with_tokens() {
                     match (el.kind(), el.as_node()) {
                         (K::LABEL, _) => {}
@@ -4405,6 +4451,7 @@ impl<'a> Fx<'_, 'a, '_> {
                                 self.b.switch_to_block(o);
                                 open = true;
                             }
+                            self.dead &= !tested;
                             live = !decided;
                         }
                         // The node after `if` or `elsif` is the condition.
@@ -4427,6 +4474,7 @@ impl<'a> Fx<'_, 'a, '_> {
                                     self.b.switch_to_block(then);
                                     other = Some(next);
                                     live = true;
+                                    tested = true;
                                 }
                             }
                         }
@@ -4441,6 +4489,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     self.b.switch_to_block(o);
                     self.b.ins().jump(end, &[]);
                 }
+                self.dead &= !tested;
                 self.b.switch_to_block(end);
                 Ok(())
             }
@@ -4449,6 +4498,15 @@ impl<'a> Fx<'_, 'a, '_> {
                     return self.err(n, "case without a selector");
                 };
                 let (sty, sv) = self.expr(&selector, None)?;
+                // A selector known now (a length, a generic) leaves only its alternative.
+                if let (V::K(k), None) = (sv, sty.arr())
+                    && let Some(alt) = self.chosen(&sty, k, n)?
+                {
+                    for s in alt.children().filter(|c| c.kind() != K::CHOICES) {
+                        self.stmt(&s)?;
+                    }
+                    return Ok(());
+                }
                 let end = self.b.create_block();
                 for alt in n.children().filter(|c| c.kind() == K::CASE_ALTERNATIVE) {
                     let Some(choices) = child(&alt, K::CHOICES) else {
@@ -4699,10 +4757,45 @@ impl<'a> Fx<'_, 'a, '_> {
                 self.b.ins().jump(self.frames[i].exit, &[]);
                 let dead = self.b.create_block();
                 self.b.switch_to_block(dead);
+                self.dead = true;
                 Ok(())
             }
             _ => self.unsupported(n, "this statement"),
         }
+    }
+
+    /// The alternative of a `case` that a selector of this value takes, when all the choices
+    /// up to it are known now.
+    fn chosen(&mut self, sty: &Ty, k: i64, n: &SyntaxNode) -> R<Option<SyntaxNode>> {
+        for alt in n.children().filter(|c| c.kind() == K::CASE_ALTERNATIVE) {
+            let Some(choices) = child(&alt, K::CHOICES) else {
+                continue;
+            };
+            if has(&choices, K::OTHERS_KW) {
+                return Ok(Some(alt));
+            }
+            for choice in choices.children() {
+                let hit = if choice.kind() == K::RANGE_EXPR {
+                    let (V::K(l), down, V::K(r)) = self.range(&choice)? else {
+                        return Ok(None);
+                    };
+                    if down {
+                        r <= k && k <= l
+                    } else {
+                        l <= k && k <= r
+                    }
+                } else {
+                    let (_, V::K(c)) = self.expr(&choice, Some(sty))? else {
+                        return Ok(None);
+                    };
+                    c == k
+                };
+                if hit {
+                    return Ok(Some(alt));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Jumps to `body` when the selector equals one of the choices, else to `next`.

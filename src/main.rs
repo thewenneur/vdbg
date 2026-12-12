@@ -670,7 +670,7 @@ impl Session {
             // `add wave` and `log` name when designs get too big for that.
             let waves = std::env::temp_dir().join(format!("vdbg-{}.vcd", std::process::id()));
             match design.k.open_vcd(&waves.to_string_lossy()) {
-                Ok(()) => rt::note(rt::Note::Loaded(waves)),
+                Ok(()) => rt::note(rt::Note::Loaded(waves, design.k.sources())),
                 Err(e) => out!("# ** Warning: no waveforms: {e}"),
             }
         }
@@ -809,6 +809,7 @@ impl tcl::Host for Session {
                         rt::Stop::Break(loc) => {
                             let k = &self.design.as_ref().unwrap().k;
                             let (process, at) = k.whereabouts(loc);
+                            rt::note(rt::Note::Break(at.to_string()));
                             let (file, line) = at.rsplit_once('(').unwrap_or((at, ""));
                             let line = line.trim_end_matches(')');
                             say(&format!("Break in Process {process} at {file} line {line}"));
@@ -883,6 +884,8 @@ impl tcl::Host for Session {
                 if design.k.set_break(file, line, name == "bp") == 0 {
                     return fail(format!("{name}: no statement at line {line} of `{file}`"));
                 }
+                let breaks = design.k.breaks().into_iter().map(String::from);
+                rt::note(rt::Note::Breaks(breaks.collect()));
             }
             // `when [-label <label>] {condition} {commands}`; alone, lists them.
             ("when", []) => {

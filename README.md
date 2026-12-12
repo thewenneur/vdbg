@@ -60,9 +60,10 @@ so existing scripts work unchanged.
   wheel zooms. Right click on a name removes the signal.
 - **Run**, **Run all**, **Continue**, **Step**, and **Break**, which stops a
   run that is going on.
+- **Source** tab: the source files; a click left of a line sets or removes
+  its breakpoint, and a run that stops shows the line where it is.
 
-A first version: no source view yet (breakpoints are set with `bp`), values in
-hexadecimal only, enumerations shown by position, and every signal is recorded
+A first version: values in hexadecimal only, enumerations shown by position, and every signal is recorded
 through a VCD file read whole, which limits it to small and medium runs.
 Checked on Linux under X11 with a software renderer; not on Windows, macOS or
 Wayland. Without a display, `vsim` runs as with `-c`. `cargo build
@@ -296,8 +297,7 @@ nothing is silently ignored. The main gaps, in the order planned:
 4. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,
    `std_logic_arith`, fixed and floating point).
 5. The rest of Verilog and SystemVerilog (see "Verilog").
-6. The window: source view with breakpoints, radix, an indexed waveform
-   format for long runs.
+6. The window: radix, an indexed waveform format for long runs.
 
 Known shortcuts are marked `shortcut:` in the code, each with the condition
 under which it must be replaced. The ones a user can meet:

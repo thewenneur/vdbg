@@ -1029,12 +1029,14 @@ impl tcl::Host for Session {
                 // the like hold for the signals after them; other options are skipped,
                 // with their value.
                 let (mut radix, mut words) = ("", signals.iter());
+                let mut curve = false;
                 // The signals after `-group <name>` go into that group.
                 let mut place = String::new();
                 while let Some(&word) = words.next() {
                     match word.trim_start_matches('-') {
                         _ if !word.starts_with('-') && radix.is_empty() => {
-                            rt::note(rt::Note::Wave(format!("{place}{word}")))
+                            let analog = if curve { "-analog " } else { "" };
+                            rt::note(rt::Note::Wave(format!("{place}{analog}{word}")))
                         }
                         _ if !word.starts_with('-') => {
                             let radix = if radix.starts_with("hex") {
@@ -1042,18 +1044,19 @@ impl tcl::Host for Session {
                             } else {
                                 radix
                             };
-                            rt::note(rt::Note::Wave(format!("{place}-radix {radix} {word}")))
+                            let analog = if curve { "-analog " } else { "" };
+                            rt::note(rt::Note::Wave(format!(
+                                "{place}{analog}-radix {radix} {word}"
+                            )))
                         }
                         "radix" => radix = words.next().copied().unwrap_or(""),
                         // `-format analog-step` and the like: drawn as a curve.
                         "format" => {
-                            if words
-                                .next()
-                                .is_some_and(|f| f.to_ascii_lowercase().starts_with("analog"))
-                            {
-                                radix = "analog";
-                            }
+                            let format = words.next().copied().unwrap_or("");
+                            curve = format.to_ascii_lowercase().starts_with("analog");
                         }
+                        // As the window writes it in its setup file.
+                        "analog" => curve = true,
                         "hex" | "hexadecimal" | "binary" | "octal" | "decimal" | "unsigned"
                         | "symbolic" => radix = &word[1..],
                         "divider" | "group" => {
@@ -1283,7 +1286,8 @@ impl tcl::Host for Session {
                     _ => vdel(args),
                 };
                 match done {
-                    Ok(0) => {}
+                    // The Library tab of the window reads the libraries again.
+                    Ok(0) => window("library".into()),
                     Ok(_) => return fail(format!("{name} failed")),
                     Err(e) => return fail(e),
                 }

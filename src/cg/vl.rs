@@ -781,6 +781,7 @@ fn width(sc: &Scope, n: &VNode) -> R<(u32, bool)> {
         {
             Ok((64, false))
         }
+        VK::NAME_REF if is_system(n, "$random") => Ok((32, true)),
         VK::NAME_REF | VK::FIELD_EXPR => match find(sc, n.text().to_string().trim()) {
             Some(Sym::Param(_)) => Ok((32, true)),
             _ => {
@@ -821,7 +822,9 @@ fn width(sc: &Scope, n: &VNode) -> R<(u32, bool)> {
             match (name.as_str(), arg) {
                 ("$signed", Some(a)) => Ok((width(sc, &a)?.0, true)),
                 ("$unsigned", Some(a)) => Ok((width(sc, &a)?.0, false)),
-                ("$clog2" | "$bits" | "$test$plusargs" | "$value$plusargs", _) => Ok((32, true)),
+                ("$clog2" | "$bits" | "$random" | "$test$plusargs" | "$value$plusargs", _) => {
+                    Ok((32, true))
+                }
                 ("$time" | "$realtime" | "$stime", _) => Ok((64, false)),
                 _ if let Some(Sym::Sub(decl)) = find(sc, &name) => {
                     let body = inner(sc, Some(&decl));
@@ -898,6 +901,19 @@ impl Fx<'_, '_, '_> {
         ))
     }
 
+    /// An expression as an index: far out of range when it has unknown bits.
+    fn vindex(&mut self, sc: &Scope, n: &VNode) -> R<V> {
+        if let Ok(v) = konst(sc, n) {
+            return Ok(V::K(v));
+        }
+        let (w, signed) = width(sc, n)?;
+        let a = self.vev(sc, n, w, signed)?;
+        Ok(self.call(
+            rt::rt_vl_index as *const () as usize,
+            &[a, V::K(w as i64), V::K(signed as i64)],
+        ))
+    }
+
     /// Whether an expression is true.
     fn vcond(&mut self, sc: &Scope, n: &VNode) -> R<V> {
         let (w, signed) = width(sc, n)?;
@@ -925,7 +941,7 @@ impl Fx<'_, '_, '_> {
         let s = base.sig;
         let down = s.left >= s.right;
         if s.elems > 0 {
-            let i = self.vint(sc, &k[1])?;
+            let i = self.vindex(sc, &k[1])?;
             let e = if s.aleft <= s.aright {
                 self.ibin(Op::Sub, i, V::K(s.aleft))
             } else {
@@ -946,7 +962,7 @@ impl Fx<'_, '_, '_> {
                 span(konst(sc, &k[1])?, konst(sc, &k[2])?),
             ),
             (3, _, up) => {
-                let (i, w) = (self.vint(sc, &k[1])?, konst(sc, &k[2])?.max(1));
+                let (i, w) = (self.vindex(sc, &k[1])?, konst(sc, &k[2])?.max(1));
                 // `[i +: w]` goes up from i, `[i -: w]` down from i.
                 let first = match (up, down) {
                     (true, true) => self.ibin(Op::Add, i, V::K(w - 1)),
@@ -955,7 +971,7 @@ impl Fx<'_, '_, '_> {
                 };
                 (first, w as u32)
             }
-            _ => (self.vint(sc, &k[1])?, 1),
+            _ => (self.vindex(sc, &k[1])?, 1),
         };
         let rel = if down {
             self.ibin(Op::Sub, V::K(s.left), first)
@@ -1100,6 +1116,20 @@ impl Fx<'_, '_, '_> {
                     &[dst, V::K(64), t],
                 );
                 Ok(self.vresize(dst, 64, w, false))
+            }
+            VK::NAME_REF | VK::CALL_EXPR
+                if n.text().to_string().trim_start().starts_with("$random") =>
+            {
+                if let Some(seed) = kid(n, VK::ARG_LIST).and_then(|a| a.children().next()) {
+                    return unsupported(sc, &seed, "a seed for `$random`");
+                }
+                let v = self.call(rt::rt_vl_random as *const () as usize, &[]);
+                let dst = self.temp(32);
+                self.call(
+                    rt::rt_num_from_int as *const () as usize,
+                    &[dst, V::K(32), v],
+                );
+                Ok(self.vresize(dst, 32, w, signed))
             }
             VK::NAME_REF | VK::FIELD_EXPR => match find(sc, n.text().to_string().trim()) {
                 Some(Sym::Param(v)) => Ok(self.vconst(&bits_of(v as i128, w))),
@@ -1727,7 +1757,11 @@ impl Fx<'_, '_, '_> {
             }
             text(self, &literal);
         }
-        self.call(rt::rt_vl_print as *const () as usize, &[]);
+        let newline = !n.text().to_string().trim_start().starts_with("$write");
+        self.call(
+            rt::rt_vl_print as *const () as usize,
+            &[V::K(newline as i64)],
+        );
         Ok(())
     }
 
@@ -2023,7 +2057,7 @@ impl Fx<'_, '_, '_> {
                         self.wait(Some(vec![]), None, V::K(-1))
                     }
                     // Every signal is in the waveform file that `vcd file` asks for.
-                    "$dumpfile" | "$dumpvars" | "$timeformat" => Ok(()),
+                    "$dumpfile" | "$dumpvars" | "$timeformat" | "$fflush" => Ok(()),
                     "$readmemh" | "$readmemb" => {
                         let [file, memory, range @ ..] = args.as_slice() else {
                             return verr(sc, n, &format!("`{name}` needs a file and a memory"));
@@ -2531,6 +2565,14 @@ pub(super) fn instance(
                     }
                     .fill(X);
                 }
+                // The port is the signal it is connected to, under a name of its own.
+                cx.k.add_probe(rt::Probe {
+                    name: format!("{}/{name}", sc.path),
+                    net: c.net,
+                    off: c.off as usize,
+                    len: c.w as usize,
+                    kind: Kind::Logic,
+                });
                 Sig {
                     left: range.0,
                     right: range.1,

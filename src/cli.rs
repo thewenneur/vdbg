@@ -61,6 +61,8 @@ pub enum Command {
     Vsim(Vsim),
     /// Delete a library
     Vdel(Vdel),
+    /// List the design units of the libraries
+    Vdir(Vdir),
     /// Delete every library of the current directory and of `modelsim.ini`
     ///
     /// Only what vdbg wrote is removed: a directory that holds other files is kept.
@@ -198,6 +200,13 @@ pub struct Vdel {
     /// The library to delete
     #[arg(long, value_name = "LIBRARY", default_value = "work")]
     pub lib: String,
+}
+
+#[derive(Args)]
+pub struct Vdir {
+    /// The only library to list
+    #[arg(long, value_name = "LIBRARY")]
+    pub lib: Option<String>,
 }
 
 #[derive(Args)]

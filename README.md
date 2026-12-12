@@ -47,6 +47,7 @@ written for ModelSim still runs.
 | `vcom [-work <lib>] [-93\|-2008\|-2019] <files>` | syntax and name errors are reported as `** Error: file(line): ...`; the default standard is 2008 |
 | `vlog [-work <lib>] [+incdir+<dir>] [+define+<NAME>[=<value>]] <files>` | Verilog files; see "Verilog" below for what is simulated |
 | `vdel -all [-lib <lib>]` | deletes a library |
+| `vdir [-lib <lib>]` | lists the design units of the libraries, each as `KIND name` |
 | `vdbg clean` | deletes every library: `work` and those mapped in `modelsim.ini` |
 | `vsim -c [-debug] [-do <commands or file>] [-g<name>=<value>] [+<plusarg>[=<value>]] [<top>]` | loads the top if one is named, runs the scripts, then reads commands from standard input; see "Scripts" |
 
@@ -98,6 +99,9 @@ written for ModelSim still runs.
   state moves the cursor to the next time it is entered. It is drawn from
   the recorded values, so it shows what the run did, not what the source
   allows.
+  The **Library** tab lists the design units of each library, as `vdir`
+  does; a double click on an entity or a module simulates it, and
+  **Refresh** reads the libraries again after a compilation.
   The **List** tab shows the signals of the wave view as a table, a line for
   each time one of them changes, from the start or from the cursor; a click
   on a line moves the cursor there. `add list` adds signals as `add wave`
@@ -113,6 +117,10 @@ written for ModelSim still runs.
   opens them later in the window, without the design. The file is in a
   format of vdbg's own, not ModelSim's WLF. A file that is cut short is
   refused, and one that is damaged inside reads as far as it goes.
+  `dataset open <file>` compares the run with one that was saved: where a
+  signal of the wave view differs from the saved run, its trace is red, and
+  **< Diff** and **Diff >** move the cursor from one difference to the next;
+  `dataset close` ends that.
   A `wave.do` saved by ModelSim loads with `do`: its `WaveRestoreZoom` and
   `WaveRestoreCursors` set the view and the cursor. `wave zoom full | in |
   out | range <from> <to>`, `wave cursor time -time <t>`, `delete wave
@@ -155,7 +163,7 @@ whole command line:
     run -all
     quit
 
-- Commands of the simulator: `vlib`, `vmap`, `vcom`, `vlog`, `vdel`, `vsim`,
+- Commands of the simulator: `vlib`, `vmap`, `vcom`, `vlog`, `vdel`, `vdir`, `vsim`,
   `run [-all | <time> [unit]]`, `vcd file <path>`, `echo`, `do <file>
   [arguments]` (`$1`, `$2`... and `$argc` in the file), `onerror {commands}`
   (`resume` goes on with the next command), `quietly`, `quit [-sim] [-code

@@ -333,8 +333,17 @@ fn locals() {
     transcript("locals", 1);
 }
 
+/// Real signals: examined, forced, and written to the waveform file.
+#[test]
+fn reals() {
+    let dir = transcript("reals", 0);
+    let vcd = std::fs::read_to_string(dir.join("r.vcd")).unwrap();
+    assert!(vcd.contains("$var real 64 p0 x $end"), "{vcd}");
+    assert!(vcd.contains("\nr7.25 p0\n"), "{vcd}");
+}
+
 /// Runs `tests/<name>.do` with the tests directory as `$1` and compares the transcript.
-fn transcript(name: &str, code: i32) {
+fn transcript(name: &str, code: i32) -> std::path::PathBuf {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let dir = std::env::temp_dir().join(format!("vdbg-test-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -352,6 +361,7 @@ fn transcript(name: &str, code: i32) {
         std::fs::write(&golden, &out).unwrap();
     }
     assert_eq!(out, std::fs::read_to_string(&golden).unwrap_or_default());
+    dir
 }
 
 /// Verilog alone: the `$display` lines were checked against Icarus Verilog 12.

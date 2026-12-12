@@ -1378,6 +1378,7 @@ impl tcl::Host for Session {
                         (rt::Kind::Logic, 1) => "a bit of logic".to_string(),
                         (rt::Kind::Logic, bits) => format!("a vector of {bits} bits of logic"),
                         (rt::Kind::Int, _) => "an integer".to_string(),
+                        (rt::Kind::Real, _) => "a real number".to_string(),
                         (rt::Kind::Enum(of), _) => {
                             format!("an enumeration: {}", design.k.enums[*of as usize].join(" "))
                         }

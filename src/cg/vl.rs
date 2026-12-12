@@ -2298,6 +2298,7 @@ fn new_signal(
             kind: Kind::Logic,
             left,
             down: left >= right,
+            signed: ty.signed,
         });
     }
     if elems != 0 && !name.is_empty() {
@@ -2595,6 +2596,7 @@ pub(super) fn instance(
                     kind: Kind::Logic,
                     left: range.0,
                     down: range.0 >= range.1,
+                    signed,
                 });
                 Sig {
                     left: range.0,

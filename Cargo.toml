@@ -20,6 +20,7 @@ cranelift-native = "0.131"
 # Already built for vfl-project: the regular expressions of Tcl's `regexp` and `regsub`.
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "unicode-case", "unicode-perl"] }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "clipboard"], optional = true }
+clap = { version = "4.6.10", features = ["derive", "wrap_help"] }
 
 [profile.release]
 lto = "thin"

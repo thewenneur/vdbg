@@ -565,8 +565,9 @@ impl<'a> Cx<'a> {
     fn probe(&mut self, name: String, net: u32, off: u32, ty: &Ty) -> R<()> {
         let mut leaves = vec![];
         self.leaves(name.clone(), off, ty, &mut leaves)?;
-        for (name, off, len, kind, left, down) in leaves {
+        for (name, off, len, kind, left, down, signed) in leaves {
             self.k.add_probe(rt::Probe {
+                signed,
                 name,
                 net,
                 off: off as usize,
@@ -607,11 +608,12 @@ impl<'a> Cx<'a> {
         name: String,
         off: u32,
         ty: &Ty,
-        out: &mut Vec<(String, u32, usize, Kind, i64, bool)>,
+        out: &mut Vec<(String, u32, usize, Kind, i64, bool, bool)>,
     ) -> R<()> {
         let kind = match (self.cls(ty), ty) {
             (Cls::Logic | Cls::LVec | Cls::Uns | Cls::Sgn, _) => Kind::Logic,
             (Cls::Int, _) => Kind::Int,
+            (Cls::Real, _) => Kind::Real,
             (_, Ty::Enum(d)) => Kind::Enum(self.enum_table(*d)?),
             (_, Ty::Rec(r)) => {
                 for (field, foff, fty) in &r.fields {
@@ -640,6 +642,7 @@ impl<'a> Cx<'a> {
             kind,
             ty.arr().map_or(0, |a| a.left),
             ty.arr().is_none_or(|a| a.down),
+            self.cls(ty) == Cls::Sgn,
         ));
         Ok(())
     }
@@ -1031,7 +1034,7 @@ impl<'a> Fx<'_, 'a, '_> {
         }
         let mut leaves = vec![];
         self.cx.leaves(name, 0, ty, &mut leaves)?;
-        for (name, off, len, kind, left, down) in leaves {
+        for (name, off, len, kind, left, down, _) in leaves {
             self.cx.k.vars.push(rt::Var {
                 proc: self.proc,
                 scope: scope.to_string(),

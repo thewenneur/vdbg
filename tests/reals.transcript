@@ -1,0 +1,11 @@
+# vsim -c -do do <tests>/reals.do <tests>
+-- Compiling entity r
+-- Compiling architecture a
+# Loading r
+# 0.5
+# /r/x: a real number
+# 1.25
+# ** Note: 7.250000e+00
+#    Time: 2 ns  Iteration: 0  Process: /r/line__9 File: <tests>/reals.vhd(11)
+# 7.25
+# -4

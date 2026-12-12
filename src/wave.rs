@@ -348,7 +348,8 @@ impl Store {
                 match sig.kind {
                     Kind::Logic => 0,
                     Kind::Int => 1,
-                    Kind::Enum(of) => 2 + of as u64,
+                    Kind::Real => 2,
+                    Kind::Enum(of) => 3 + of as u64,
                 },
             );
             [track.first, track.last, track.gap]
@@ -399,12 +400,13 @@ impl Store {
             let kind = match index.number()? {
                 0 => Kind::Logic,
                 1 => Kind::Int,
-                of if ((of - 2) as usize) < enums.len() => Kind::Enum((of - 2) as u32),
+                2 => Kind::Real,
+                of if ((of - 3) as usize) < enums.len() => Kind::Enum((of - 3) as u32),
                 _ => return Err(Index::bad()),
             };
             // A value is read into `len` bytes: more than a block has is not a value.
             let sized = match kind {
-                Kind::Int => len == 8,
+                Kind::Int | Kind::Real => len == 8,
                 _ => len > 0 && len <= 1 << 24,
             };
             if !sized {

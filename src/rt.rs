@@ -16,6 +16,8 @@ pub const FS_PER_NS: u64 = 1_000_000;
 /// How a net is written to a waveform file.
 #[derive(Clone, PartialEq)]
 pub enum Kind {
+    /// 8 bytes: an `f64`.
+    Real,
     Logic,
     Int,
     /// Enumeration literals, by position.
@@ -34,6 +36,9 @@ pub struct Probe {
     /// The index of the first element of a vector, and whether its range goes `downto`.
     pub left: i64,
     pub down: bool,
+    /// A vector that is read as a signed number: the window picks its radix by it.
+    #[allow(dead_code)]
+    pub signed: bool,
 }
 
 /// A variable of a process, or of a subprogram expanded in it: its bytes are at `addr`,
@@ -378,6 +383,8 @@ pub fn value_text(kind: &Kind, bytes: &[u8], radix: &str, enums: &[Vec<String>])
     };
     match kind {
         Kind::Int => number(i64::from_le_bytes(bytes[..8].try_into().unwrap()), 32),
+        // shortcut: the shortest text that reads back as the same value; check Questa's digits.
+        Kind::Real => format!("{:?}", f64::from_le_bytes(bytes[..8].try_into().unwrap())),
         Kind::Enum(e) => match (radix, enums[*e as usize].get(bytes[0] as usize)) {
             ("symbolic", Some(literal)) => literal.trim_matches('\'').to_string(),
             _ => number(bytes[0] as i64, 8),
@@ -577,6 +584,7 @@ impl Kernel {
             let (ty, bits) = match p.kind {
                 Kind::Logic => ("wire", p.len),
                 Kind::Enum(e) if self.enums[e as usize].len() == 2 => ("wire", 1),
+                Kind::Real => ("real", 64),
                 _ => ("integer", 32),
             };
             // A vector carries its range, as in ModelSim's files: `data [7:0]`.
@@ -659,6 +667,10 @@ impl Kernel {
                 Kind::Enum(e) if self.enums[e as usize].len() == 2 => format!("{}p{i}\n", cur[0]),
                 // shortcut: enumerations are dumped as their position, until the dump is FST or carries names.
                 Kind::Enum(_) => format!("b{:b} p{i}\n", cur[0]),
+                Kind::Real => format!(
+                    "r{:?} p{i}\n",
+                    f64::from_le_bytes(cur[..8].try_into().unwrap())
+                ),
                 Kind::Int => format!(
                     "b{:b} p{i}\n",
                     i64::from_le_bytes(cur[..8].try_into().unwrap()) as u32
@@ -1189,6 +1201,10 @@ impl Kernel {
             _ => None,
         };
         match &probe.kind {
+            Kind::Real => {
+                let v = text.parse::<f64>().map_err(|_| bad())?;
+                Ok(v.to_le_bytes().to_vec())
+            }
             Kind::Int => {
                 let v = match based {
                     Some((radix, digits)) => i64::from_str_radix(digits, radix),

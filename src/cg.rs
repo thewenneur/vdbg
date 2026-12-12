@@ -58,7 +58,7 @@ struct Rec {
     fields: Vec<(String, u32, Ty)>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Arr {
     base: DeclId,
     elem: Ty,
@@ -268,6 +268,8 @@ struct Cx<'a> {
     texts: HashMap<DeclId, (FileId, SyntaxNode)>,
     /// Subprograms compiled apart, for calls of themselves that the running code decides.
     apart: Vec<Apart>,
+    /// The values that `-g` gives to the generics of the top, as written.
+    given: HashMap<String, String>,
     /// For each process compiled for debugging: where it counts the subprogram calls it is in.
     depths: HashMap<u32, usize>,
     vl: vl::State,
@@ -780,6 +782,8 @@ fn instance(
         std::mem::replace(&mut cx.path, path),
     );
     let result = compile(cx, NONE, |fx| {
+        // For the top only: the instances inside find none left.
+        let mut given = std::mem::take(&mut fx.cx.given);
         fx.cx.file = fx.cx.an.units()[ent as usize].file;
         let entity = fx.cx.unit_node(ent)?;
         for decl in entity
@@ -842,9 +846,17 @@ fn instance(
                             ty: ty.clone(),
                         }
                     }
-                    None => match &default {
-                        Some(init) => fx.constant(Some(&ty), init)?,
-                        None => return fx.err(&decl, &format!("generic `{key}` has no value")),
+                    None => match (given.remove(&key), &default) {
+                        (Some(text), _) => {
+                            let value = fx
+                                .given(&ty, &text)
+                                .map_err(|e| format!("generic {key}={text}: {e}"))?;
+                            fx.bind(&decl, &key, &ty, value, false)?
+                        }
+                        (None, Some(init)) => fx.constant(Some(&ty), init)?,
+                        (None, None) => {
+                            return fx.err(&decl, &format!("generic `{key}` has no value"));
+                        }
                     },
                 };
                 fx.cx.define(d, obj, false);
@@ -852,6 +864,7 @@ fn instance(
         }
         if let Some(name) = generics
             .keys()
+            .chain(given.keys())
             .chain(ports.keys())
             .chain(wires.keys())
             .next()
@@ -1300,39 +1313,19 @@ impl<'a> Fx<'_, 'a, '_> {
         else {
             return self.err(ind, "missing type mark");
         };
-        let (mark, constraint) = match inner.kind() {
-            K::CALL_EXPR => (
-                inner.children().next().unwrap_or(inner.clone()),
-                args(&inner).into_iter().next(),
-            ),
-            _ => (inner.clone(), None),
-        };
+        // `t(0 to 3)`, and `t(0 to 3)(7 downto 0)` when the elements are arrays of any
+        // length: the constraints from the outside in.
+        let (mut mark, mut constraints) = (inner.clone(), vec![]);
+        while mark.kind() == K::CALL_EXPR {
+            constraints.insert(0, args(&mark).into_iter().next());
+            mark = mark.children().next().unwrap_or(mark.clone());
+        }
         let Some((d, _)) = self.target(&mark) else {
             return self.err(&mark, "unknown type");
         };
         let mut ty = self.mark(d)?;
-        if let Some(c) = constraint {
-            let Some(a) = ty.arr() else {
-                return self.err(&c, "constraint on a type that is not an array");
-            };
-            ty = match self.krange(&c) {
-                Ok((left, down, len)) => a.with(left, down, len),
-                Err(e) if self.frames.is_empty() => return Err(e),
-                // In a subprogram, bounds may depend on what the code computes.
-                Err(_) => {
-                    let (l, down, r) = self.range(&c)?;
-                    let len = match down {
-                        true => self.ibin(Op::Sub, l, r),
-                        false => self.ibin(Op::Sub, r, l),
-                    };
-                    let len = self.ibin(Op::Add, len, V::K(1));
-                    let len = self.call(
-                        rt::rt_slice as *const () as usize,
-                        &[V::K(0), len, len, V::K(self.loc)],
-                    );
-                    self.sized(a, l, down, len)
-                }
-            };
+        if let [first, rest @ ..] = constraints.as_slice() {
+            ty = self.constrain(&ty, first.as_ref(), rest)?;
         }
         if let (Ty::Int(_), Some(rc)) = (&ty, child(ind, K::RANGE_CONSTRAINT))
             && let Some(left) = rc
@@ -1343,6 +1336,73 @@ impl<'a> Fx<'_, 'a, '_> {
             ty = Ty::Int(self.kint(&left)?);
         }
         Ok(ty)
+    }
+
+    /// An array type with a range for its index, and others for the indexes of its elements.
+    fn constrain(
+        &mut self,
+        ty: &Ty,
+        c: Option<&SyntaxNode>,
+        inner: &[Option<SyntaxNode>],
+    ) -> R<Ty> {
+        let (Some(a), Some(c)) = (ty.arr(), c) else {
+            return match c {
+                Some(c) => self.err(c, "constraint on a type that is not an array"),
+                None => Err("internal: empty constraint".into()),
+            };
+        };
+        // The elements first: the array is made of them.
+        let mut a = a.clone();
+        if let [first, rest @ ..] = inner {
+            a.elem = self.constrain(&a.elem.clone(), first.as_ref(), rest)?;
+        }
+        let a = &a;
+        Ok(match self.krange(c) {
+            Ok((left, down, len)) => a.with(left, down, len),
+            Err(e) if self.frames.is_empty() => return Err(e),
+            // In a subprogram, bounds may depend on what the code computes.
+            Err(_) => {
+                let (l, down, r) = self.range(c)?;
+                let len = match down {
+                    true => self.ibin(Op::Sub, l, r),
+                    false => self.ibin(Op::Sub, r, l),
+                };
+                let len = self.ibin(Op::Add, len, V::K(1));
+                let len = self.call(
+                    rt::rt_slice as *const () as usize,
+                    &[V::K(0), len, len, V::K(self.loc)],
+                );
+                self.sized(a, l, down, len)
+            }
+        })
+    }
+
+    /// The range of the integer type or subtype that `n` names: `natural`, or a
+    /// `subtype index is integer range 7 downto 0`.
+    fn type_range(&mut self, n: &SyntaxNode) -> R<Option<(V, bool, V)>> {
+        let Some((d, decl)) = self.target(n) else {
+            return Ok(None);
+        };
+        if !matches!(decl.kind, DeclKind::Type | DeclKind::Subtype) {
+            return Ok(None);
+        }
+        if self.cx.std_name(d) == Some("integer") {
+            // 32 bits wide, as in ModelSim, whatever the bundled package says.
+            let (low, high) = (i32::MIN as i64, i32::MAX as i64);
+            return Ok(Some((V::K(low), false, V::K(high))));
+        }
+        let node = self.decl_node(decl, &[K::SUBTYPE_DECL, K::TYPE_DECL])?;
+        self.in_file(decl.file, |fx| {
+            if let Some(range) = node.descendants().find(|c| c.kind() == K::RANGE_EXPR) {
+                return fx.range(&range).map(Some);
+            }
+            // A subtype without a range of its own has the one of its type.
+            let mark = child(&node, K::SUBTYPE_INDICATION).and_then(|i| i.children().next());
+            match mark {
+                Some(mark) => fx.type_range(&mark),
+                None => Ok(None),
+            }
+        })
     }
 
     /// The type of an attribute's prefix: a type mark or an object.
@@ -1416,6 +1476,10 @@ impl<'a> Fx<'_, 'a, '_> {
                 // shortcut: positions stand for the literals, so a loop over an enumeration type has an
                 // integer parameter; give the parameter the enumeration type when its 'image is needed.
                 Ty::Enum(d) => Ok((V::K(0), false, V::K(self.cx.literals(d)?.len() as i64 - 1))),
+                Ty::Int(_) => match self.type_range(n)? {
+                    Some(range) => Ok(range),
+                    None => self.unsupported(n, "a range given by this name"),
+                },
                 _ => self.unsupported(n, "a range given by this type"),
             },
             _ => self.unsupported(n, "this kind of range"),
@@ -1591,7 +1655,13 @@ impl<'a> Fx<'_, 'a, '_> {
                         .filter(|(_, l)| matches!(l, V::S(_))),
                     None => None,
                 };
+                // `v(7 downto 0)`, `v(w'range)`, or `v(index_t)` with the name of a subtype.
+                let subtype = matches!(arg.kind(), K::NAME | K::SELECTED_NAME)
+                    && self.target(arg).is_some_and(|(_, decl)| {
+                        matches!(decl.kind, DeclKind::Type | DeclKind::Subtype)
+                    });
                 let is_range = arg.kind() == K::RANGE_EXPR
+                    || subtype
                     || arg.kind() == K::ATTRIBUTE_NAME && self.range(arg).is_ok();
                 // The bounds of a slice known now, if they are.
                 let known = match (is_range && fixed && moving.is_none()).then(|| self.krange(arg))
@@ -2066,6 +2136,25 @@ impl<'a> Fx<'_, 'a, '_> {
                 out
             }
             (K::QQ, Cls::Logic) => return Ok((self.bool_ty(), self.is_one(v))),
+            // VHDL-2008: an operator before a vector combines its elements.
+            (
+                K::AND_KW | K::OR_KW | K::XOR_KW | K::NAND_KW | K::NOR_KW | K::XNOR_KW,
+                Cls::LVec | Cls::Uns | Cls::Sgn,
+            ) => {
+                let elem = ty.arr().ok_or("internal: not an array")?.elem.clone();
+                let (table, start) = match op.kind() {
+                    K::AND_KW | K::NAND_KW => (&rt::AND, 3),
+                    K::OR_KW | K::NOR_KW => (&rt::OR, 2),
+                    _ => (&rt::XOR, 2),
+                };
+                let args = [V::K(table.as_ptr() as i64), v, size, V::K(start)];
+                let mut v = self.call(rt::rt_vec_reduce as *const () as usize, &args);
+                if matches!(op.kind(), K::NAND_KW | K::NOR_KW | K::XNOR_KW) {
+                    let at = self.ibin(Op::Add, V::K(rt::NOT.as_ptr() as i64), v);
+                    v = self.load_at(at, &elem);
+                }
+                return Ok((elem, v));
+            }
             _ => return self.unsupported(n, &format!("`{}` on this type", op.text())),
         };
         Ok((ty, v))
@@ -2549,6 +2638,16 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             "length" | "left" | "right" | "high" | "low" => {
                 let ty = self.prefix_ty(&prefix)?;
+                if let (Ty::Int(_), Some((left, down, right))) = (&ty, self.type_range(&prefix)?) {
+                    let v = match attr.as_str() {
+                        "left" => left,
+                        "right" => right,
+                        "high" | "low" if (attr == "high") == down => left,
+                        "high" | "low" => right,
+                        _ => return self.err(n, "'length of something that is not an array"),
+                    };
+                    return Ok((ty, v));
+                }
                 match (&ty, attr.as_str()) {
                     (Ty::Arr(a), _) if a.dynamic != 0 => {
                         let (left, right, len) = self.bounds(a);
@@ -2615,6 +2714,31 @@ impl<'a> Fx<'_, 'a, '_> {
             }
         };
         match name {
+            // std_logic_misc: the elements of a vector combined into one.
+            "and_reduce" | "or_reduce" | "xor_reduce" | "nand_reduce" | "nor_reduce"
+            | "xnor_reduce" => {
+                argc(self, 1)?;
+                let (ty, v) = self.expr(&args[0], None)?;
+                let elem = ty.arr().map(|a| a.elem.clone());
+                let Some(elem) = elem.filter(|e| self.cx.cls(e) == Cls::Logic) else {
+                    return self.err(n, &format!("`{name}` expects a std_logic vector"));
+                };
+                // What an empty vector gives: '1' for `and`, '0' otherwise.
+                let (table, start) = match name {
+                    "and_reduce" | "nand_reduce" => (&rt::AND, 3),
+                    "or_reduce" | "nor_reduce" => (&rt::OR, 2),
+                    _ => (&rt::XOR, 2),
+                };
+                let size = self.size_v(&ty);
+                let table = V::K(table.as_ptr() as i64);
+                let args = [table, v, size, V::K(start)];
+                let mut v = self.call(rt::rt_vec_reduce as *const () as usize, &args);
+                if matches!(name, "nand_reduce" | "nor_reduce" | "xnor_reduce") {
+                    let at = self.ibin(Op::Add, V::K(rt::NOT.as_ptr() as i64), v);
+                    v = self.load_at(at, &elem);
+                }
+                Ok((elem, v))
+            }
             "rising_edge" | "falling_edge" => {
                 argc(self, 1)?;
                 let (p, net) = self.signal(&args[0])?;
@@ -3414,6 +3538,43 @@ impl<'a> Fx<'_, 'a, '_> {
         }
     }
 
+    /// The condition of an `if`, computed now when it calls functions on nothing but generics
+    /// and constants (`if not compareNoCase(Mode_g, "fast")`): the branch that is never taken
+    /// may not even fit the types that the generics gave.
+    fn settled(&mut self, n: &SyntaxNode) -> R<V> {
+        let known = |fx: &Self, t: SyntaxToken| {
+            let mut kinds = fx
+                .targets(&t)
+                .into_iter()
+                .filter_map(|d| fx.cx.an.decl(d))
+                .map(|d| d.kind);
+            kinds.all(|k| {
+                matches!(
+                    k,
+                    DeclKind::Constant
+                        | DeclKind::Generic { .. }
+                        | DeclKind::EnumLiteral
+                        | DeclKind::Function
+                        | DeclKind::GenerateParameter
+                )
+            })
+        };
+        // shortcut: only outside subprograms, where every constant is known at elaboration.
+        let try_now = self.frames.is_empty()
+            && n.descendants().any(|d| d.kind() == K::CALL_EXPR)
+            && n.descendants_with_tokens()
+                .filter_map(|e| e.into_token())
+                .filter(|t| matches!(t.kind(), K::IDENT | K::EXT_IDENT))
+                .all(|t| known(self, t));
+        if try_now
+            && let Some(Obj::Const(k, ty)) = self.fixed(Some(&self.bool_ty()), n)
+            && self.cx.cls(&ty) == Cls::Bool
+        {
+            return Ok(V::K(k));
+        }
+        self.cond(n)
+    }
+
     /// Appends the text of a report message to the kernel's message buffer.
     fn msg(&mut self, n: &SyntaxNode) -> R<()> {
         if let Some((file, actual)) = self.text_param(n) {
@@ -3982,6 +4143,81 @@ impl<'a> Fx<'_, 'a, '_> {
         Ok(())
     }
 
+    /// A value written after `-g`, read as the type of its generic: `8`, `16#FF#`, `true`,
+    /// `idle`, `2.5`, `10ns`, `hello`, `0101`.
+    fn given(&mut self, ty: &Ty, text: &str) -> R<Obj> {
+        let bare = text.trim().trim_matches('"');
+        let literal = |fx: &Self, d: DeclId, word: &str| -> R<i64> {
+            let quoted = format!("'{word}'");
+            let found = (fx.cx.literals(d)?.iter())
+                .position(|l| l.eq_ignore_ascii_case(word) || *l == quoted);
+            found
+                .map(|i| i as i64)
+                .ok_or_else(|| format!("`{word}` is not a value of the generic's type"))
+        };
+        match (self.cx.cls(ty), ty) {
+            (Cls::Int, _) => {
+                let digits = bare.replace('_', "");
+                let value = match digits.trim_end_matches('#').split_once('#') {
+                    Some((base, digits)) => base
+                        .parse()
+                        .ok()
+                        .and_then(|base| i64::from_str_radix(digits, base).ok()),
+                    None => digits.parse().ok(),
+                };
+                let value = value.ok_or("expected an integer")?;
+                Ok(Obj::Const(value, ty.clone()))
+            }
+            (Cls::Real, _) => {
+                let x: f64 = bare.parse().map_err(|_| "expected a real number")?;
+                Ok(Obj::Const(x.to_bits() as i64, Ty::Real))
+            }
+            (Cls::Time, _) => {
+                let text = bare.replace(' ', "").to_ascii_lowercase();
+                let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+                let unit = match &text[digits.len()..] {
+                    "fs" => 1.0,
+                    "ps" => 1e3,
+                    "ns" => 1e6,
+                    "us" => 1e9,
+                    "ms" => 1e12,
+                    "sec" => 1e15,
+                    _ => return Err("expected a time, as 10ns".into()),
+                };
+                let x: f64 = digits.parse().map_err(|_| "expected a time, as 10ns")?;
+                Ok(Obj::Const((x * unit).round() as i64, Ty::Time))
+            }
+            (_, Ty::Enum(d)) => Ok(Obj::Const(literal(self, *d, bare)?, ty.clone())),
+            // A string, or a vector written as its elements: `0101`.
+            (_, Ty::Arr(a)) if matches!(a.elem, Ty::Enum(_)) => {
+                let Ty::Enum(d) = a.elem else { unreachable!() };
+                let values = if d == self.cx.character {
+                    // shortcut: the characters of Latin-1, each one byte.
+                    bare.chars()
+                        .map(|c| Ok(c as i64))
+                        .collect::<R<Vec<i64>>>()?
+                } else {
+                    (bare.chars())
+                        .map(|c| literal(self, d, &c.to_string()))
+                        .collect::<R<Vec<i64>>>()?
+                };
+                let len = values.len() as u32;
+                // The bounds of a value written out; `bind` checks them against the generic's.
+                let ty = match d == self.cx.character {
+                    true => a.with(1, false, len),
+                    false => a.with(len as i64 - 1, true, len),
+                };
+                let addr = self.cx.k.alloc(values.len()) as usize;
+                for (i, v) in values.iter().enumerate() {
+                    // SAFETY: `addr` was just allocated with this length.
+                    unsafe { *(addr as *mut u8).add(i) = *v as u8 };
+                }
+                Ok(Obj::Mem(addr, ty))
+            }
+            _ => Err("a value of this type cannot be given on the command line yet".into()),
+        }
+    }
+
     /// An actual bound to a port or generic, seen with the formal's type.
     fn bind(
         &mut self,
@@ -4098,6 +4334,15 @@ impl<'a> Fx<'_, 'a, '_> {
                 fx.wait(Some(reads), None, V::K(-1))
             }),
             K::COMPONENT_INSTANTIATION_STMT => self.instantiate(n, &name),
+            // Declarations of its own around concurrent statements.
+            // shortcut: no generics, ports nor guard; they are refused as declarations.
+            K::BLOCK_STMT => {
+                let path = self.cx.path.clone();
+                self.cx.path = format!("{path}/{name}");
+                let done = self.region(n);
+                self.cx.path = path;
+                done
+            }
             K::FOR_GENERATE_STMT => {
                 let (Some(id), Some(range), Some(body)) = (
                     idents(n).next(),
@@ -4758,7 +5003,7 @@ impl<'a> Fx<'_, 'a, '_> {
                                 live = false;
                                 continue;
                             }
-                            match self.cond(c)? {
+                            match self.settled(c)? {
                                 V::K(0) => live = false,
                                 V::K(_) => (live, decided) = (true, true),
                                 c => {
@@ -5422,6 +5667,7 @@ pub fn build(
         globals: HashMap::new(),
         texts: HashMap::new(),
         apart: vec![],
+        given: HashMap::new(),
         depths: HashMap::new(),
         vl: vl::State::default(),
         vars: HashSet::new(),
@@ -5458,28 +5704,15 @@ pub fn build(
         .find_entity(&name)
         .ok_or_else(|| format!("no entity `{name}` in the compiled libraries"))?;
     let arch = cx.find_arch(ent, arch.as_deref())?;
-    let mut top_generics = HashMap::new();
-    for (key, value) in generics {
-        let obj = match value.to_ascii_lowercase().as_str() {
-            "true" => Obj::Const(1, Ty::Enum(cx.boolean)),
-            "false" => Obj::Const(0, Ty::Enum(cx.boolean)),
-            v => Obj::Const(
-                v.parse().map_err(|_| {
-                    format!(
-                        "generic {key}={value}: only integer and boolean values are supported yet"
-                    )
-                })?,
-                Ty::Int(0),
-            ),
-        };
-        top_generics.insert(identifier_key(key), obj);
-    }
+    cx.given = (generics.iter())
+        .map(|(key, value)| (identifier_key(key), value.clone()))
+        .collect();
     instance(
         &mut cx,
         ent,
         arch,
         format!("/{name}"),
-        top_generics,
+        HashMap::new(),
         HashMap::new(),
         HashMap::new(),
     )?;

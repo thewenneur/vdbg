@@ -174,7 +174,10 @@ the design.
 ## What works
 
 - Entities, architectures, generics, ports, component and entity
-  instantiation, `for ... generate` and `if ... generate`.
+  instantiation, `for ... generate` and `if ... generate`, `block` (without
+  generics, ports or a guard). `-g<name>=<value>` sets a generic of the top
+  of any type: numbers (`16#FF#`, `2.5`), `10ns`, enumeration literals,
+  `true`, text for a string, `0101` for a vector.
 - Processes with sensitivity lists, `process (all)`, and `wait on / until /
   for`; concurrent, conditional and sequential signal assignments, with
   `after`, `transport` and several waveform elements; concurrent assertions.
@@ -325,7 +328,7 @@ nothing is silently ignored. The main gaps, in the order planned:
 2. In a subprogram that calls itself to a depth that only the running code
    decides: a `wait`, signal parameters, parameters of a size that the code
    computes. User-defined operators.
-3. `block`, configurations, aliases, deferred constants,
+3. Generics, ports and guards of a `block`, configurations, aliases, deferred constants,
    shared variables.
 4. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,
    `std_logic_arith`, fixed and floating point).

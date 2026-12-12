@@ -57,10 +57,13 @@ so existing scripts work unchanged.
 - **Objects**: the signals by scope, with their value at the cursor; double
   click adds one to the waves, as `add wave <signal>` or `add wave *` does.
 - **Waves**: click sets the cursor, the wheel moves in time, Ctrl and the
-  wheel zooms. Right click on a name removes the signal.
+  wheel zooms. Right click on a name removes the signal or sets its radix
+  (hex, binary, octal, decimal, unsigned, symbolic), as `add wave -radix
+  <radix> <signal>` or `add wave -hex <signal>` does; the other options of
+  `add wave` in a `wave.do` written by ModelSim are skipped.
   The signals of the wave view stay through `restart` and a design loaded
   again, and come back in the next session: they are kept per top in
-  `.vdbg/<top>.wave.do`, a script of `add wave` commands.
+  `.vdbg/<top>.wave.do`, a script of `add wave` commands, with their radix.
 - **Run**, **Run all**, **Continue**, **Step**, and **Break**, which stops a
   run that is going on.
 - **Source** tab: the source files; a click left of a line sets or removes
@@ -310,7 +313,7 @@ nothing is silently ignored. The main gaps, in the order planned:
 4. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,
    `std_logic_arith`, fixed and floating point).
 5. The rest of Verilog and SystemVerilog (see "Verilog").
-6. The window: radix, waveform files to open later, a tree of scopes.
+6. The window: waveform files to open later, a tree of scopes.
 
 Known shortcuts are marked `shortcut:` in the code, each with the condition
 under which it must be replaced. The ones a user can meet:

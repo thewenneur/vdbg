@@ -1,0 +1,32 @@
+one
+two three 9 0
+last 4 0
+1
+one
+two three
+last
+1
+can not find channel named "file3"
+1
+0
+a 3 b 2 2 3 0 a b 3 2
+a 3 b 20 c {x 5 y {6 7}} l {p q} n 5
+6 7 0 1
+b 20 c {y {6 7}} n 5
+a 1 b 3 c 4
+a 2 z 9
+a=3
+b=20
+c=y {6 7}
+l=p q
+n=5
+1
+key "nope" not known in dictionary
+ab ac
+4
+12 abc 31 3.5
+255 10
+1
+65
+42 abc
+1

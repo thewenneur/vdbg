@@ -47,13 +47,14 @@ enum Slot {
 }
 
 /// The commands of Tcl that this interpreter has.
-pub const COMMANDS: [&str; 54] = [
-    "regexp", "regsub", "after", "append", "array", "break", "catch", "cd", "clock", "concat",
-    "continue", "error", "eval", "exec", "exit", "expr", "file", "for", "foreach", "format",
-    "global", "if", "incr", "info", "join", "lappend", "lassign", "lindex", "linsert", "list",
-    "llength", "lrange", "lreverse", "lsearch", "lsort", "package", "proc", "puts", "pwd",
-    "rename", "return", "set", "source", "split", "string", "subst", "switch", "unset", "uplevel",
-    "upvar", "variable", "while", "lrepeat", "lreplace",
+pub const COMMANDS: [&str; 62] = [
+    "dict", "scan", "open", "close", "gets", "read", "eof", "flush", "regexp", "regsub", "after",
+    "append", "array", "break", "catch", "cd", "clock", "concat", "continue", "error", "eval",
+    "exec", "exit", "expr", "file", "for", "foreach", "format", "global", "if", "incr", "info",
+    "join", "lappend", "lassign", "lindex", "linsert", "list", "llength", "lrange", "lreverse",
+    "lsearch", "lsort", "package", "proc", "puts", "pwd", "rename", "return", "set", "source",
+    "split", "string", "subst", "switch", "unset", "uplevel", "upvar", "variable", "while",
+    "lrepeat", "lreplace",
 ];
 
 pub struct Interp {
@@ -68,6 +69,8 @@ pub struct Interp {
     /// Whether a top-level command shows what it returns, as ModelSim's transcript does;
     /// `quietly` turns it off for one command.
     pub echo: bool,
+    /// The files that `open` returned, by channel name, and whether a read met their end.
+    files: HashMap<String, (std::io::BufReader<std::fs::File>, bool)>,
 }
 
 impl Default for Interp {
@@ -79,6 +82,7 @@ impl Default for Interp {
             skip: 0,
             depth: 0,
             echo: true,
+            files: HashMap::new(),
         }
     }
 }
@@ -504,6 +508,151 @@ fn function(name: &str, args: &[Num]) -> Result<Num, Flow> {
 }
 
 /// `format`: the conversions of C.
+/// The value at a path of keys in a dictionary, which is a list of keys and values.
+fn dict_get(dict: &str, keys: &[String]) -> Result<Option<String>, Flow> {
+    let mut value = dict.to_string();
+    for key in keys {
+        let pairs = list(&value)?;
+        if pairs.len() % 2 == 1 {
+            return error("missing value to go with key");
+        }
+        // The last of two equal keys wins, as when a dictionary is built from a list.
+        match pairs.chunks(2).rev().find(|p| p[0] == *key) {
+            Some(pair) => value = pair[1].clone(),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(value))
+}
+
+/// What becomes of a value of a dictionary, `None` when it is not there or is removed.
+type Change<'a> = &'a mut dyn FnMut(Option<&str>) -> Result<Option<String>, Flow>;
+
+/// A dictionary with the value at a path of keys changed by `change`: `None` removes it.
+fn dict_put(dict: &str, keys: &[String], change: Change) -> Result<String, Flow> {
+    let mut pairs = list(dict)?;
+    if pairs.len() % 2 == 1 {
+        return error("missing value to go with key");
+    }
+    let at = (0..pairs.len()).step_by(2).find(|i| pairs[*i] == keys[0]);
+    let old = at.map(|i| pairs[i + 1].as_str());
+    let new = match keys.len() {
+        1 => change(old)?,
+        _ => Some(dict_put(old.unwrap_or(""), &keys[1..], change)?),
+    };
+    match (at, new) {
+        (Some(i), Some(new)) => pairs[i + 1] = new,
+        (None, Some(new)) => pairs.extend([keys[0].clone(), new]),
+        (Some(i), None) => drop(pairs.drain(i..i + 2)),
+        (None, None) => {}
+    }
+    Ok(join(&pairs))
+}
+
+/// The dictionaries merged into one, each key once: a later value replaces an earlier one.
+fn dict_merge(dicts: &[String]) -> Result<String, Flow> {
+    let mut dict = String::new();
+    for more in dicts {
+        let pairs = list(more)?;
+        if pairs.len() % 2 == 1 {
+            return error("missing value to go with key");
+        }
+        for pair in pairs.chunks(2) {
+            dict = dict_put(&dict, &pair[..1], &mut |_| Ok(Some(pair[1].clone())))?;
+        }
+    }
+    Ok(dict)
+}
+
+/// `scan`: the fields of `text` that the conversions of `spec` read, `None` for one that
+/// `%*` skips or that the text ended before.
+fn scan(text: &str, spec: &str) -> Result<Vec<Option<String>>, Flow> {
+    let text: Vec<char> = text.chars().collect();
+    let (mut at, mut out) = (0, vec![]);
+    let mut spec = spec.chars().peekable();
+    let mut stopped = false;
+    while let Some(c) = spec.next() {
+        if c.is_whitespace() {
+            while at < text.len() && text[at].is_whitespace() {
+                at += 1;
+            }
+            continue;
+        }
+        if c != '%' || spec.peek() == Some(&'%') {
+            if c == '%' {
+                spec.next();
+            }
+            if !stopped && text.get(at) == Some(&c) {
+                at += 1;
+            } else {
+                stopped = true;
+            }
+            continue;
+        }
+        let skip = spec.next_if_eq(&'*').is_some();
+        let mut width = String::new();
+        while let Some(d) = spec.next_if(|d| d.is_ascii_digit()) {
+            width.push(d);
+        }
+        let width = width.parse::<usize>().unwrap_or(usize::MAX);
+        while spec.next_if(|m| matches!(m, 'l' | 'h' | 'L')).is_some() {}
+        let Some(kind) = spec.next() else {
+            return error("bad scan conversion character");
+        };
+        if kind != 'c' {
+            while at < text.len() && text[at].is_whitespace() {
+                at += 1;
+            }
+        }
+        let start = at;
+        let mut take = |ok: &dyn Fn(usize, char) -> bool| {
+            while at < text.len() && at - start < width && ok(at - start, text[at]) {
+                at += 1;
+            }
+            text[start..at].iter().collect::<String>()
+        };
+        let sign = |i: usize, c: char| i == 0 && matches!(c, '+' | '-');
+        let field = match kind {
+            _ if stopped => None,
+            'd' | 'i' | 'u' => {
+                let t = take(&|i, c| c.is_ascii_digit() || sign(i, c));
+                t.parse::<i64>().ok().map(|v| v.to_string())
+            }
+            'x' | 'X' | 'o' | 'b' => {
+                let radix = match kind {
+                    'o' => 8,
+                    'b' => 2,
+                    _ => 16,
+                };
+                let t = take(&|_, c| c.is_digit(radix));
+                i64::from_str_radix(&t, radix).ok().map(|v| v.to_string())
+            }
+            'f' | 'e' | 'g' | 'E' | 'G' => {
+                let t = take(&|i, c| {
+                    c.is_ascii_digit()
+                        || matches!(c, '.' | 'e' | 'E')
+                        || sign(i, c)
+                        || i > 0
+                            && matches!(c, '+' | '-')
+                            && matches!(text[start + i - 1], 'e' | 'E')
+                });
+                t.parse::<f64>().ok().map(|v| format!("{v:?}"))
+            }
+            's' => Some(take(&|_, c| !c.is_whitespace())).filter(|t| !t.is_empty()),
+            'c' => text.get(at).map(|c| {
+                at += 1;
+                (*c as u32).to_string()
+            }),
+            other => return error(format!("bad scan conversion character \"{other}\"")),
+        };
+        stopped |= field.is_none();
+        if !skip {
+            out.push(field);
+        }
+    }
+    Ok(out)
+}
+
 fn format(spec: &str, args: &[String]) -> Result<String, Flow> {
     let (mut out, mut args) = (String::new(), args.iter());
     let mut chars = spec.chars().peekable();
@@ -653,6 +802,15 @@ fn index(text: &str, len: usize) -> Result<i64, Flow> {
 }
 
 impl Interp {
+    /// An open file by its channel name.
+    // shortcut: a file both read and written (`r+`) is written where the read buffer ends, not
+    // where `gets` stopped; add `seek` and a real position when a script needs it.
+    fn file(&mut self, name: &str) -> Result<&mut (std::io::BufReader<std::fs::File>, bool), Flow> {
+        self.files
+            .get_mut(name)
+            .ok_or_else(|| Flow::Error(format!("can not find channel named \"{name}\"")))
+    }
+
     /// The level and the name there of a variable of the current level.
     fn resolve(&self, name: &str) -> (usize, String) {
         let (base, element) = match name.find('(') {
@@ -1256,10 +1414,88 @@ impl Interp {
             }
             ("puts", 1..=3) => {
                 let newline = arg(0) != "-nonewline";
-                // The channel, `stdout` or `stderr`, changes nothing: all goes to the transcript.
                 let text = args.last().cloned().unwrap_or_default();
-                host.put(&if newline { text + "\n" } else { text });
-                none
+                let text = if newline { text + "\n" } else { text };
+                // `stdout` and `stderr` both go to the transcript.
+                let channel = match args.len() - !newline as usize {
+                    2 => arg(args.len() - 2),
+                    _ => "stdout",
+                };
+                if matches!(channel, "stdout" | "stderr") {
+                    host.put(&text);
+                    return none;
+                }
+                use std::io::Write;
+                let (file, _) = self.file(channel)?;
+                match file.get_mut().write_all(text.as_bytes()) {
+                    Ok(()) => none,
+                    Err(e) => Err(Flow::Error(format!("puts: {e}"))),
+                }
+            }
+            // `open <file> ?r|r+|w|w+|a|a+?`: a channel for `gets`, `read` and `puts`.
+            ("open", 1..=2) => {
+                let mut options = std::fs::OpenOptions::new();
+                match if args.len() == 2 { arg(1) } else { "r" } {
+                    "r" => options.read(true),
+                    "r+" => options.read(true).write(true),
+                    "w" => options.write(true).create(true).truncate(true),
+                    "w+" => options.read(true).write(true).create(true).truncate(true),
+                    "a" => options.append(true).create(true),
+                    "a+" => options.read(true).append(true).create(true),
+                    other => {
+                        return Err(Flow::Error(format!("illegal access mode \"{other}\"")));
+                    }
+                };
+                let file = options
+                    .open(arg(0))
+                    .map_err(|e| Flow::Error(format!("couldn't open \"{}\": {e}", arg(0))))?;
+                // As Tcl does, the lowest number that is free, after the three standard ones.
+                let free = (3..).find(|n| !self.files.contains_key(&format!("file{n}")));
+                let name = format!("file{}", free.unwrap());
+                self.files
+                    .insert(name.clone(), (std::io::BufReader::new(file), false));
+                Ok(name)
+            }
+            ("close", 1) => match self.files.remove(arg(0)) {
+                Some(_) => none,
+                None => self.file(arg(0)).map(|_| String::new()),
+            },
+            ("flush", 1) => none,
+            ("eof", 1) => Ok((self.file(arg(0))?.1 as u8).to_string()),
+            // `gets <channel> ?variable?`: a line, or with a variable its length, -1 at the end.
+            ("gets", 1..=2) => {
+                use std::io::BufRead;
+                let (file, eof) = self.file(arg(0))?;
+                let mut line = String::new();
+                let read = file
+                    .read_line(&mut line)
+                    .map_err(|e| Flow::Error(format!("gets: {e}")))?;
+                *eof = !line.ends_with('\n');
+                let line = line.trim_end_matches('\n').trim_end_matches('\r');
+                if args.len() == 1 {
+                    return Ok(line.to_string());
+                }
+                let count = if read == 0 {
+                    -1
+                } else {
+                    line.chars().count() as i64
+                };
+                let line = line.to_string();
+                self.set(arg(1), &line);
+                Ok(count.to_string())
+            }
+            // `read ?-nonewline? <channel>`: the rest of the file.
+            ("read", 1..=2) => {
+                use std::io::Read;
+                let (file, eof) = self.file(args.last().unwrap())?;
+                let mut text = String::new();
+                file.read_to_string(&mut text)
+                    .map_err(|e| Flow::Error(format!("read: {e}")))?;
+                *eof = true;
+                if arg(0) == "-nonewline" && text.ends_with('\n') {
+                    text.pop();
+                }
+                Ok(text)
             }
             ("expr", 1..) => self.expr(host, &args.join(" ")),
             ("if", _) => {
@@ -1517,6 +1753,114 @@ impl Interp {
                 Ok(join(if arg(0).is_empty() { &[] } else { &parts }))
             }
             ("format", 1..) => format(arg(0), &args[1..]),
+            // `scan <text> <format> ?variable...?`: how many were read, or the values.
+            ("scan", 2..) => {
+                let fields = scan(arg(0), arg(1))?;
+                if args.len() == 2 {
+                    let values: Vec<String> =
+                        fields.into_iter().map(Option::unwrap_or_default).collect();
+                    return Ok(join(&values));
+                }
+                if fields.len() != args.len() - 2 {
+                    return error("different numbers of variable names and field specifiers");
+                }
+                let mut count = 0;
+                for (name, field) in args[2..].iter().zip(fields) {
+                    if let Some(value) = field {
+                        self.set(name, &value);
+                        count += 1;
+                    }
+                }
+                Ok(count.to_string())
+            }
+            ("dict", 1..) => {
+                // The commands that change the dictionary in a variable.
+                let update = |me: &mut Self, keys: &[String], change: Change| -> Res {
+                    let new = dict_put(&me.get(arg(1)).unwrap_or_default(), keys, change)?;
+                    me.set(arg(1), &new);
+                    Ok(new)
+                };
+                match (arg(0), args.len() - 1) {
+                    ("create", n) if n % 2 == 0 => dict_merge(&[join(&args[1..])]),
+                    ("get", 1..) => match dict_get(arg(1), &args[2..])? {
+                        Some(value) => Ok(value),
+                        None => error(format!(
+                            "key \"{}\" not known in dictionary",
+                            args.last().unwrap()
+                        )),
+                    },
+                    ("exists", 2..) => {
+                        let found = dict_get(arg(1), &args[2..]);
+                        Ok((matches!(found, Ok(Some(_))) as u8).to_string())
+                    }
+                    ("size", 1) => Ok((list(&dict_merge(&args[1..2])?)?.len() / 2).to_string()),
+                    ("keys" | "values", 1 | 2) => {
+                        let pairs = list(&dict_merge(&args[1..2])?)?;
+                        let pick = (arg(0) == "values") as usize;
+                        let kept: Vec<String> = (pairs.chunks(2))
+                            .filter(|p| args.len() < 3 || glob(arg(2), &p[pick], false))
+                            .map(|p| p[pick].clone())
+                            .collect();
+                        Ok(join(&kept))
+                    }
+                    ("merge", _) => dict_merge(&args[1..]),
+                    ("remove", 1..) => {
+                        let mut dict = arg(1).to_string();
+                        for key in &args[2..] {
+                            dict = dict_put(&dict, std::slice::from_ref(key), &mut |_| Ok(None))?;
+                        }
+                        Ok(dict)
+                    }
+                    ("replace", n) if n % 2 == 1 => {
+                        let mut dict = arg(1).to_string();
+                        for pair in args[2..].chunks(2) {
+                            dict = dict_put(&dict, &pair[..1], &mut |_| Ok(Some(pair[1].clone())))?;
+                        }
+                        Ok(dict)
+                    }
+                    ("set", 3..) => {
+                        let value = args.last().unwrap().clone();
+                        update(self, &args[2..args.len() - 1], &mut |_| {
+                            Ok(Some(value.clone()))
+                        })
+                    }
+                    ("unset", 2..) => update(self, &args[2..], &mut |_| Ok(None)),
+                    ("append", 2..) => update(self, &args[2..3], &mut |old| {
+                        Ok(Some(old.unwrap_or("").to_string() + &args[3..].concat()))
+                    }),
+                    ("lappend", 2..) => update(self, &args[2..3], &mut |old| {
+                        let mut items = list(old.unwrap_or(""))?;
+                        items.extend(args[3..].iter().cloned());
+                        Ok(Some(join(&items)))
+                    }),
+                    ("incr", 2 | 3) => update(self, &args[2..3], &mut |old| {
+                        let by = if args.len() == 4 { integer(arg(3))? } else { 1 };
+                        Ok(Some(
+                            (integer(old.unwrap_or("0"))?.wrapping_add(by)).to_string(),
+                        ))
+                    }),
+                    // `dict for {key value} <dictionary> <body>`
+                    ("for", 3) => {
+                        let names = list(arg(1))?;
+                        if names.len() != 2 {
+                            return error("must have exactly two variable names");
+                        }
+                        let dict = dict_merge(&args[2..3])?;
+                        for pair in list(&dict)?.chunks(2) {
+                            self.set(&names[0], &pair[0]);
+                            self.set(&names[1], &pair[1]);
+                            if !self.body(host, arg(3))? {
+                                break;
+                            }
+                        }
+                        none
+                    }
+                    _ => error(format!(
+                        "dict: unknown or misused subcommand \"{}\": must be append, create, exists, for, get, incr, keys, lappend, merge, remove, replace, set, size, unset or values",
+                        arg(0)
+                    )),
+                }
+            }
             ("regexp" | "regsub", 2..) => {
                 // shortcut: the syntax of the `regex` crates, close to Tcl's but not the same
                 // (no `\y`, `\m`, `\M`, no back references).

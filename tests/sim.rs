@@ -258,7 +258,7 @@ fn check_verilog_with(
 #[test]
 fn tcl_language() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    for name in ["tcl_basic", "tcl_more"] {
+    for name in ["tcl_basic", "tcl_more", "tcl_files"] {
         let script = tests.join(format!("{name}.tcl"));
         // `quietly`: tclsh does not show what each command returns.
         let script = format!("quietly source {}", script.display());

@@ -117,6 +117,9 @@ written for ModelSim still runs.
   the text under the pointer on its name or its port; a click there adds
   the signal to the waves. The diagrams are placed by vfl-doc from the source, VHDL
   or Verilog.
+  **Show its drivers** and **Show its readers** in the menu of a signal list,
+  in the shell, the processes that assign it or wait on it; a click on one
+  shows its source.
   The **Locals** tab shows, while the run is stopped at a breakpoint or
   after a step, the calls that lead to the statement (a click shows the
   line) and the variables of that process and of its subprograms, with

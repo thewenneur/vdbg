@@ -108,6 +108,8 @@ written for ModelSim still runs.
   of the menu, a shade of them such as `OrangeRed`, or `#rrggbb`), gives a
   signal its own colour; unknown and high-impedance values keep theirs.
   Faint lines behind the waves continue the ticks of the time scale.
+  **short names** beside the `Signal` title shows the names without their
+  path; the path stays in the text under the pointer.
   The **Locals** tab shows, while the run is stopped at a breakpoint or
   after a step, the calls that lead to the statement (a click shows the
   line) and the variables of that process and of its subprograms, with

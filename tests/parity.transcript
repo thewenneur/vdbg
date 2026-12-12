@@ -8,6 +8,7 @@
 # radix=hex cnt=1 bin=0001
 # /counter_tb/dut/cnt: a vector of 4 bits of logic
 # /counter_tb/clk: a bit of logic
+# saved: 0
 # found: /counter_tb/dut/clk /counter_tb/dut/count /counter_tb/dut/cnt
 # changed: 1010
 # 1 wave: invalid range `20ns` to `10ns`

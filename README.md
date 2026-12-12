@@ -95,6 +95,10 @@ written for ModelSim still runs.
   Ctrl and a click selects one more signal, Shift and a click all those in
   between, Ctrl+A all; Delete, the radix and **Remove** then hold for all of
   them, and Ctrl+C copies their names and values at the cursor.
+  `vsim -wlf <file> <top>` saves the waveforms of every signal when the
+  design is left, and `dataset save sim <file>` at once; `vsim -view <file>`
+  opens them later in the window, without the design. The file is in a
+  format of vdbg's own, not ModelSim's WLF.
   A `wave.do` saved by ModelSim loads with `do`: its `WaveRestoreZoom` and
   `WaveRestoreCursors` set the view and the cursor. `wave zoom full | in |
   out | range <from> <to>`, `wave cursor time -time <t>`, `delete wave

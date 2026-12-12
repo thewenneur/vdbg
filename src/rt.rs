@@ -188,7 +188,7 @@ pub struct Kernel {
     vcd: Option<std::io::BufWriter<std::fs::File>>,
     vcd_time: u64,
     /// The store that the window shows.
-    waves: Option<std::sync::Arc<crate::wave::Store>>,
+    pub waves: Option<std::sync::Arc<crate::wave::Store>>,
     arena: Vec<Box<[u8]>>,
     /// What `rt_tmp` gave since the last `rt_tmp_free`.
     tmp: Vec<Box<[u8]>>,

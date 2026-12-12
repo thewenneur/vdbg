@@ -272,6 +272,10 @@ the design.
   instance, and `-G` also replaces what a generic map gives. The value is of any
   type: numbers (`16#FF#`, `2.5`), `10ns`, enumeration literals,
   `true`, text for a string, `0101` for a vector.
+- Configurations: a configuration unit as the top or instantiated, specifications in an
+  architecture (`for u1 : c use entity work.e(a);`, `others`, `all`, `use open`,
+  `use configuration`), nested block configurations, and bindings with a generic map
+  and a port map of their own.
 - A unit compiled again, from the same file or another, replaces the earlier one.
   An assertion of severity failure during elaboration stops the load.
 - Processes with sensitivity lists, `process (all)`, and `wait on / until /
@@ -438,7 +442,7 @@ nothing is silently ignored. The main gaps, in the order planned:
 2. In a subprogram that calls itself to a depth that only the running code
    decides: a `wait`, signal parameters, parameters of a size that the code
    computes.
-3. Generics, ports and guards of a `block`, configurations. A protected object declared
+3. Generics, ports and guards of a `block`. A protected object declared
    in a subprogram is one object for all its calls. `'stable` and `'quiet` are values, not
    signals: a process cannot wait on them.
 4. The rest of the IEEE packages (`math_complex`, `numeric_std_unsigned`,

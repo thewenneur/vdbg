@@ -375,6 +375,12 @@ fn failure_load() {
     transcript("failure_load", 1);
 }
 
+/// Configuration units and specifications.
+#[test]
+fn configurations() {
+    transcript("configurations", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

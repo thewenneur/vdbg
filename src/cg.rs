@@ -284,6 +284,12 @@ struct Cx<'a> {
     given: HashMap<String, String>,
     /// Those that some generic took.
     given_used: HashSet<String>,
+    /// The block configuration that applies to the architecture being elaborated, and the
+    /// one for the instance about to be.
+    config: Option<(FileId, SyntaxNode)>,
+    next_config: Option<(FileId, SyntaxNode)>,
+    /// While the maps of a binding are read: the generics and ports of its component.
+    stand_in: HashMap<String, DeclId>,
     /// Those given with `-G`: they also replace the value of a generic map.
     forced: HashSet<String>,
     /// For each process compiled for debugging: where it counts the subprogram calls it is in.
@@ -711,6 +717,32 @@ impl<'a> Cx<'a> {
             .map(|(i, _)| *i as UnitId)
     }
 
+    /// A configuration unit: its entity, the architecture it names and its block
+    /// configuration.
+    fn configuration(&self, name: &str) -> R<Binding> {
+        let mut units = self.an.units().iter().enumerate();
+        let found = units.rfind(|(_, u)| u.kind == DeclKind::Configuration && u.name == name);
+        let (unit, info) = found.ok_or_else(|| format!("no configuration `{name}`"))?;
+        let node = self.unit_node(unit as UnitId)?;
+        let key = |n: Option<SyntaxNode>| {
+            n.as_ref()
+                .and_then(last_ident)
+                .map(|t| identifier_key(t.text()).to_string())
+        };
+        let entity = key(child(&node, K::NAME).or(child(&node, K::SELECTED_NAME)))
+            .ok_or("internal: configuration without an entity")?;
+        let ent = self
+            .find_entity(&entity)
+            .ok_or_else(|| format!("no entity `{entity}` for the configuration `{name}`"))?;
+        let block = child(&node, K::BLOCK_CONFIGURATION);
+        Ok(Binding {
+            ent,
+            arch: key(block.as_ref().and_then(|b| b.children().next())),
+            config: block.map(|b| (info.file, b)),
+            maps: None,
+        })
+    }
+
     /// The named architecture, or the last one analyzed.
     fn find_arch(&self, ent: UnitId, name: Option<&str>) -> R<UnitId> {
         let e = &self.an.units()[ent as usize];
@@ -867,6 +899,16 @@ fn process(cx: &mut Cx, label: &str, body: impl FnOnce(&mut Fx, Block) -> R<()>)
     })
 }
 
+/// What a configuration binds a component instance to.
+struct Binding {
+    ent: UnitId,
+    arch: Option<String>,
+    /// The block configuration for the instances inside.
+    config: Option<(FileId, SyntaxNode)>,
+    /// The binding indication, when it has a generic map or a port map of its own.
+    maps: Option<(FileId, SyntaxNode)>,
+}
+
 /// Elaborates one instance of an entity: its ports and generics, its
 /// declarations, then its statements.
 fn instance(
@@ -885,10 +927,12 @@ fn instance(
         units[ent as usize].name, units[arch as usize].name
     );
     cx.insts.insert(path.clone(), design.to_lowercase());
+    let config = cx.next_config.take();
     let saved = (
         cx.scope.clone(),
         cx.file,
         std::mem::replace(&mut cx.path, path),
+        std::mem::replace(&mut cx.config, config),
     );
     let result = compile(cx, NONE, |fx| {
         fx.cx.file = fx.cx.an.units()[ent as usize].file;
@@ -989,7 +1033,7 @@ fn instance(
         fx.b.ins().return_(&[zero]);
         Ok(())
     });
-    (cx.scope, cx.file, cx.path) = saved;
+    (cx.scope, cx.file, cx.path, cx.config) = saved;
     result
 }
 
@@ -1160,14 +1204,21 @@ impl<'a> Fx<'_, 'a, '_> {
             .cx
             .ref_at
             .get(&(self.cx.file, t.text_range().start().into()));
-        r.map_or(vec![], |r| {
+        let found = r.map_or(vec![], |r| {
             (r.targets.iter())
                 .filter_map(|t| match t {
                     Target::Decl(d) => Some(*d),
                     _ => None,
                 })
                 .collect()
-        })
+        });
+        if found.is_empty() {
+            // Stopgap: vfl does not resolve the generics and ports of the component in the
+            // maps of a binding written in a configuration unit; remove with its fix.
+            let named = self.cx.stand_in.get(&*identifier_key(t.text()));
+            return named.into_iter().copied().collect();
+        }
+        found
     }
 
     /// The declaration a name refers to.
@@ -5365,6 +5416,7 @@ impl<'a> Fx<'_, 'a, '_> {
             K::TYPE_DECL
             | K::SUBTYPE_DECL
             | K::COMPONENT_DECL
+            | K::CONFIGURATION_SPEC
             | K::ATTRIBUTE_DECL
             | K::ATTRIBUTE_SPEC
             | K::USE_CLAUSE
@@ -5733,23 +5785,42 @@ impl<'a> Fx<'_, 'a, '_> {
         else {
             return self.err(n, "instantiation without a unit");
         };
-        if has(n, K::CONFIGURATION_KW) {
-            return self.unsupported(n, "instantiating a configuration");
-        }
         // `entity lib.name(arch)` parses as a call.
-        let (unit, arch) = match unit.kind() {
+        let (unit, mut arch) = match unit.kind() {
             K::CALL_EXPR => (
                 unit.children().next().unwrap_or(unit.clone()),
                 args(&unit)
                     .first()
-                    .map(|a| identifier_key(&a.text().to_string())),
+                    .map(|a| identifier_key(&a.text().to_string()).to_string()),
             ),
             _ => (unit, None),
         };
+        let (mut config, mut maps_of) = (None, None);
         let ent = match self.target(&unit) {
+            _ if has(n, K::CONFIGURATION_KW) => {
+                let name = last_ident(&unit).map(|t| identifier_key(t.text()).to_string());
+                let b = self.cx.configuration(&name.unwrap_or_default())?;
+                (arch, config) = (b.arch, b.config);
+                Some(b.ent)
+            }
             Some((d, decl)) if decl.kind == DeclKind::Entity => Some(d.unit),
-            // The default binding of a component: the entity of the same name.
-            Some((_, decl)) if decl.kind == DeclKind::Component => self.cx.find_entity(&decl.name),
+            Some((_, decl)) if decl.kind == DeclKind::Component => {
+                let component = identifier_key(&decl.name).to_string();
+                match self.binding(n, name, &component)? {
+                    Some(Some(b)) => {
+                        (arch, config) = (b.arch, b.config);
+                        if let Some((file, ind)) = b.maps {
+                            let node = self.decl_node(decl, &[K::COMPONENT_DECL])?;
+                            maps_of = Some((file, ind, node, decl.file));
+                        }
+                        Some(b.ent)
+                    }
+                    // `use open`: the instance stays empty.
+                    Some(None) => return Ok(()),
+                    // The default binding of a component: the entity of the same name.
+                    None => self.cx.find_entity(&decl.name),
+                }
+            }
             _ => None,
         };
         let Some(ent) = ent else {
@@ -5771,8 +5842,50 @@ impl<'a> Fx<'_, 'a, '_> {
         };
         let arch = self.cx.find_arch(ent, arch.as_deref())?;
         let entity = self.cx.unit_node(ent)?;
+        let efile = self.cx.an.units()[ent as usize].file;
+        let path = format!("{}/{name}", self.cx.path);
+        let maps = match maps_of {
+            None => self.associate(n, &entity, efile, name)?,
+            Some((file, ind, component, cfile)) => {
+                // The instance gives the generics and ports of the component; the binding
+                // gives those of the entity, written with the names of the component.
+                let given = self.associate(n, &component, cfile, name)?;
+                let saved = self.cx.scope.clone();
+                self.interface(&component, cfile, &given)?;
+                let mut maps = self.in_file(file, |fx| fx.associate(&ind, &entity, efile, name));
+                self.cx.scope = saved;
+                self.cx.stand_in.clear();
+                // An aspect that the binding leaves out: each formal takes the one of the
+                // same name.
+                if let Ok(maps) = &mut maps {
+                    for (i, aspect) in [K::GENERIC_MAP_ASPECT, K::PORT_MAP_ASPECT]
+                        .iter()
+                        .enumerate()
+                    {
+                        if !ind.children().any(|c| c.kind() == *aspect) {
+                            maps[i] = given[i].clone();
+                        }
+                    }
+                }
+                maps?
+            }
+        };
+        let [generics, ports] = maps;
+        self.cx.next_config = config;
+        instance(self.cx, ent, arch, path, generics, ports, HashMap::new())
+    }
+
+    /// What the generic map and the port map of `n` give to the generics and ports that
+    /// `entity` (an entity or a component, in the file `efile`) declares.
+    fn associate(
+        &mut self,
+        n: &SyntaxNode,
+        entity: &SyntaxNode,
+        efile: FileId,
+        name: &str,
+    ) -> R<[HashMap<String, Obj>; 2]> {
         let formals = |clause: K| -> Vec<String> {
-            let decls = child(&entity, clause)
+            let decls = child(entity, clause)
                 .into_iter()
                 .flat_map(|c| c.descendants().filter(|d| d.kind() == K::IDENT_LIST));
             decls
@@ -5800,7 +5913,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     has(&el, K::ARROW),
                     el.children().next().filter(|f| f.kind() == K::CALL_EXPR),
                 ) {
-                    self.partial(&el, &f, &entity, ent, &path, name, &mut maps)?;
+                    self.partial(&el, &f, entity, efile, &path, name, &mut maps)?;
                     continue;
                 }
                 let formal = match has(&el, K::ARROW) {
@@ -5857,7 +5970,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                 } else if i == 0 {
                     let want = if needs_ctx(&actual) {
-                        Some(self.formal_ty(&entity, ent, &formal, &maps[0], name)?)
+                        Some(self.formal_ty(entity, efile, &formal, &maps[0], name)?)
                     } else {
                         None
                     };
@@ -5880,7 +5993,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         return self.err(&actual, &format!("the port `{formal}` is an output: it needs a signal, not an expression"));
                     }
                     let want = if needs_ctx(&actual) {
-                        Some(self.formal_ty(&entity, ent, &formal, &maps[0], name)?)
+                        Some(self.formal_ty(entity, efile, &formal, &maps[0], name)?)
                     } else {
                         None
                     };
@@ -5915,8 +6028,152 @@ impl<'a> Fx<'_, 'a, '_> {
                 maps[i].insert(formal, obj);
             }
         }
-        let [generics, ports] = maps;
-        instance(self.cx, ent, arch, path, generics, ports, HashMap::new())
+        Ok(maps)
+    }
+
+    /// Makes the generics and ports of a component known by what an instance gave them.
+    fn interface(
+        &mut self,
+        component: &SyntaxNode,
+        file: FileId,
+        given: &[HashMap<String, Obj>; 2],
+    ) -> R<()> {
+        self.in_file(file, |fx| {
+            for decl in component
+                .descendants()
+                .filter(|d| d.kind() == K::INTERFACE_OBJECT_DECL)
+            {
+                for id in child(&decl, K::IDENT_LIST).iter().flat_map(idents) {
+                    let d = fx.decl_at(&id)?;
+                    let key = identifier_key(id.text());
+                    let obj = match (
+                        given[0].get(&*key).or(given[1].get(&*key)),
+                        after(&decl, K::COLON_EQ),
+                    ) {
+                        (Some(obj), _) => obj.clone(),
+                        // A generic left to its default.
+                        (None, Some(init))
+                            if !decl.ancestors().any(|a| a.kind() == K::PORT_CLAUSE) =>
+                        {
+                            let ind = child(&decl, K::SUBTYPE_INDICATION)
+                                .ok_or("internal: interface without a subtype")?;
+                            let ty = fx.subtype(&ind)?;
+                            fx.constant(Some(&ty), &init)?
+                        }
+                        _ => continue,
+                    };
+                    fx.cx.scope.insert(d, obj);
+                    fx.cx.stand_in.insert(key.to_string(), d);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// What configures the instance `label` of `component`: a specification in the
+    /// architecture (`for u1 : c use entity work.e(a);`) or the configuration in force.
+    /// `Some(None)` is `use open`.
+    fn binding(
+        &mut self,
+        n: &SyntaxNode,
+        label: &str,
+        component: &str,
+    ) -> R<Option<Option<Binding>>> {
+        let file = self.cx.file;
+        let mut found: Vec<(FileId, SyntaxNode)> = n
+            .ancestors()
+            .flat_map(|a| a.children().filter(|c| c.kind() == K::CONFIGURATION_SPEC))
+            .map(|c| (file, c))
+            .collect();
+        if let Some((file, block)) = self.cx.config.clone() {
+            // shortcut: the configurations of every generate block of the architecture
+            // count, whatever block the instance is in; tell them apart by label and
+            // index when a design configures two instances of one label differently.
+            let inside = block.descendants().filter(|c| {
+                c.kind() == K::COMPONENT_CONFIGURATION
+                    && !(c.ancestors().skip(1))
+                        .take_while(|a| *a != block)
+                        .any(|a| a.kind() == K::COMPONENT_CONFIGURATION)
+            });
+            found.extend(inside.map(|c| (file, c)));
+        }
+        let of_component = |c: &SyntaxNode| {
+            (child(c, K::NAME).or(child(c, K::SELECTED_NAME)))
+                .as_ref()
+                .and_then(last_ident)
+                .is_some_and(|t| identifier_key(t.text()) == component)
+        };
+        let named = |c: &SyntaxNode| {
+            (child(c, K::IDENT_LIST).iter().flat_map(idents))
+                .any(|t| identifier_key(t.text()) == label)
+        };
+        found.retain(|(_, c)| of_component(c));
+        // The one that names the instance, before `others` and `all`.
+        let rest = |c: &SyntaxNode| has(c, K::OTHERS_KW) || has(c, K::ALL_KW);
+        let Some((file, spec)) = (found.iter().find(|(_, c)| named(c)))
+            .or(found.iter().find(|(_, c)| rest(c)))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let nested = child(&spec, K::BLOCK_CONFIGURATION);
+        let ind = child(&spec, K::BINDING_INDICATION);
+        let has_in = |k: K| ind.as_ref().is_some_and(|i| has(i, k));
+        if has_in(K::OPEN_KW) {
+            return Ok(Some(None));
+        }
+        let aspect =
+            |c: &SyntaxNode| matches!(c.kind(), K::GENERIC_MAP_ASPECT | K::PORT_MAP_ASPECT);
+        let maps = ind.clone().filter(|i| i.children().any(|c| aspect(&c)));
+        let unit = (ind.iter().flat_map(|i| i.children())).find(|c| !aspect(c));
+        let (unit, arch) = match unit {
+            Some(u) if u.kind() == K::CALL_EXPR => (
+                u.children().next(),
+                args(&u)
+                    .first()
+                    .map(|a| identifier_key(&a.text().to_string()).to_string()),
+            ),
+            u => (u, None),
+        };
+        let name = unit.as_ref().and_then(last_ident);
+        let name = name.map(|t| identifier_key(t.text()).to_string());
+        let mut bound = match (unit, name) {
+            (Some(_), Some(name)) if has_in(K::CONFIGURATION_KW) => self.cx.configuration(&name)?,
+            (Some(unit), Some(name)) => {
+                let target = self.in_file(file, |fx| Ok(fx.target(&unit)))?;
+                let ent = match target {
+                    Some((d, decl)) if decl.kind == DeclKind::Entity => Some(d.unit),
+                    _ => self.cx.find_entity(&name),
+                };
+                let Some(ent) = ent else {
+                    return self.in_file(file, |fx| fx.err(&unit, "no such entity"));
+                };
+                Binding {
+                    ent,
+                    arch,
+                    config: None,
+                    maps: None,
+                }
+            }
+            // Only `for u1 : c for a ... end for; end for;`: the default entity.
+            _ => {
+                let ent = self.cx.find_entity(component);
+                let ent = ent.ok_or_else(|| format!("no entity found for `{component}`"))?;
+                Binding {
+                    ent,
+                    arch: None,
+                    config: None,
+                    maps: None,
+                }
+            }
+        };
+        if let Some(block) = nested {
+            let arch = block.children().next().as_ref().and_then(last_ident);
+            bound.arch = arch.map(|t| identifier_key(t.text()).to_string());
+            bound.config = Some((file, block));
+        }
+        bound.maps = maps.map(|m| (file, m));
+        Ok(Some(Some(bound)))
     }
 
     /// A Verilog module instantiated from VHDL: generics are its parameters, and the signals
@@ -6084,7 +6341,7 @@ impl<'a> Fx<'_, 'a, '_> {
         el: &SyntaxNode,
         formal: &SyntaxNode,
         entity: &SyntaxNode,
-        ent: UnitId,
+        efile: FileId,
         path: &str,
         name: &str,
         maps: &mut [HashMap<String, Obj>; 2],
@@ -6100,7 +6357,7 @@ impl<'a> Fx<'_, 'a, '_> {
         let port = match maps[1].get(&*key) {
             Some(port) => port.clone(),
             None => {
-                let ty = self.formal_ty(entity, ent, &key, &maps[0], name)?;
+                let ty = self.formal_ty(entity, efile, &key, &maps[0], name)?;
                 if !ty.constrained() {
                     return self.unsupported(
                         el,
@@ -6165,13 +6422,12 @@ impl<'a> Fx<'_, 'a, '_> {
     fn formal_ty(
         &mut self,
         entity: &SyntaxNode,
-        ent: UnitId,
+        file: FileId,
         key: &str,
         generics: &HashMap<String, Obj>,
         instance: &str,
     ) -> R<Ty> {
         let path = format!("{}/{instance}", self.cx.path);
-        let file = self.cx.an.units()[ent as usize].file;
         let saved = self.cx.scope.clone();
         let ty = self.in_file(file, |fx| {
             let mut found = None;
@@ -7052,6 +7308,9 @@ pub fn build(
         apart: vec![],
         given: HashMap::new(),
         given_used: HashSet::new(),
+        config: None,
+        next_config: None,
+        stand_in: HashMap::new(),
         forced: HashSet::new(),
         depths: HashMap::new(),
         vl: vl::State::default(),
@@ -7086,9 +7345,16 @@ pub fn build(
         None => (top, None),
     };
     let name = identifier_key(name.rsplit('.').next().unwrap_or(name));
-    let ent = cx
-        .find_entity(&name)
-        .ok_or_else(|| format!("no entity `{name}` in the compiled libraries"))?;
+    // The top is an entity, or a configuration of one.
+    let (ent, arch) = match cx.find_entity(&name) {
+        Some(ent) => (ent, arch.map(|a| a.to_string())),
+        None => {
+            let b = (cx.configuration(&name))
+                .map_err(|_| format!("no entity `{name}` in the compiled libraries"))?;
+            cx.next_config = b.config;
+            (b.ent, b.arch)
+        }
+    };
     let arch = cx.find_arch(ent, arch.as_deref())?;
     // `-G` comes with a `!` before the name.
     cx.given = (generics.iter())
@@ -7097,6 +7363,7 @@ pub fn build(
     cx.forced = (generics.iter())
         .filter_map(|(key, _)| Some(identifier_key(key.strip_prefix('!')?)))
         .collect();
+    let name = cx.an.units()[ent as usize].name.to_lowercase();
     instance(
         &mut cx,
         ent,

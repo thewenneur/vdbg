@@ -41,6 +41,8 @@ pub struct Sig {
     /// The index of the first element of a vector, and whether its range goes `downto`.
     pub left: i64,
     pub down: bool,
+    /// A vector whose type counts as a signed number (`signed`, `sfixed`).
+    pub signed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -342,7 +344,8 @@ impl Store {
             put_bytes(&mut index, sig.name.as_bytes());
             put(&mut index, sig.len as u64);
             put(&mut index, sig.left as u64);
-            put(&mut index, sig.down as u64);
+            // Two flags in one number: files from before `signed` read as unsigned.
+            put(&mut index, sig.down as u64 | (sig.signed as u64) << 1);
             put(
                 &mut index,
                 match sig.kind {
@@ -396,7 +399,8 @@ impl Store {
         for _ in 0..index.count(64)? {
             let name = index.text()?;
             let len = index.number()? as usize;
-            let (left, down) = (index.number()? as i64, index.number()? != 0);
+            let (left, flags) = (index.number()? as i64, index.number()?);
+            let (down, signed) = (flags & 1 != 0, flags & 2 != 0);
             let kind = match index.number()? {
                 0 => Kind::Logic,
                 1 => Kind::Int,
@@ -440,6 +444,7 @@ impl Store {
                 kind,
                 left,
                 down,
+                signed,
             });
             tracks.push(Track {
                 blocks,
@@ -689,6 +694,8 @@ mod tests {
             kind,
             left: len as i64 - 1,
             down: true,
+            // The bus: kept by a saved file.
+            signed: len == 11,
         };
         // One net: a clock, a bus, and a number that the bus overlaps.
         let sigs = vec![
@@ -810,6 +817,7 @@ mod tests {
         let opened = Store::open(&path).unwrap();
         assert_eq!(opened.sigs[1].name, store.sigs[1].name);
         assert_eq!((opened.sigs[1].left, opened.sigs[1].down), (10, true));
+        assert!(opened.sigs[1].signed && !opened.sigs[0].signed);
         assert_eq!(opened.now(), store.now());
         assert_eq!(opened.window(0, 2_500_002, 2_500_020, 1), near);
         assert_eq!(opened.window(0, 0, 5_000_000, 5_000), far);

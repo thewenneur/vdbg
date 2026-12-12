@@ -101,8 +101,9 @@ written for ModelSim still runs.
   allows.
   **Curve (analog)** in the menu of a name, or `add wave -format analog
   <signal>`, draws the numbers of an integer or a vector as a curve between
-  the lowest and the highest of the view; a vector counts as signed when
-  its radix is `decimal`, as unsigned otherwise.
+  the lowest and the highest of the view. A real is drawn too; a vector
+  counts as its radix says (`decimal` is signed, `unsigned`), else as its
+  type does (`signed` and `sfixed` are signed).
   The **Locals** tab shows, while the run is stopped at a breakpoint or
   after a step, the calls that lead to the statement (a click shows the
   line) and the variables of that process and of its subprograms, with

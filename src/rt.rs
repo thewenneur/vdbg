@@ -629,6 +629,7 @@ impl Kernel {
             kind: p.kind.clone(),
             left: p.left,
             down: p.down,
+            signed: p.signed,
         };
         let sigs = self.probes.iter().map(sig).collect();
         let store = crate::wave::Store::create(path, sigs, self.enums.clone())?;

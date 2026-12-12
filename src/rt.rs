@@ -119,6 +119,9 @@ pub struct Track {
     follow: Option<(u32, u64)>,
     /// S'transaction: the driver of a bit that each transaction inverts.
     toggle: Option<u32>,
+    /// S'stable(t) or, when the flag is set, S'quiet(t): the driver of a boolean that an
+    /// event (a transaction) makes false, and that is true again `t` after the last one.
+    calm: Option<(u32, u64, bool)>,
 }
 
 pub struct Driver {
@@ -535,11 +538,13 @@ impl Kernel {
         len: usize,
         delay: Option<u64>,
         toggle: bool,
+        calm: Option<(u64, bool)>,
     ) -> (u32, u32) {
         let mut made = NONE;
         let mut driver = None;
-        if delay.is_some() || toggle {
-            made = self.add_net(if toggle { 1 } else { len }, false);
+        if delay.is_some() || toggle || calm.is_some() {
+            let one = toggle || calm.is_some();
+            made = self.add_net(if one { 1 } else { len }, false);
             let d = self.add_driver(made);
             self.drive(d, 0, self.nets[made as usize].len);
             driver = Some(d);
@@ -553,6 +558,7 @@ impl Kernel {
             active: (u64::MAX, u64::MAX),
             follow: driver.zip(delay),
             toggle: driver.filter(|_| toggle),
+            calm: driver.zip(calm).map(|(d, (t, quiet))| (d, t, quiet)),
         });
         let track = self.tracks.len() as u32 - 1;
         self.nets[net as usize].tracks.push(track);
@@ -568,6 +574,7 @@ impl Kernel {
             if r.start >= hi || lo >= r.end {
                 continue;
             }
+            let calm = track.calm.filter(|c| c.2 != changed);
             if !changed {
                 track.active = (self.now, stamp);
                 if let Some(d) = track.toggle {
@@ -584,6 +591,19 @@ impl Kernel {
                 if let Some((d, delay)) = track.follow {
                     self.transact(d, 0, &cur[r], delay);
                 }
+            } else {
+                continue;
+            }
+            if let Some((d, t, _)) = calm {
+                // False in this cycle; true `t` later, or in the next cycle, unless
+                // something happens again before.
+                let drv = &mut self.drivers[d as usize];
+                drv.pending.clear();
+                drv.val[0] = 0;
+                let made = drv.net as usize;
+                self.nets[made].touched = (0, 1);
+                self.settle(made, stamp);
+                self.transact(d, 0, &[1], t);
             }
         }
     }
@@ -863,6 +883,11 @@ impl Kernel {
             if let Some((d, _)) = follow {
                 let made = self.drivers[d as usize].net as usize;
                 self.net_bytes(made).0.copy_from_slice(&value);
+            }
+            // Nothing happened yet: S'stable and S'quiet are true.
+            if let Some((d, ..)) = self.tracks[t].calm {
+                let made = self.drivers[d as usize].net as usize;
+                self.net_bytes(made).0[0] = 1;
             }
             self.tracks[t].last_value = value;
         }

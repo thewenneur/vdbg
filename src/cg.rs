@@ -420,7 +420,7 @@ fn after(n: &SyntaxNode, kind: K) -> Option<SyntaxNode> {
 /// A history that the kernel keeps: net, offset, bytes, delay of 'delayed, 'transaction.
 /// The variables of an object of a protected type.
 type Members = Rc<Vec<(DeclId, Obj)>>;
-type TrackKey = (u32, u32, u32, Option<u64>, bool);
+type TrackKey = (u32, u32, u32, Option<u64>, bool, Option<(u64, bool)>);
 
 /// For the functions that give the text of a value, how `rt_msg_vec` writes a vector.
 fn text_radix(name: &str) -> Option<i64> {
@@ -1896,6 +1896,7 @@ impl<'a> Fx<'_, 'a, '_> {
         prefix: &SyntaxNode,
         delay: Option<u64>,
         toggle: bool,
+        calm: Option<(u64, bool)>,
     ) -> R<(i64, Place)> {
         let p = self.place(prefix)?;
         let (Some(net), V::K(off)) = (p.sig, p.noff) else {
@@ -1904,12 +1905,12 @@ impl<'a> Fx<'_, 'a, '_> {
                 "this attribute of something that is not a whole signal",
             );
         };
-        let key = (net, off as u32, p.ty.size(), delay, toggle);
+        let key = (net, off as u32, p.ty.size(), delay, toggle, calm);
         let (track, made) = match self.cx.tracks.get(&key) {
             Some(found) => *found,
             None => {
                 let k = &mut self.cx.k;
-                let new = k.track(net, off as usize, p.ty.size() as usize, delay, toggle);
+                let new = k.track(net, off as usize, p.ty.size() as usize, delay, toggle, calm);
                 self.cx.tracks.insert(key, new);
                 new
             }
@@ -1917,7 +1918,11 @@ impl<'a> Fx<'_, 'a, '_> {
         if made == rt::NONE {
             return Ok((track as i64, p));
         }
-        let ty = if toggle { Ty::Enum(self.cx.bit) } else { p.ty };
+        let ty = match (toggle, calm) {
+            (true, _) => Ty::Enum(self.cx.bit),
+            (_, Some(_)) => self.bool_ty(),
+            _ => p.ty,
+        };
         let made_at = self.cx.k.nets[made as usize].cur as i64;
         let place = Place {
             sig: Some(made),
@@ -1944,7 +1949,17 @@ impl<'a> Fx<'_, 'a, '_> {
         let Some(prefix) = head.children().next() else {
             return Ok(None);
         };
-        let delay = match (attr_name(&head).as_str(), call) {
+        let attr = attr_name(&head);
+        if matches!(attr.as_str(), "stable" | "quiet") {
+            // `S'stable(t)`: a signal that a process may wait on.
+            let t = match args(n).as_slice() {
+                [t] if call => self.kint(t)?.max(0) as u64,
+                _ => 0,
+            };
+            let calm = Some((t, attr == "quiet"));
+            return Ok(Some(self.history(&prefix, None, false, calm)?.1));
+        }
+        let delay = match (attr.as_str(), call) {
             ("transaction", false) => None,
             ("delayed", false) => Some(0),
             ("delayed", true) => match args(n).as_slice() {
@@ -1953,7 +1968,7 @@ impl<'a> Fx<'_, 'a, '_> {
             },
             _ => return Ok(None),
         };
-        Ok(Some(self.history(&prefix, delay, delay.is_none())?.1))
+        Ok(Some(self.history(&prefix, delay, delay.is_none(), None)?.1))
     }
 
     fn place(&mut self, n: &SyntaxNode) -> R<Place> {
@@ -3573,7 +3588,17 @@ impl<'a> Fx<'_, 'a, '_> {
             // shortcut: 'stable and 'quiet are values read when asked for, not signals: a
             // process cannot wait on them.
             "last_value" | "last_event" | "last_active" | "active" | "stable" | "quiet" => {
-                let (track, p) = self.history(&prefix, None, false)?;
+                // `S'stable(t)` and `S'quiet(t)` are signals: what reads one waits on it.
+                let fixed = match args {
+                    [t] => self.kint(t).ok(),
+                    _ => Some(0),
+                };
+                if let (true, Some(t)) = (matches!(attr.as_str(), "stable" | "quiet"), fixed) {
+                    let calm = Some((t.max(0) as u64, attr == "quiet"));
+                    let p = self.history(&prefix, None, false, calm)?.1;
+                    return Ok(self.load(&p));
+                }
+                let (track, p) = self.history(&prefix, None, false, None)?;
                 let t = match args {
                     [t] => self.expr(t, None)?.1,
                     _ => V::K(0),

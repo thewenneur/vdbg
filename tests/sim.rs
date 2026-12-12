@@ -387,6 +387,12 @@ fn blocks() {
     transcript("blocks", 0);
 }
 
+/// `'stable` and `'quiet` as signals.
+#[test]
+fn stable() {
+    transcript("stable", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

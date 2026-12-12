@@ -1,0 +1,66 @@
+# vsim -c -do do <tests>/stable.do <tests>
+-- Compiling entity st1
+-- Compiling architecture a
+# Loading st1
+# ** Note: quiet true at 0 ns
+#    Time: 0 ns  Iteration: 0  Process: /st1/line__14 File: <tests>/stable.vhd(15)
+# ** Note: st0 false at 0 ns
+#    Time: 0 ns  Iteration: 0  Process: /st1/line__17 File: <tests>/stable.vhd(18)
+# ** Note: st0 true at 0 ns
+#    Time: 0 ns  Iteration: 1  Process: /st1/line__17 File: <tests>/stable.vhd(18)
+# ** Note: stable false at 3 ns
+#    Time: 3 ns  Iteration: 0  Process: /st1/line__10 File: <tests>/stable.vhd(12)
+# ** Note: event at 3 ns
+#    Time: 3 ns  Iteration: 0  Process: /st1/line__20 File: <tests>/stable.vhd(21)
+# ** Note: st0 false at 3 ns
+#    Time: 3 ns  Iteration: 1  Process: /st1/line__17 File: <tests>/stable.vhd(18)
+# ** Note: st0 true at 3 ns
+#    Time: 3 ns  Iteration: 2  Process: /st1/line__17 File: <tests>/stable.vhd(18)
+# ** Note: quiet false at 4 ns
+#    Time: 4 ns  Iteration: 0  Process: /st1/line__14 File: <tests>/stable.vhd(15)
+# ** Note: falsefalsetrue
+#    Time: 5 ns  Iteration: 0  Process: /st1/line__23 File: <tests>/stable.vhd(24)
+# ** Note: event at 5 ns
+#    Time: 5 ns  Iteration: 0  Process: /st1/line__20 File: <tests>/stable.vhd(21)
+# ** Note: st0 false at 5 ns
+#    Time: 5 ns  Iteration: 1  Process: /st1/line__17 File: <tests>/stable.vhd(18)
+# ** Note: st0 true at 5 ns
+#    Time: 5 ns  Iteration: 2  Process: /st1/line__17 File: <tests>/stable.vhd(18)
+# ** Note: quiet true at 6 ns
+#    Time: 6 ns  Iteration: 0  Process: /st1/line__14 File: <tests>/stable.vhd(15)
+# ** Note: quiet false at 9 ns
+#    Time: 9 ns  Iteration: 0  Process: /st1/line__14 File: <tests>/stable.vhd(15)
+# ** Note: stable true at 9 ns
+#    Time: 9 ns  Iteration: 0  Process: /st1/line__10 File: <tests>/stable.vhd(12)
+# ** Note: truefalsetrue
+#    Time: 10 ns  Iteration: 0  Process: /st1/line__23 File: <tests>/stable.vhd(24)
+# ** Note: stable false at 12 ns
+#    Time: 12 ns  Iteration: 0  Process: /st1/line__10 File: <tests>/stable.vhd(12)
+# ** Note: event at 12 ns
+#    Time: 12 ns  Iteration: 0  Process: /st1/line__20 File: <tests>/stable.vhd(21)
+# ** Note: quiet true at 12 ns
+#    Time: 12 ns  Iteration: 0  Process: /st1/line__14 File: <tests>/stable.vhd(15)
+# ** Note: st0 false at 12 ns
+#    Time: 12 ns  Iteration: 1  Process: /st1/line__17 File: <tests>/stable.vhd(18)
+# ** Note: st0 true at 12 ns
+#    Time: 12 ns  Iteration: 2  Process: /st1/line__17 File: <tests>/stable.vhd(18)
+# ** Note: falsetruetrue
+#    Time: 15 ns  Iteration: 0  Process: /st1/line__23 File: <tests>/stable.vhd(24)
+# ** Note: stable true at 16 ns
+#    Time: 16 ns  Iteration: 0  Process: /st1/line__10 File: <tests>/stable.vhd(12)
+# ** Note: truetruetrue
+#    Time: 20 ns  Iteration: 0  Process: /st1/line__23 File: <tests>/stable.vhd(24)
+# ** Note: stable false at 21 ns
+#    Time: 21 ns  Iteration: 0  Process: /st1/line__10 File: <tests>/stable.vhd(12)
+# ** Note: event at 21 ns
+#    Time: 21 ns  Iteration: 0  Process: /st1/line__20 File: <tests>/stable.vhd(21)
+# ** Note: st0 false at 21 ns
+#    Time: 21 ns  Iteration: 1  Process: /st1/line__17 File: <tests>/stable.vhd(18)
+# ** Note: st0 true at 21 ns
+#    Time: 21 ns  Iteration: 2  Process: /st1/line__17 File: <tests>/stable.vhd(18)
+# ** Note: falsetruetrue
+#    Time: 25 ns  Iteration: 0  Process: /st1/line__23 File: <tests>/stable.vhd(24)
+# ** Note: stable true at 25 ns
+#    Time: 25 ns  Iteration: 0  Process: /st1/line__10 File: <tests>/stable.vhd(12)
+# ** Note: truetruetrue
+#    Time: 30 ns  Iteration: 0  Process: /st1/line__23 File: <tests>/stable.vhd(24)

@@ -420,7 +420,10 @@ fn vsim(args: &[String]) -> Result<u8, String> {
                 out!("# ** Error: {e}");
                 vec![]
             });
-            session.interact(&scripts, |_| commands.recv().ok())
+            let code = session.interact(&scripts, |_| commands.recv().ok());
+            // The window waits for this when it is closed.
+            session.save_waves();
+            code
         };
         match gui::run(session) {
             Ok(code) => return Ok(code),
@@ -430,7 +433,9 @@ fn vsim(args: &[String]) -> Result<u8, String> {
     out!("# vsim {}", args.join(" "));
     let mut session = Session::default();
     let scripts = session.vsim(asked)?;
-    Ok(session.interact(&scripts, console))
+    let code = session.interact(&scripts, console);
+    session.save_waves();
+    Ok(code)
 }
 
 /// A line of the standard input, after a prompt at a terminal.
@@ -493,6 +498,10 @@ struct Session {
     design: Option<cg::Design>,
     /// What `onerror` gave: what to do when a command of a script fails.
     on_error: String,
+    /// `vsim -wlf <file>`: where the waveforms go when the design is left.
+    wlf: Option<String>,
+    /// `vsim -view <file>`: the waveforms that are looked at without a design.
+    viewed: Option<std::sync::Arc<wave::Store>>,
     /// What `onbreak` gave: what to do when a run stops at a breakpoint.
     on_break: String,
     /// `onfinish exit`: the session ends when the simulation does.
@@ -592,6 +601,7 @@ impl When {
 impl Session {
     /// Lets go of the design.
     fn unload(&mut self) {
+        self.save_waves();
         self.whens.clear();
         match self.worker.take() {
             // shortcut: a run that waits at a breakpoint is left there, with its design, for
@@ -599,6 +609,16 @@ impl Session {
             // often from one session.
             Some(worker) => std::mem::forget((worker, self.design.take())),
             None => self.design = None,
+        }
+    }
+
+    /// `vsim -wlf <file>`: writes the waveforms there, at the latest when the session ends.
+    fn save_waves(&mut self) {
+        let store = self.design.as_ref().and_then(|d| d.k.waves.as_ref());
+        if let (Some(store), Some(file)) = (store, &self.wlf)
+            && let Err(e) = store.save(Path::new(file))
+        {
+            say(&format!("** Error: waveforms not saved: {file}: {e}"));
         }
     }
 
@@ -657,6 +677,15 @@ impl Session {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("vsim: {e}"))?;
         let (top, plusargs) = (asked.top, asked.plusargs);
+        self.wlf = asked.wlf.or(self.wlf.take());
+        if let Some(file) = asked.view {
+            let store = wave::Store::open(Path::new(&file))
+                .map_err(|e| format!("vsim: cannot open `{file}`: {e}"))?;
+            self.unload();
+            self.viewed = Some(store.clone());
+            rt::note(rt::Note::Loaded(store, vec![]));
+            return Ok(scripts);
+        }
         if !console && !self.window && self.design.is_none() && !cfg!(feature = "gui") {
             out!("# Built without the window: running as with -c.");
         }
@@ -695,7 +724,8 @@ impl Session {
             .map_err(|e| format!("(vsim) {e}"))?;
         self.unload();
         (self.design, self.ended) = (Some(design), false);
-        if let (true, Some(design)) = (self.window, &mut self.design) {
+        let record = self.window || self.wlf.is_some();
+        if let (true, Some(design)) = (record, &mut self.design) {
             // Every signal is recorded: none is missing when it turns out to matter.
             let waves = std::env::temp_dir().join(format!("vdbg-{}.waves", std::process::id()));
             match design.k.log(&waves) {
@@ -738,7 +768,10 @@ impl Session {
         let mut pending = String::new();
         let mut scripts = scripts.iter();
         loop {
-            rt::note(rt::Note::Idle(self.design.as_ref().map_or(0, |d| d.k.now)));
+            let viewed = self.viewed.as_ref().map_or(0, |store| store.now());
+            rt::note(rt::Note::Idle(
+                self.design.as_ref().map_or(viewed, |d| d.k.now),
+            ));
             match scripts.next() {
                 Some(script) => pending = script.clone(),
                 None => {
@@ -1264,6 +1297,16 @@ impl tcl::Host for Session {
                 };
                 let found: Vec<String> = names.filter(wanted).cloned().collect();
                 return Some(Ok(tcl::join(&found)));
+            }
+            // `dataset save <name> <file>`: the waveforms so far, for `vsim -view <file>`.
+            ("dataset", ["save", _, file]) => {
+                let Some(store) = self.design.as_ref().and_then(|d| d.k.waves.clone()) else {
+                    let why = "no waveforms are recorded: load the design with `vsim -wlf <file>`";
+                    return fail(format!("dataset save: {why}, or in the window"));
+                };
+                if let Err(e) = store.save(Path::new(file)) {
+                    return fail(format!("dataset save: {file}: {e}"));
+                }
             }
             ("batch_mode", []) => return Some(Ok(u8::from(!self.window).to_string())),
             // The wave view: `wave zoom full | in [f] | out [f] | range <from> <to>`,

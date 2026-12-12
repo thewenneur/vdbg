@@ -177,9 +177,13 @@ pub struct Vsim {
     /// Accepted and ignored: no log file is written
     #[arg(short = 'l', value_name = "FILE")]
     pub log: Option<String>,
-    /// Accepted and ignored: no WLF file is written, see the `vcd` commands
+    /// Save the waveforms of every signal to this file when the design is left, for
+    /// `vsim -view` (a format of vdbg's own, not ModelSim's WLF)
     #[arg(long, value_name = "FILE")]
     pub wlf: Option<String>,
+    /// Open the waveforms of a file that -wlf or `dataset save` wrote, without a design
+    #[arg(long, value_name = "FILE")]
+    pub view: Option<String>,
     #[arg(long = "plusarg", hide = true)]
     pub plusargs: Vec<String>,
     /// The top: an entity or a module, as `tb` or `work.tb`

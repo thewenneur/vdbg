@@ -1568,6 +1568,13 @@ pub fn run(
     };
     let done = eframe::run_native("vdbg", options, Box::new(creator));
     *rt::SINK.lock().unwrap() = None;
+    // The window is gone, and the commands with it: the session stops its run, saves what
+    // it has to and ends. It holds `shared` until then; a minute is for a session that hangs.
+    rt::STOP.store(true, Ordering::Relaxed);
+    let closed = std::time::Instant::now();
+    while Arc::strong_count(&shared) > 1 && closed.elapsed().as_secs() < 60 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     match done {
         Err(e) if shared.lock().unwrap().code.is_none() && Arc::strong_count(&shared) == 1 => {
             Err(e.to_string())

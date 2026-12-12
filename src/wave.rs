@@ -12,8 +12,8 @@
 //! of memory, and a thread of the store's own sorts the chunks into the blocks. What a
 //! view reads is what that thread has got to; `sync` waits for it.
 //!
-//! shortcut: the index lives in memory only, so the file serves the session that wrote it;
-//! write the index at the end of the file when waveforms are to be opened later.
+//! `save` writes a file to open later with `open`: the blocks as they are, then the index,
+//! then where the index starts and `MAGIC`.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use crate::rt::Kind;
 
 const BLOCK: usize = 4096;
+/// The last bytes of a saved file.
+const MAGIC: &[u8; 8] = b"VDBGWAV1";
 /// How much the simulation hands over at a time.
 const CHUNK: usize = 1 << 16;
 /// In a chunk, in place of a signal: the time of the changes that follow.
@@ -257,7 +259,195 @@ fn decode(sig: &Sig, first: u64, bytes: &[u8], mut each: impl FnMut(u64, &[u8]))
     }
 }
 
+fn put(out: &mut Vec<u8>, number: u64) {
+    out.extend_from_slice(&number.to_le_bytes());
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+/// The index of a saved file as it is read: nothing in it is trusted, a file that is cut
+/// short or is something else gives an error.
+struct Index<'a>(&'a [u8]);
+
+impl Index<'_> {
+    fn bad() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a waveform file of vdbg",
+        )
+    }
+
+    fn number(&mut self) -> std::io::Result<u64> {
+        let (number, rest) = self.0.split_first_chunk::<8>().ok_or_else(Self::bad)?;
+        self.0 = rest;
+        Ok(u64::from_le_bytes(*number))
+    }
+
+    /// A count of things that take `each` bytes at least: no more than the file has.
+    fn count(&mut self, each: usize) -> std::io::Result<usize> {
+        let count = self.number()?;
+        match count <= (self.0.len() / each) as u64 {
+            true => Ok(count as usize),
+            false => Err(Self::bad()),
+        }
+    }
+
+    fn bytes(&mut self) -> std::io::Result<Vec<u8>> {
+        let len = self.count(1)?;
+        let (bytes, rest) = self.0.split_at(len);
+        self.0 = rest;
+        Ok(bytes.to_vec())
+    }
+
+    fn text(&mut self) -> std::io::Result<String> {
+        String::from_utf8(self.bytes()?).map_err(|_| Self::bad())
+    }
+}
+
 impl Store {
+    /// Writes all that was recorded to a file that `open` reads.
+    pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.sync();
+        let w = self.written.lock().unwrap();
+        let mut out = std::io::BufWriter::new(File::create(path)?);
+        let mut reader = self.reader.lock().unwrap();
+        reader.seek(SeekFrom::Start(0))?;
+        std::io::copy(&mut (&mut *reader).take(w.end), &mut out)?;
+        let mut index = vec![];
+        put(&mut index, w.now);
+        put(&mut index, self.enums.len() as u64);
+        for literals in &self.enums {
+            put(&mut index, literals.len() as u64);
+            literals
+                .iter()
+                .for_each(|l| put_bytes(&mut index, l.as_bytes()));
+        }
+        put(&mut index, self.sigs.len() as u64);
+        for (sig, track) in self.sigs.iter().zip(&w.tracks) {
+            put_bytes(&mut index, sig.name.as_bytes());
+            put(&mut index, sig.len as u64);
+            put(
+                &mut index,
+                match sig.kind {
+                    Kind::Logic => 0,
+                    Kind::Int => 1,
+                    Kind::Enum(of) => 2 + of as u64,
+                },
+            );
+            [track.first, track.last, track.gap]
+                .into_iter()
+                .for_each(|n| put(&mut index, n));
+            put_bytes(&mut index, &track.tail);
+            put(&mut index, track.blocks.len() as u64);
+            for b in &track.blocks {
+                [b.first, b.last, b.gap, b.at, b.len as u64]
+                    .into_iter()
+                    .for_each(|n| put(&mut index, n));
+            }
+        }
+        out.write_all(&index)?;
+        out.write_all(&w.end.to_le_bytes())?;
+        out.write_all(MAGIC)?;
+        out.flush()
+    }
+
+    /// The waveforms of a file that `save` wrote, to look at: nothing more is recorded.
+    pub fn open(path: &std::path::Path) -> std::io::Result<Arc<Store>> {
+        let mut file = File::open(path)?;
+        let size = file.metadata()?.len();
+        let mut foot = [0; 16];
+        file.seek(SeekFrom::Start(
+            size.checked_sub(16).ok_or_else(Index::bad)?,
+        ))?;
+        file.read_exact(&mut foot)?;
+        let end = u64::from_le_bytes(foot[..8].try_into().unwrap());
+        if &foot[8..] != MAGIC || end > size - 16 {
+            return Err(Index::bad());
+        }
+        let mut index = vec![0; (size - 16 - end) as usize];
+        file.seek(SeekFrom::Start(end))?;
+        file.read_exact(&mut index)?;
+        let mut index = Index(&index);
+        let now = index.number()?;
+        let mut enums = vec![];
+        for _ in 0..index.count(8)? {
+            let literals = (0..index.count(8)?).map(|_| index.text());
+            enums.push(literals.collect::<Result<Vec<_>, _>>()?);
+        }
+        let (mut sigs, mut tracks) = (vec![], vec![]);
+        for _ in 0..index.count(64)? {
+            let name = index.text()?;
+            let len = index.number()? as usize;
+            let kind = match index.number()? {
+                0 => Kind::Logic,
+                1 => Kind::Int,
+                of if ((of - 2) as usize) < enums.len() => Kind::Enum((of - 2) as u32),
+                _ => return Err(Index::bad()),
+            };
+            // A value is read into `len` bytes: more than a block has is not a value.
+            if len == 0 || len > 1 << 24 {
+                return Err(Index::bad());
+            }
+            let (first, last, gap) = (index.number()?, index.number()?, index.number()?);
+            let tail = index.bytes()?;
+            let mut blocks = vec![];
+            for _ in 0..index.count(40)? {
+                let block = Block {
+                    first: index.number()?,
+                    last: index.number()?,
+                    gap: index.number()?,
+                    at: index.number()?,
+                    len: index.number()? as u32,
+                };
+                if block
+                    .at
+                    .checked_add(block.len as u64)
+                    .is_none_or(|to| to > end)
+                {
+                    return Err(Index::bad());
+                }
+                blocks.push(block);
+            }
+            sigs.push(Sig {
+                name,
+                net: 0,
+                off: 0,
+                len,
+                kind,
+            });
+            tracks.push(Track {
+                blocks,
+                tail,
+                first,
+                last,
+                gap,
+            });
+        }
+        // Nothing listens: what `sync` sends goes nowhere, and it does not wait.
+        let (chunks, _) = mpsc::sync_channel(1);
+        Ok(Arc::new(Store {
+            sigs,
+            enums,
+            nets: vec![],
+            pending: Mutex::new(Pending {
+                chunk: vec![],
+                time: None,
+                chunks,
+            }),
+            written: Mutex::new(Written {
+                file: file.try_clone()?,
+                end,
+                tracks,
+                now,
+                failed: None,
+            }),
+            reader: Mutex::new(file),
+        }))
+    }
+
     /// A new store in a file, which is the store's alone: nothing else finds it.
     pub fn create(
         path: &std::path::Path,
@@ -589,5 +779,21 @@ mod tests {
         assert_eq!(store.edge(0, u64::MAX, false), Some(4_999_995));
         assert_eq!(store.edge(2, 100, true), None, "a signal with no change");
         assert_eq!(store.at(0, 4_999_994), Some(vec![2]));
+        // Saved and opened again: the same to read.
+        let path = std::env::temp_dir().join(format!("vdbg-saved-{}.waves", std::process::id()));
+        store.save(&path).unwrap();
+        let opened = Store::open(&path).unwrap();
+        assert_eq!(opened.sigs[1].name, store.sigs[1].name);
+        assert_eq!(opened.now(), store.now());
+        assert_eq!(opened.window(0, 2_500_002, 2_500_020, 1), near);
+        assert_eq!(opened.window(0, 0, 5_000_000, 5_000), far);
+        assert_eq!(opened.at(0, 4_999_994), Some(vec![2]));
+        // A file that is cut short is refused, not read.
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 20]).unwrap();
+        assert!(Store::open(&path).is_err());
+        std::fs::write(&path, &bytes[bytes.len() - 30..]).unwrap();
+        assert!(Store::open(&path).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -1,6 +1,6 @@
 vlib work
 vcom -2008 $1/counter.vhd
-vsim -c -debug counter_tb
+vsim -c -debug -wlf all.waves counter_tb
 # What a wave.do saved by ModelSim holds: nothing of it stops a script.
 onerror {resume}
 quietly WaveActivateNextPane {} 0
@@ -21,6 +21,7 @@ radix -hexadecimal
 echo "radix=[radix] cnt=[examine /counter_tb/dut/cnt] bin=[examine -binary /counter_tb/dut/cnt]"
 radix symbolic
 describe /counter_tb/dut/cnt clk
+echo "saved: [catch {dataset save sim saved.waves}]"
 echo "found: [find signals /counter_tb/dut/c*]"
 change /counter_tb/dut/cnt 1010
 echo "changed: [examine /counter_tb/dut/cnt]"

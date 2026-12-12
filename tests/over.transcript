@@ -1,0 +1,51 @@
+# vsim -c -do do <tests>/over.do <tests>
+-- Compiling entity deep
+-- Compiling architecture a
+# Loading deep
+# ** Note: fib(count) = 0
+#    Time: 0 ns  Iteration: 0  Process: /deep/line__105 File: <tests>/deep.vhd(107)
+# ** Note: fib(count) = 2
+#    Time: 300 ps  Iteration: 0  Process: /deep/line__105 File: <tests>/deep.vhd(107)
+# ** Note: factorial(4) = 24, fib = 3, gcd = 4
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(86)
+# ** Note: factorial(8) = 40320, fib = 21, gcd = 24
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(86)
+# ** Note: factorial(12) = 479001600, fib = 144, gcd = 4
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(86)
+# ** Note: reversed: '0''1''1''1'
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(91)
+# Break in Process /deep/line__79 at <tests>/deep.vhd line 92
+# Break in Process /deep/line__79 at <tests>/deep.vhd line 93
+# Break in Process /deep/line__79 at <tests>/deep.vhd line 94
+# ** Note: disk 3 from A to C at move 4
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(55)
+# ** Note: disk 3 from C to B at move 12
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(55)
+# ** Note: disk 3 from B to A at move 20
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(55)
+# ** Note: disk 3 from A to C at move 28
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(55)
+# Break in Process /deep/line__79 at <tests>/deep.vhd line 95
+# ** Note: hanoi: 31 moves
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(95)
+# Break in Process /deep/line__79 at <tests>/deep.vhd line 96
+# Break in Process /deep/line__79 at <tests>/deep.vhd line 70
+# Break in Process /deep/line__79 at <tests>/deep.vhd line 73
+# ** Note: even(5): false, odd: true
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(96)
+# Break in Process /deep/line__79 at <tests>/deep.vhd line 97
+# Break in Process /deep/line__79 at <tests>/deep.vhd line 98
+# 1 step: expected nothing or -over
+-- Compiling module stage
+-- Compiling module gen_tb
+# Loading gen_tb
+# Break in Process /gen_tb/initial__71 at <tests>/verilog_gen.v line 72
+# Break in Process /gen_tb/initial__71 at <tests>/verilog_gen.v line 72
+# 1000 start chain 1 x x x
+# Break in Process /gen_tb/initial__71 at <tests>/verilog_gen.v line 73
+# Break in Process /gen_tb/initial__71 at <tests>/verilog_gen.v line 76
+# Break in Process /gen_tb/initial__71 at <tests>/verilog_gen.v line 76
+# Break in Process /gen_tb/initial__71 at <tests>/verilog_gen.v line 60
+# 6000 clock chain 1 4 1 x
+# Break in Process /gen_tb/initial__71 at <tests>/verilog_gen.v line 61
+# Break in Process /gen_tb/initial__71 at <tests>/verilog_gen.v line 77

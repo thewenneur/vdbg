@@ -896,7 +896,11 @@ impl tcl::Host for Session {
                 let Some(design) = &mut self.design else {
                     return no_design();
                 };
-                design.k.step();
+                match args {
+                    [] => design.k.step(),
+                    [over] if over == "-over" => design.k.step_over(),
+                    _ => return fail("step: expected nothing or -over".to_string()),
+                }
                 return self.command(tcl, "run", &["-continue".to_string()]);
             }
             ("bp", []) => {

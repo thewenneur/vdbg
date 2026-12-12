@@ -95,6 +95,14 @@ fn recursion() {
     check("recursion", "recursion");
 }
 
+/// Subprograms that call themselves as deep as the running code decides (two calls per
+/// level, a vector result, an `inout`, two functions calling each other, the same function
+/// from two processes): the same messages as GHDL 4.1.
+#[test]
+fn run_time_recursion() {
+    check("deep", "deep");
+}
+
 #[test]
 fn records() {
     check("records", "records");

@@ -178,6 +178,12 @@ pub struct Kernel {
     arena: Vec<Box<[u8]>>,
     /// What `rt_tmp` gave since the last `rt_tmp_free`.
     tmp: Vec<Box<[u8]>>,
+    /// For each subprogram compiled apart: the memory of one call (parameters, variables).
+    frames: Vec<Vec<(usize, usize)>>,
+    /// The frames of the calls under way, saved while a deeper call uses the same memory.
+    saved: Vec<u8>,
+    /// Where the machine stack was at the first call under way.
+    stack_base: usize,
     /// How much of the last of them is in use: they are filled one after the other.
     tmp_used: usize,
     /// The text of `line` variables; a variable holds its index plus one, or 0 before its first use.
@@ -301,6 +307,25 @@ impl Kernel {
     pub fn alloc(&mut self, len: usize) -> *mut u8 {
         self.arena.push(vec![0u8; len.max(1)].into_boxed_slice());
         self.arena.last_mut().unwrap().as_mut_ptr()
+    }
+
+    /// How many pieces of memory were allocated so far.
+    pub fn allocated(&self) -> usize {
+        self.arena.len()
+    }
+
+    /// A subprogram compiled apart: its frame is given by `set_frame` once compiled.
+    pub fn add_frame(&mut self) -> usize {
+        self.frames.push(vec![]);
+        self.frames.len() - 1
+    }
+
+    /// The frame is `slots`, and all that was allocated from `from` on.
+    pub fn set_frame(&mut self, frame: usize, slots: &[(usize, usize)], from: usize) {
+        let later = self.arena[from..]
+            .iter()
+            .map(|m| (m.as_ptr() as usize, m.len()));
+        self.frames[frame] = slots.iter().copied().chain(later).collect();
     }
 
     pub fn add_probe(&mut self, probe: Probe) {
@@ -1409,6 +1434,42 @@ pub extern "C" fn rt_nonzero(v: i64, loc: i64) -> i64 {
         k.fatal(&format!("division by zero at {loc}"));
     }
     v
+}
+
+/// Before a call of a subprogram compiled apart: keeps the memory of the call under way.
+pub extern "C" fn rt_push(frame: i64, loc: i64) -> i64 {
+    let k = k();
+    let here = &frame as *const i64 as usize;
+    if k.saved.is_empty() {
+        k.stack_base = here;
+    }
+    // shortcut: a fixed part of the smallest stack a simulation runs on (8 MB); measure
+    // the thread's real stack when a design needs deeper recursion.
+    if k.stack_base.abs_diff(here) > 4 << 20 {
+        let loc = k.locs[loc as usize].clone();
+        k.fatal(&format!("recursion too deep at {loc}"));
+    }
+    for i in 0..k.frames[frame as usize].len() {
+        let (at, len) = k.frames[frame as usize][i];
+        // SAFETY: a frame lists memory of the arena, which lives as long as the kernel.
+        k.saved
+            .extend_from_slice(unsafe { std::slice::from_raw_parts(at as *const u8, len) });
+    }
+    0
+}
+
+/// After the call: the memory of the call under way is as it was.
+pub extern "C" fn rt_pop(frame: i64) -> i64 {
+    let k = k();
+    let total: usize = k.frames[frame as usize].iter().map(|f| f.1).sum();
+    let mut from = k.saved.len() - total;
+    for &(at, len) in &k.frames[frame as usize] {
+        // SAFETY: as in `rt_push`, which saved these bytes.
+        unsafe { std::ptr::copy_nonoverlapping(k.saved[from..].as_ptr(), at as *mut u8, len) };
+        from += len;
+    }
+    k.saved.truncate(k.saved.len() - total);
+    0
 }
 
 pub extern "C" fn rt_copy(dst: i64, src: i64, len: i64) -> i64 {

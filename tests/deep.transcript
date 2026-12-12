@@ -1,0 +1,30 @@
+# vsim -c -do vcd file out.vcd; run -all; quit deep
+# Loading deep
+# ** Note: fib(count) = 0
+#    Time: 0 ns  Iteration: 0  Process: /deep/line__105 File: <tests>/deep.vhd(107)
+# ** Note: fib(count) = 2
+#    Time: 300 ps  Iteration: 0  Process: /deep/line__105 File: <tests>/deep.vhd(107)
+# ** Note: factorial(4) = 24, fib = 3, gcd = 4
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(86)
+# ** Note: factorial(8) = 40320, fib = 21, gcd = 24
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(86)
+# ** Note: factorial(12) = 479001600, fib = 144, gcd = 4
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(86)
+# ** Note: reversed: '0''1''1''1'
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(91)
+# ** Note: disk 3 from A to C at move 4
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(55)
+# ** Note: disk 3 from C to B at move 12
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(55)
+# ** Note: disk 3 from B to A at move 20
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(55)
+# ** Note: disk 3 from A to C at move 28
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(55)
+# ** Note: hanoi: 31 moves
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(95)
+# ** Note: even(5): false, odd: true
+#    Time: 1 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(96)
+# ** Note: fib(count) = 5
+#    Time: 1300 ps  Iteration: 0  Process: /deep/line__105 File: <tests>/deep.vhd(107)
+# ** Note: factorial of a signal: 120
+#    Time: 2 ns  Iteration: 0  Process: /deep/line__79 File: <tests>/deep.vhd(99)

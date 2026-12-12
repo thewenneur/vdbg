@@ -266,10 +266,27 @@ struct Cx<'a> {
     probe: Option<(HashSet<DeclId>, bool)>,
     /// String parameters given a text of run-time length: the actual, written out where the parameter is.
     texts: HashMap<DeclId, (FileId, SyntaxNode)>,
+    /// Subprograms compiled apart, for calls of themselves that the running code decides.
+    apart: Vec<Apart>,
     vl: vl::State,
     boolean: DeclId,
     string: DeclId,
     character: DeclId,
+}
+
+/// A subprogram compiled as a function of its own, for one process and one set of facts
+/// about its parameters. Its parameters and its result are in memory.
+#[derive(Clone)]
+struct Apart {
+    key: (u32, FileId, vfl_syntax::TextRange),
+    facts: Vec<(Option<Ty>, Option<i64>)>,
+    id: FuncId,
+    /// The kernel's number for the memory of one call.
+    frame: usize,
+    /// For each parameter that is not a constant: its address, its type, and whether the
+    /// subprogram gives it a value (`out`, `inout`).
+    slots: Vec<Option<(usize, Ty, bool)>>,
+    result: Option<(usize, Ty)>,
 }
 
 type Formal = (SyntaxToken, SyntaxNode);
@@ -311,6 +328,8 @@ struct Fx<'c, 'a, 'b> {
     temps: bool,
     /// A `return` ran whatever the simulation does: what follows it is not compiled.
     dead: bool,
+    /// This function is a subprogram compiled apart: what it returns must outlive it.
+    apart: bool,
     loops: Vec<(Option<String>, Block, Block)>,
     /// The statement being compiled, for run-time error messages.
     loc: i64,
@@ -610,6 +629,18 @@ fn function<T>(
     proc: u32,
     body: impl FnOnce(&mut Fx) -> R<(T, bool)>,
 ) -> R<(T, Option<FuncId>)> {
+    function_at(cx, proc, None, &mut HashMap::new(), body)
+}
+
+/// As [`function`], for a function declared before (it may call itself) which goes on with
+/// the drivers of the process that calls it.
+fn function_at<T>(
+    cx: &mut Cx,
+    proc: u32,
+    declared: Option<FuncId>,
+    drv: &mut HashMap<u32, u32>,
+    body: impl FnOnce(&mut Fx) -> R<(T, bool)>,
+) -> R<(T, Option<FuncId>)> {
     let unsized_before = UNSIZED.load(std::sync::atomic::Ordering::Relaxed);
     let mut ctx = cx.module.make_context();
     let mut fbc = FunctionBuilderContext::new();
@@ -627,7 +658,7 @@ fn function<T>(
         b,
         proc,
         reads: vec![],
-        drv: HashMap::new(),
+        drv: std::mem::take(drv),
         resumes: vec![],
         loops: vec![],
         loc: 0,
@@ -635,8 +666,10 @@ fn function<T>(
         text_call: None,
         temps: false,
         dead: false,
+        apart: declared.is_some(),
     };
     let done = body(&mut fx);
+    *drv = std::mem::take(&mut fx.drv);
     // What a caller that tries another way after an error did not ask for is forgotten.
     if UNSIZED.swap(unsized_before, std::sync::atomic::Ordering::Relaxed) != unsized_before {
         let at = fx
@@ -656,10 +689,13 @@ fn function<T>(
     if !keep {
         return Ok((out, None));
     }
-    let id = cx
-        .module
-        .declare_anonymous_function(&ctx.func.signature)
-        .map_err(|e| e.to_string())?;
+    let id = match declared {
+        Some(id) => id,
+        None => cx
+            .module
+            .declare_anonymous_function(&ctx.func.signature)
+            .map_err(|e| e.to_string())?,
+    };
     cx.module
         .define_function(id, &mut ctx)
         .map_err(|e| format!("internal: code generation failed: {e:?}"))?;
@@ -3011,12 +3047,20 @@ impl<'a> Fx<'_, 'a, '_> {
             .filter(|f| f.file == file && f.body == body.text_range())
             .peekable();
         let again = inside.peek().is_some();
-        if inside.any(|f| f.facts == facts) {
-            // shortcut: needs subprograms compiled apart and called, with a frame for each call.
-            return self.unsupported(
-                n,
-                "a recursive subprogram whose depth is only known when the simulation runs",
-            );
+        // Nothing new: the code decides how deep the calls go. The subprogram is then
+        // compiled apart, and called.
+        let key = (self.proc, file, body.text_range());
+        let apart = self
+            .cx
+            .apart
+            .iter()
+            .position(|a| a.key == key && a.facts == facts);
+        if apart.is_some() || inside.any(|f| f.facts == facts) {
+            let apart = match apart {
+                Some(i) => self.cx.apart[i].clone(),
+                None => self.apart(n, key, facts, &bound, &body, formals.len())?,
+            };
+            return self.call_apart(&apart, bound);
         }
         // The names of the body stand for this call's objects until it ends.
         let outer = again.then(|| {
@@ -3053,19 +3097,7 @@ impl<'a> Fx<'_, 'a, '_> {
         });
         let (loops, loc) = (std::mem::take(&mut self.loops), self.loc);
         let dead = std::mem::take(&mut self.dead);
-        let compiled = self.in_file(file, |fx| {
-            let mut statements = false;
-            for el in body.children_with_tokens() {
-                match el.as_node() {
-                    None => statements |= el.kind() == K::BEGIN_KW,
-                    Some(c)
-                        if matches!(c.kind(), K::FUNCTION_SPEC | K::PROCEDURE_SPEC | K::LABEL) => {}
-                    Some(c) if statements => fx.stmt(c)?,
-                    Some(c) => fx.decl(c)?,
-                }
-            }
-            Ok(())
-        });
+        let compiled = self.in_file(file, |fx| fx.body(&body));
         (self.loops, self.loc, self.dead) = (loops, loc, dead);
         let frame = self.frames.pop().unwrap();
         if let Some((scope, vars, texts)) = outer {
@@ -3104,6 +3136,229 @@ impl<'a> Fx<'_, 'a, '_> {
             _ => self.load_at(V::K(addr as i64), &ty),
         };
         Ok(Some((ty, v)))
+    }
+
+    /// The declarations and the statements of a subprogram body.
+    fn body(&mut self, body: &SyntaxNode) -> R<()> {
+        let mut statements = false;
+        for el in body.children_with_tokens() {
+            match el.as_node() {
+                None => statements |= el.kind() == K::BEGIN_KW,
+                Some(c) if matches!(c.kind(), K::FUNCTION_SPEC | K::PROCEDURE_SPEC | K::LABEL) => {}
+                Some(c) if statements => self.stmt(c)?,
+                Some(c) => self.decl(c)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Compiles a subprogram as a function of its own. `bound` gives what the call that
+    /// asks for it knows of the parameters; their values come in memory at each call.
+    fn apart(
+        &mut self,
+        n: &SyntaxNode,
+        key: (u32, FileId, vfl_syntax::TextRange),
+        facts: Vec<(Option<Ty>, Option<i64>)>,
+        bound: &[(DeclId, Obj, bool)],
+        body: &SyntaxNode,
+        formals: usize,
+    ) -> R<Apart> {
+        let file = key.1;
+        if formals != bound.len() {
+            return self.unsupported(
+                n,
+                "a text of run-time length given to a recursive subprogram",
+            );
+        }
+        let mut slots = vec![];
+        let mut objs = vec![];
+        for (d, obj, _) in bound {
+            let (slot, obj) = match obj {
+                Obj::Const(..) => (None, obj.clone()),
+                Obj::Mem(_, ty) | Obj::At(_, ty) if !ty.dynamic() => {
+                    let at = self.cx.k.alloc(ty.size() as usize) as usize;
+                    let out = matches!(obj, Obj::At(..));
+                    (Some((at, ty.clone(), out)), Obj::Mem(at, ty.clone()))
+                }
+                // shortcut: values of a fixed size only; pass bounds and signals to the
+                // function when a design recurses on them.
+                _ => {
+                    return self.unsupported(
+                        n,
+                        "a signal, or a value whose size the code computes, given to a recursive subprogram",
+                    );
+                }
+            };
+            slots.push(slot);
+            objs.push((*d, obj));
+        }
+        let spec = body
+            .children()
+            .next()
+            .ok_or("internal: body without specification")?;
+        let ret = match after(&spec, K::RETURN_KW) {
+            Some(mark) => Some(self.in_file(file, |fx| fx.prefix_ty(&mark))?),
+            None => None,
+        };
+        let result = ret.clone().map(|t| match t.arr() {
+            // An array of any length: reached by a pointer, with bounds of its own.
+            Some(a) if !t.constrained() || t.dynamic() => {
+                let ty = Ty::Arr(Rc::new(Arr {
+                    base: a.base,
+                    elem: a.elem.clone(),
+                    left: 0,
+                    down: a.down,
+                    len: 0,
+                    dynamic: self.cx.k.alloc(16) as usize,
+                }));
+                (self.cx.k.alloc(8) as usize, ty)
+            }
+            _ => (self.cx.k.alloc(t.size() as usize) as usize, t),
+        });
+        let mut sig = Signature::new(self.cx.call_conv);
+        if self.proc != NONE {
+            sig.params.push(AbiParam::new(I64));
+        }
+        sig.returns.push(AbiParam::new(I64));
+        let id = self
+            .cx
+            .module
+            .declare_anonymous_function(&sig)
+            .map_err(|e| e.to_string())?;
+        let apart = Apart {
+            key,
+            facts: facts.clone(),
+            id,
+            frame: self.cx.k.add_frame(),
+            slots,
+            result: result.clone(),
+        };
+        // Known before its body is compiled: the calls of itself are in there.
+        let known = self.cx.apart.len();
+        self.cx.apart.push(apart.clone());
+        let from = self.cx.k.allocated();
+        // The names of the body stand for this function's objects while it is compiled.
+        let outer = (
+            self.cx.scope.clone(),
+            self.cx.vars.clone(),
+            self.cx.texts.clone(),
+        );
+        for (d, obj) in objs {
+            self.cx.texts.remove(&d);
+            let variable = matches!(obj, Obj::Mem(..));
+            self.cx.define(d, obj, variable);
+        }
+        let mut drv = std::mem::take(&mut self.drv);
+        let range = body.text_range();
+        let done = function_at(self.cx, self.proc, Some(id), &mut drv, |fx| {
+            let exit = fx.b.create_block();
+            fx.frames.push(Frame {
+                file,
+                body: range,
+                exit,
+                ret,
+                result,
+                varying: None,
+                facts,
+                text: false,
+            });
+            fx.in_file(file, |fx| fx.body(body))?;
+            fx.frames.pop();
+            fx.jump_to_new(exit);
+            if !fx.resumes.is_empty() {
+                // shortcut: a function cannot be left and come back to; needs the state
+                // of the calls kept by the process.
+                return fx.unsupported(n, "a wait in a recursive procedure");
+            }
+            let zero = fx.b.ins().iconst(I64, 0);
+            fx.b.ins().return_(&[zero]);
+            Ok((std::mem::take(&mut fx.reads), true))
+        });
+        self.drv = drv;
+        (self.cx.scope, self.cx.vars, self.cx.texts) = outer;
+        match done {
+            Ok((reads, _)) => self.reads.extend(reads),
+            Err(e) => {
+                self.cx.apart.truncate(known);
+                return Err(format!("{e}\n  called from {}", self.loc_text(n)));
+            }
+        }
+        let slots: Vec<(usize, usize)> = apart
+            .slots
+            .iter()
+            .flatten()
+            .map(|(at, ty, _)| (*at, ty.size() as usize))
+            .collect();
+        self.cx.k.set_frame(apart.frame, &slots, from);
+        Ok(apart)
+    }
+
+    /// A call of a subprogram compiled apart. The memory of the call under way, if it is
+    /// one of the same subprogram, is kept aside for the time of the call.
+    fn call_apart(&mut self, apart: &Apart, bound: Vec<(DeclId, Obj, bool)>) -> R<Option<(Ty, V)>> {
+        let frame = V::K(apart.frame as i64);
+        self.call(rt::rt_push as *const () as usize, &[frame, V::K(self.loc)]);
+        let mut outs = vec![];
+        for ((_, obj, _), slot) in bound.into_iter().zip(&apart.slots) {
+            let Some((at, ty, out)) = slot else { continue };
+            let v = match obj {
+                Obj::Mem(from, _) if ty.composite() => V::K(from as i64),
+                Obj::Mem(from, _) => self.load_at(V::K(from as i64), ty),
+                Obj::At(from, _) => {
+                    if *out {
+                        outs.push((from, *at, ty.clone()));
+                    }
+                    if ty.composite() {
+                        from
+                    } else {
+                        self.load_at(from, ty)
+                    }
+                }
+                _ => return Err("internal: this parameter has no value in memory".into()),
+            };
+            self.store(V::K(*at as i64), 0, ty, v);
+        }
+        let f = self.cx.module.declare_func_in_func(apart.id, self.b.func);
+        let state: Vec<Value> = (self.proc != NONE)
+            .then(|| self.val(V::K(0)))
+            .into_iter()
+            .collect();
+        self.b.ins().call(f, &state);
+        // What the call gave is taken before the memory of this call comes back.
+        let kept = |fx: &mut Self, at: V, ty: &Ty| match ty.composite() {
+            true => {
+                let copy = fx.temp(ty.size());
+                fx.call(
+                    rt::rt_copy as *const () as usize,
+                    &[copy, at, V::K(ty.size() as i64)],
+                );
+                copy
+            }
+            false => fx.load_at(at, ty),
+        };
+        let result = match &apart.result {
+            // Temporary memory holds the value; its bounds are copied for this call.
+            Some((at, Ty::Arr(a))) if a.dynamic != 0 => {
+                let v = self.load_at(V::K(*at as i64), &Ty::Int(0));
+                let (left, _, len) = self.bounds(a);
+                Some((Err((a.clone(), left, len)), v))
+            }
+            Some((at, ty)) => Some((Ok(ty.clone()), kept(self, V::K(*at as i64), ty))),
+            None => None,
+        };
+        self.temps = true;
+        let outs: Vec<(V, V, Ty)> = outs
+            .into_iter()
+            .map(|(to, at, ty)| (to, kept(self, V::K(at as i64), &ty), ty))
+            .collect();
+        self.call(rt::rt_pop as *const () as usize, &[frame]);
+        for (to, v, ty) in outs {
+            self.store(to, 0, &ty, v);
+        }
+        Ok(result.map(|(ty, v)| match ty {
+            Ok(ty) => (ty, v),
+            Err((a, left, len)) => (self.sized(&a, left, a.down, len), v),
+        }))
     }
 
     /// A condition: a boolean, or (VHDL-2008) a std_ulogic that is '1' or 'H'.
@@ -4725,7 +4980,10 @@ impl<'a> Fx<'_, 'a, '_> {
                     };
                     if let Some(a) = ty.arr().filter(|a| a.dynamic != 0) {
                         let (size, slot) = (self.size_v(&t), V::K(a.dynamic as i64));
-                        let kept = self.temp_v(size);
+                        let kept = match self.apart && i == 0 {
+                            true => self.call(rt::rt_tmp as *const () as usize, &[size]),
+                            false => self.temp_v(size),
+                        };
                         self.call(rt::rt_copy as *const () as usize, &[kept, v, size]);
                         self.store(V::K(addr as i64), 0, &Ty::Int(0), kept);
                         let (left, _, len) = self.bounds(t.arr().ok_or("internal: not an array")?);
@@ -5124,6 +5382,7 @@ pub fn build(
         enum_tables: HashMap::new(),
         globals: HashMap::new(),
         texts: HashMap::new(),
+        apart: vec![],
         vl: vl::State::default(),
         vars: HashSet::new(),
         probe: None,

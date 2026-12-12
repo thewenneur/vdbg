@@ -130,6 +130,10 @@ pub struct Kernel {
     /// Assertions of severity error or failure.
     pub errors: u32,
     msg: String,
+    /// What `$write` has printed of a line that is not ended yet.
+    line: std::cell::RefCell<String>,
+    /// The seed of `$random`.
+    seed: i32,
     vcd: Option<std::io::BufWriter<std::fs::File>>,
     vcd_time: u64,
     arena: Vec<Box<[u8]>>,
@@ -459,6 +463,7 @@ impl Kernel {
             let _ = writeln!(w, "#{}", self.now);
             let _ = w.flush();
         }
+        self.transcript("");
     }
 
     /// Applies a batch of transactions, then wakes the processes that wait
@@ -601,6 +606,11 @@ impl Kernel {
     }
 
     pub fn transcript(&self, text: &str) {
+        // A line that `$write` left open ends here.
+        let open = std::mem::take(&mut *self.line.borrow_mut());
+        if !open.is_empty() {
+            println!("# {open}");
+        }
         for line in text.lines() {
             println!("# {line}");
         }
@@ -1008,6 +1018,13 @@ pub extern "C" fn rt_num_cmp(
 pub extern "C" fn rt_num_to_int(a: i64, len: i64, signed: i64) -> i64 {
     // SAFETY: compiled code passes a buffer of `len` bytes.
     decode(unsafe { bytes(a, len) }, signed != 0).unwrap_or(0) as i64
+}
+
+/// An index of Verilog: one with unknown bits is far out of any range, so that what it
+/// selects reads as X and is not written.
+pub extern "C" fn rt_vl_index(a: i64, len: i64, signed: i64) -> i64 {
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    decode(unsafe { bytes(a, len) }, signed != 0).map_or(-(1 << 40), |v| v as i64)
 }
 
 pub extern "C" fn rt_num_from_int(dst: i64, dlen: i64, v: i64) -> i64 {
@@ -1766,13 +1783,34 @@ pub extern "C" fn rt_vl_msg(kind: i64, p: i64, len: i64, signed: i64, plain: i64
     0
 }
 
-/// `$display`: prints the message built so far.
-pub extern "C" fn rt_vl_print() -> i64 {
+/// `$display` and `$write`: prints the message built so far. The transcript is written
+/// line by line, so `$write` keeps a line that is not ended for what comes next.
+pub extern "C" fn rt_vl_print(newline: i64) -> i64 {
     let k = k();
-    let msg = std::mem::take(&mut k.msg);
-    // shortcut: `$write` ends its line too, as the transcript is written line by line.
-    println!("# {msg}");
+    let mut text = std::mem::take(&mut *k.line.borrow_mut()) + &std::mem::take(&mut k.msg);
+    if newline != 0 {
+        text.push('\n');
+    }
+    let (lines, open) = text.rsplit_once('\n').unwrap_or(("", &text));
+    if text.contains('\n') {
+        lines.split('\n').for_each(|line| println!("# {line}"));
+    }
+    *k.line.borrow_mut() = open.to_string();
     0
+}
+
+/// `$random`: the generator of IEEE 1364, so that a testbench behaves as in other simulators.
+pub extern "C" fn rt_vl_random() -> i64 {
+    let k = k();
+    if k.seed == 0 {
+        k.seed = 259341593;
+    }
+    k.seed = k.seed.wrapping_mul(69069).wrapping_add(1);
+    let c = f32::from_bits((k.seed as u32 >> 9) | 0x3f80_0000) as f64;
+    let c = c + c * 0.00000011920928955078125;
+    let uniform = 4294967295.0 * (c - 1.0) - 2147483648.0;
+    let r = (uniform + 2147483648.0) / 4294967295.0 * 4294967296.0 - 2147483648.0;
+    (if r >= 0.0 { r } else { r - 1.0 }) as i32 as i64
 }
 
 #[cfg(test)]

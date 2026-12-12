@@ -253,6 +253,13 @@ fn verilog_hierarchy() {
     check_verilog("verilog_hier", "hier_tb", false);
 }
 
+/// `$write` on one line, `$random` as IEEE 1364 gives it, indexes with unknown bits, the
+/// ports of an instance in the waveform: the same `$display` lines as Icarus Verilog 12.
+#[test]
+fn verilog_system_tasks() {
+    check_verilog("verilog_sys", "sys_tb", false);
+}
+
 /// SystemVerilog for RTL (packages, `typedef`, `enum`, packed structs, casts, `inside`,
 /// `++`, `break`, `return`, `.*`): the same `$display` lines as Verilator 5.020.
 #[test]

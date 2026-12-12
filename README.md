@@ -118,7 +118,9 @@ generics set by the parameters; a port without a range takes that of its wire.
   the `include_dirs` and `defines` of `vfl.toml`);
 - functions in constant expressions (`localparam AW = log2(DEPTH);`), variables
   declared in a `begin ... end` block;
-- `$readmemh`/`$readmemb`, `$test$plusargs`, `$value$plusargs`;
+- `$readmemh`/`$readmemb`, `$test$plusargs`, `$value$plusargs`, `$random` (the
+  generator of IEEE 1364: the same numbers as other simulators), `$write`
+  (the transcript shows a line once it is ended);
 - names across the hierarchy, to read, assign or wait on: `dut.ready` from a
   testbench, `tb.limit` from an instance, `tb.dut.core.state` from the top.
 
@@ -142,8 +144,8 @@ another one (`assign gated = clk & en;`) still reads what the registers held
 before the edge. In a `.v` file, the initial value of a variable (`reg clk = 0;`)
 is an event at time 0; in a `.sv` file it is not.
 
-`tests/verilog.v`, `tests/verilog_gen.v`, `tests/verilog_inc.v` and
-`tests/verilog_hier.v` give the same `$display` lines as Icarus Verilog 12.
+`tests/verilog.v`, `tests/verilog_gen.v`, `tests/verilog_inc.v`,
+`tests/verilog_hier.v` and `tests/verilog_sys.v` give the same `$display` lines as Icarus Verilog 12.
 `tests/sv_basic.sv` gives the same lines as Verilator 5.020 (which has two
 states only: where vdbg prints `x`, Verilator prints 0, and the test avoids it).
 
@@ -157,6 +159,19 @@ testbench prints are identical, and so are the 223 signals that both waveform
 files hold, at every time after 0 except the one where `$finish` is called
 (Icarus finishes that time step, vdbg stops at once). 200 000 clock cycles
 take 2.3 s (Icarus: 3.2 s).
+
+### A real design: NERV
+
+[NERV](https://github.com/YosysHQ/nerv), a RISC-V processor in 1300 lines of
+SystemVerilog with its control and status registers written with macros, runs
+its testbench and firmware ("Hello World!", then an `ebreak`). Against Icarus
+Verilog 12, with and without the random stalls of the testbench (`$random`),
+the text is identical and so are the 549 signals that both waveform files
+hold, at every time except the one where `$finish` is called. One change was
+needed for the comparison: an `always @*` whose inputs never change after time
+0 became an `always_comb`. Whether such a block runs at time 0 is a race in
+Verilog: Icarus does not run it and the processor traps after 37 cycles; vdbg
+and Verilator run it.
 
 Not yet: interfaces, classes, assertions, unpacked structs, unions, arrays
 of structs or of several dimensions, variables in a package, `inside` with

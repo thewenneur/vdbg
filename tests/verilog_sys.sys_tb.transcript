@@ -1,0 +1,17 @@
+# vsim -c -do run -all; quit sys_tb
+# Loading sys_tb
+# one two 2
+# three
+# four five
+# open random 303379748
+# random -1064739199
+# random -2071669239
+# random -1309649309
+# small 7
+# unknown index: xx x xx
+# known index: 12 1, memory 10 11 12 13, vector a5
+# leaf 1 1
+# the end
+# ** Note: finish called
+#    Time: 6 ns  Process: /sys_tb/initial__27
+# End time: 6 ns  Errors: 0

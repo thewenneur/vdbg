@@ -85,6 +85,8 @@ written for ModelSim still runs.
   The signals of the wave view stay through `restart` and a design loaded
   again, and come back in the next session: they are kept per top in
   `.vdbg/<top>.wave.do`, a script of `add wave` commands, with their radix.
+  `add wave -divider <title>` puts a title between signals, as **Divider
+  above** in the menu of a name does; `-group <name>` gives such a title too.
   A `wave.do` saved by ModelSim loads with `do`: its `WaveRestoreZoom` and
   `WaveRestoreCursors` set the view and the cursor. `wave zoom full | in |
   out | range <from> <to>`, `wave cursor time -time <t>`, `delete wave

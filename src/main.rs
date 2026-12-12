@@ -937,8 +937,14 @@ impl tcl::Host for Session {
                         "radix" => radix = words.next().copied().unwrap_or(""),
                         "hex" | "hexadecimal" | "binary" | "octal" | "decimal" | "unsigned"
                         | "symbolic" => radix = &word[1..],
-                        "color" | "label" | "height" | "format" | "group" | "position"
-                        | "divider" | "itemcolor" | "expand" => _ = words.next(),
+                        // shortcut: a group is a divider with its name, it does not fold;
+                        // make it a folding row when someone needs that.
+                        "divider" | "group" => {
+                            let title = words.next().copied().unwrap_or("");
+                            rt::note(rt::Note::Wave(format!("-divider {title}")))
+                        }
+                        "color" | "label" | "height" | "format" | "position" | "itemcolor"
+                        | "expand" => _ = words.next(),
                         _ => {}
                     }
                 }

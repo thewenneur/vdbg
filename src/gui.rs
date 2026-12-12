@@ -146,7 +146,7 @@ fn setup_paths(text: &str) -> Vec<String> {
 type View = (u64, u64, u64);
 
 /// The times, from and to, where a signal differs from the run it is compared with.
-type Differ = Rc<Vec<(u64, u64)>>;
+type Differ = Arc<Vec<(u64, u64)>>;
 
 /// Where two recordings of a signal differ, as times from and to: `ours` and `theirs` are
 /// all the changes of each, in order, and `end` is where the shorter recording stops.
@@ -171,6 +171,64 @@ fn differences(ours: &[Seg], theirs: &[Seg], end: u64) -> Vec<(u64, u64)> {
     out
 }
 
+/// The times `from..=to` in parts, each from and to, cut at the marks of the signals that
+/// are read: a part holds a bounded number of their changes.
+fn parts(mut marks: Vec<u64>, from: u64, to: u64) -> Vec<(u64, u64)> {
+    if from > to {
+        return vec![];
+    }
+    marks.retain(|m| *m > from && *m <= to);
+    marks.sort_unstable();
+    marks.dedup();
+    let starts = [from].into_iter().chain(marks.iter().copied());
+    starts
+        .zip(marks.iter().map(|m| m - 1).chain([to]))
+        .collect()
+}
+
+/// Where a signal differs from the same one of another run, until `end`. Read part by
+/// part, on a thread of its own: a clock of a long run has millions of changes.
+fn compare(ours: &Store, sig: usize, theirs: &Store, other: usize, end: u64) -> Vec<(u64, u64)> {
+    let mut marks = ours.marks(sig);
+    marks.extend(theirs.marks(other));
+    let mut out: Vec<(u64, u64)> = vec![];
+    for (from, to) in parts(marks, 0, end.saturating_sub(1)) {
+        // The value a part starts with is from before it.
+        let read = |store: &Store, sig| {
+            let mut segs = store.window(sig, from, to, 1);
+            if let Some(first) = segs.first_mut() {
+                first.time = first.time.max(from);
+            }
+            segs
+        };
+        for (a, b) in differences(&read(ours, sig), &read(theirs, other), (to + 1).min(end)) {
+            match out.last_mut() {
+                Some(last) if last.1 == a => last.1 = b,
+                _ => out.push((a, b)),
+            }
+        }
+    }
+    out
+}
+
+/// How often an enumeration signal went from a value to another until `now`, and the
+/// values it took. Read part by part, as `compare`.
+fn steps(store: &Store, sig: usize, now: u64) -> Steps {
+    let (mut steps, mut reached, mut last) = (HashMap::new(), HashSet::new(), None);
+    for (from, to) in parts(store.marks(sig), 0, now) {
+        let segs = store.window(sig, from, to, 1);
+        for &state in segs.iter().filter_map(|seg| seg.value.as_ref()?.first()) {
+            match last.replace(state) {
+                Some(before) if before == state => {}
+                Some(before) => *steps.entry((before, state)).or_default() += 1,
+                None => {}
+            }
+            reached.insert(state);
+        }
+    }
+    (steps, reached)
+}
+
 /// What the session thread leaves for the window.
 #[derive(Default)]
 struct Shared {
@@ -191,9 +249,15 @@ enum Tab {
     Memory,
 }
 
-/// What the FSM tab shows of an enumeration signal: for which signal and time it was
-/// made, then each time the signal took a value, in order.
-type Visits = ((usize, u64), Vec<(u64, u8)>);
+/// What the FSM tab shows of an enumeration signal: how often it went from a value to
+/// another, and the values it took.
+type Steps = (HashMap<(u8, u8), usize>, HashSet<u8>);
+/// For which signal and time that was counted.
+type Visits = ((usize, u64), Arc<Steps>);
+/// Where a thread that read a whole signal leaves what it found.
+type Channel<T> = (mpsc::Sender<T>, mpsc::Receiver<T>);
+/// The run that a comparison was made for: its time, and the run it was compared with.
+type Compared = (u64, usize);
 
 /// What the List tab shows: for what it was made, then a line for each time one of the
 /// signals changes, with the values of all of them.
@@ -257,10 +321,16 @@ struct App {
     list_lines: usize,
     listing: Option<Listing>,
     visits: Option<Visits>,
+    /// What is being counted for the FSM tab on a thread, and where it comes back.
+    visiting: Option<(usize, u64)>,
+    visited: Channel<Visits>,
     /// `dataset open <file>`: the waveforms of another run to compare with, and for each
     /// signal that was looked at where it differs there (none when it is not in that run).
     reference: Option<Arc<Store>>,
     differ: HashMap<usize, Option<Differ>>,
+    /// The signals that are being compared on threads, and where the answers come back.
+    comparing: HashSet<usize>,
+    compared: Channel<(usize, Compared, Differ)>,
     /// The value that is looked for in the selected signal.
     find: String,
     /// The vectors whose bits have rows of their own under them.
@@ -680,6 +750,19 @@ impl App {
         }
         if self.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        // What the threads that read whole signals have found.
+        while let Ok((sig, made, found)) = self.compared.1.try_recv() {
+            self.comparing.remove(&sig);
+            if Some(made) == self.compared_with() {
+                self.differ.insert(sig, Some(found));
+            }
+        }
+        if let Ok(visits) = self.visited.1.try_recv() {
+            (self.visits, self.visiting) = (Some(visits), None);
+        }
+        if !self.comparing.is_empty() || self.visiting.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         if code.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1378,30 +1461,55 @@ impl App {
             return;
         };
         let radix = self.radix.get(&sig).or(self.all.as_ref()).cloned();
-        // shortcut: reads all the changes of the signal; search block by block when a signal
-        // with millions of changes makes this slow.
-        let segs = store.window(sig, 0, self.now, 1);
-        let is = |seg: &&Seg| {
-            let value = seg.value.as_ref();
-            value.is_some_and(|v| {
-                shown(&store, sig, v, radix.as_deref()).eq_ignore_ascii_case(wanted.trim())
-            })
-        };
-        let after = segs.iter().filter(|seg| seg.time > self.cursor).find(is);
-        match after.or_else(|| segs.iter().find(is)) {
-            Some(seg) => {
-                self.cursor = seg.time;
-                let width = self.traces.unwrap_or(600.0) as f64 * self.scale;
-                if (seg.time as f64) < self.start || seg.time as f64 > self.start + width {
-                    self.start = (seg.time as f64 - width / 2.0).max(0.0);
-                }
-            }
+        let is =
+            |v: &[u8]| shown(&store, sig, v, radix.as_deref()).eq_ignore_ascii_case(wanted.trim());
+        match self.seek(&store, sig, is) {
+            Some(time) => self.go_to(time),
             None => self.lines.push(format!(
                 "# ** Note: {} never shows the value `{}`",
                 store.sigs[sig].name,
                 wanted.trim()
             )),
         }
+    }
+
+    /// The next time after the cursor, or else from the start, where a signal takes a
+    /// value that `is` what is looked for. Read part by part for at most a moment: then
+    /// the cursor goes to where the search is, and the same search again goes on.
+    fn seek(&mut self, store: &Store, sig: usize, is: impl Fn(&[u8]) -> bool) -> Option<u64> {
+        let started = std::time::Instant::now();
+        for (from, to) in [(self.cursor + 1, self.now), (0, self.cursor)] {
+            for (a, b) in parts(store.marks(sig), from, to) {
+                if started.elapsed().as_millis() > 300 {
+                    self.lines.push(format!(
+                        "# ** Note: nothing until {} yet: the same again searches on",
+                        time_text(a)
+                    ));
+                    return Some(a.saturating_sub(1));
+                }
+                let segs = store.window(sig, a, b, 1);
+                let found = |seg: &&Seg| seg.time >= from && seg.value.as_deref().is_some_and(&is);
+                if let Some(seg) = segs.iter().find(found) {
+                    return Some(seg.time);
+                }
+            }
+        }
+        None
+    }
+
+    /// Moves the cursor to a time, and the view when that time is not in it.
+    fn go_to(&mut self, time: u64) {
+        self.cursor = time;
+        let width = self.traces.unwrap_or(600.0) as f64 * self.scale;
+        if (time as f64) < self.start || time as f64 > self.start + width {
+            self.start = (time as f64 - width / 2.0).max(0.0);
+        }
+    }
+
+    /// The run a comparison is for: where this one is, and the one it is compared with.
+    fn compared_with(&self) -> Option<Compared> {
+        let reference = self.reference.as_ref()?;
+        Some((self.now, Arc::as_ptr(reference) as usize))
     }
 
     /// The List tab: the signals of the wave view as a table, a line for each time one of
@@ -1496,28 +1604,23 @@ impl App {
         };
         let literals = &store.enums[of as usize];
         let key = (sig, self.now);
-        if self
-            .visits
-            .as_ref()
-            .is_none_or(|(made_for, _)| *made_for != key)
-        {
-            // shortcut: every change of the signal is read at once; read it in parts on a
-            // thread when a state signal with millions of changes makes the tab slow.
-            let segs = store.window(sig, 0, self.now, 1);
-            let state = |seg: &Seg| Some((seg.time, *seg.value.as_ref()?.first()?));
-            let mut visits: Vec<(u64, u8)> = segs.iter().filter_map(state).collect();
-            visits.dedup_by_key(|(_, state)| *state);
-            self.visits = Some((key, visits));
+        let fresh = (self.visits.as_ref()).is_some_and(|(made_for, _)| *made_for == key);
+        if !fresh && self.visiting.is_none() {
+            // Counted on a thread: a state that changes at each clock of a long run has
+            // millions of changes.
+            self.visiting = Some(key);
+            let (store, send) = (store.clone(), self.visited.0.clone());
+            std::thread::spawn(move || send.send((key, Arc::new(steps(&store, sig, key.1)))));
         }
-        let Some((_, visits)) = &self.visits else {
+        // What was counted last is shown until the new count is there.
+        let Some((_, visits)) = self.visits.clone().filter(|v| v.0.0 == sig) else {
+            ui.weak("Reading the states...");
+            // The room of the diagram is kept: the panel would shrink to this line.
+            ui.allocate_space(ui.available_size());
             return;
         };
-        let mut steps: HashMap<(u8, u8), usize> = HashMap::new();
-        for pair in visits.windows(2) {
-            *steps.entry((pair[0].1, pair[1].1)).or_default() += 1;
-        }
-        let now = visits.partition_point(|(time, _)| *time <= self.cursor);
-        let current = now.checked_sub(1).map(|i| visits[i].1);
+        let (steps, reached) = &*visits;
+        let current = store.at(sig, self.cursor).and_then(|v| v.first().copied());
         ui.horizontal(|ui| {
             ui.strong(&store.sigs[sig].name);
             ui.label(format!(
@@ -1527,9 +1630,9 @@ impl App {
                 literals
                     .iter()
                     .enumerate()
-                    .filter(|(i, _)| visits.iter().any(|v| v.1 as usize == *i))
+                    .filter(|(i, _)| reached.contains(&(*i as u8)))
                     .count(),
-                visits.len().saturating_sub(1),
+                steps.values().sum::<usize>(),
             ));
         });
         let (area, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::hover());
@@ -1545,7 +1648,7 @@ impl App {
             center + egui::vec2(angle.sin() * wide, -angle.cos() * radius)
         };
         let (grey, colors) = (self.colors.weak, self.colors);
-        for (&(from, to), count) in &steps {
+        for (&(from, to), count) in steps {
             let (a, b) = (place(from), place(to));
             // Bent a little to the side, so that a step and the step back do not overlap.
             let side = (b - a).normalized().rot90() * 14.0;
@@ -1575,7 +1678,7 @@ impl App {
         let mut go = None;
         for (i, literal) in literals.iter().enumerate() {
             let state = i as u8;
-            let reached = visits.iter().any(|v| v.1 == state);
+            let reached = reached.contains(&state);
             let hue = (i as f32 * 0.381966) % 1.0;
             // The state now stands out by its outline; one never reached has no colour.
             let (saturation, value) = colors.literal;
@@ -1599,16 +1702,11 @@ impl App {
             let click = ui.interact(node, ui.scope_id().with(("state", i)), egui::Sense::click());
             if click.clicked() {
                 // The next time it is entered, from the start again after the last one.
-                let later = visits[now..].iter().chain(&visits[..now]);
-                go = later.into_iter().find(|v| v.1 == state).map(|v| v.0);
+                go = Some(state);
             }
         }
-        if let Some(time) = go {
-            self.cursor = time;
-            let width = self.traces.unwrap_or(600.0) as f64 * self.scale;
-            if (time as f64) < self.start || time as f64 > self.start + width {
-                self.start = (time as f64 - width / 2.0).max(0.0);
-            }
+        if let Some(time) = go.and_then(|state| self.seek(&store, sig, |v| v[0] == state)) {
+            self.go_to(time);
         }
     }
 
@@ -2316,22 +2414,24 @@ impl App {
         if let Some(known) = self.differ.get(&sig) {
             return known.clone();
         }
+        if !self.comparing.insert(sig) {
+            return None;
+        }
         let name = &store.sigs[sig].name;
         let theirs = reference.sigs.iter().position(|s| s.name == *name);
         let theirs = theirs.filter(|t| reference.sigs[*t].len == store.sigs[sig].len);
-        // shortcut: all the changes of both are read, once for each signal that is shown;
-        // compare block by block when that is slow on long runs.
-        let found = theirs.map(|theirs| {
-            let end = self.now.min(reference.now());
-            let ours = store.window(sig, 0, end, 1);
-            Rc::new(differences(
-                &ours,
-                &reference.window(theirs, 0, end, 1),
-                end,
-            ))
+        let (Some(theirs), Some(made)) = (theirs, self.compared_with()) else {
+            self.comparing.remove(&sig);
+            self.differ.insert(sig, None);
+            return None;
+        };
+        // Compared on a thread, shown when it is done: nothing waits for a long signal.
+        let (end, send) = (self.now.min(reference.now()), self.compared.0.clone());
+        std::thread::spawn(move || {
+            let found = compare(&store, sig, &reference, theirs, end);
+            send.send((sig, made, Arc::new(found)))
         });
-        self.differ.insert(sig, found.clone());
-        found
+        None
     }
 
     /// Moves the cursor to the next or the last difference of the signals of the wave view.
@@ -2666,6 +2766,8 @@ pub fn run(
             list_lines: 200,
             listing: None,
             visits: None,
+            visiting: None,
+            visited: mpsc::channel(),
             units: None,
             stale: false,
             stack: vec![],
@@ -2680,6 +2782,8 @@ pub fn run(
             mem_wait: false,
             reference: None,
             differ: HashMap::new(),
+            comparing: HashSet::new(),
+            compared: mpsc::channel(),
             find: String::new(),
             expanded: HashSet::new(),
             drag: None,
@@ -2749,6 +2853,11 @@ mod tests {
         let theirs = [seg(0, 2), seg(10, 3)];
         assert_eq!(differences(&ours, &theirs, 50), [(10, 25), (40, 50)]);
         assert_eq!(differences(&ours, &ours, 50), []);
+        assert_eq!(
+            parts(vec![10, 20, 5, 40, 20], 5, 30),
+            [(5, 9), (10, 19), (20, 30)]
+        );
+        assert_eq!(parts(vec![3], 8, 7), []);
 
         assert_eq!(level(5.0, (0.0, 10.0), (10.0, 30.0)), 20.0);
         assert_eq!(level(7.0, (7.0, 7.0), (10.0, 30.0)), 20.0);
@@ -2784,6 +2893,32 @@ mod tests {
         ];
         let enums = vec![vec!["idle".to_string(), "busy".to_string()]];
         let store = Store::create(&path, sigs, enums).unwrap();
+        // Long signals, read part by part: a clock that stops early in the other run, and
+        // a state that steps at each clock.
+        let other = path.with_extension("other");
+        let sigs = vec![sig("/tb/clk", 1, Kind::Logic)];
+        let theirs = Store::create(&other, sigs, vec![]).unwrap();
+        let (mut ours, mut them) = (store.changes(), theirs.changes());
+        for i in 0..300_000u64 {
+            ours.change(0, i * 5, &[2 + (i % 2) as u8]);
+            ours.change(2, i * 5, &[(i % 2) as u8]);
+            if !(100_001..200_000).contains(&i) {
+                them.change(0, i * 5, &[2 + (i % 2) as u8]);
+            }
+        }
+        drop((ours, them));
+        store.sync();
+        theirs.sync();
+        assert!(store.marks(0).len() > 3, "{:?}", store.marks(0));
+        // Their clock stays at 0 from edge 100 000 on: ours differs each time it is 1.
+        let found = compare(&store, 0, &theirs, 0, 1_500_000);
+        // As when all of both is read at once.
+        let all = |store: &Store| store.window(0, 0, 1_500_000, 1);
+        assert_eq!(found, differences(&all(&store), &all(&theirs), 1_500_000));
+        assert_eq!((found.len(), found[0]), (50_000, (500_005, 500_010)));
+        let (counted, reached) = steps(&store, 2, 1_500_000);
+        assert_eq!(counted[&(0, 1)] + counted[&(1, 0)], 299_999);
+        assert_eq!(reached.len(), 2);
         assert_eq!(shown(&store, 0, &[3], None), "1");
         assert_eq!(shown(&store, 0, &[0], None), "U");
         assert_eq!(shown(&store, 1, &[2, 2, 2, 2, 3, 2, 3, 2], None), "0A");

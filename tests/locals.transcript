@@ -1,0 +1,26 @@
+# vsim -c -do do <tests>/locals.do <tests>
+-- Compiling entity loc
+-- Compiling architecture a
+-- Compiling module locals_v
+# Loading loc
+# Break in Process /loc/main at <tests>/locals.vhd line 21
+# 0: scale at <tests>/locals.vhd(21)
+# 1: /loc/main at <tests>/locals.vhd(34)
+# -2147483648 3 4
+# 0 10100101 A5 1
+# Break in Process /loc/main at <tests>/locals.vhd line 22
+# Break in Process /loc/main at <tests>/locals.vhd line 13
+# Break in Process /loc/main at <tests>/locals.vhd line 16
+# Break in Process /loc/main at <tests>/locals.vhd line 13
+# Break in Process /loc/main at <tests>/locals.vhd line 16
+# 0: fact at <tests>/locals.vhd(16)
+# 1: fact at <tests>/locals.vhd(16)
+# 2: scale at <tests>/locals.vhd(22)
+# 3: /loc/main at <tests>/locals.vhd(34)
+# Break in Process /loc/main at <tests>/locals.vhd line 39
+# 36 36 true
+# 10100101 3C 00
+# Loading locals_v
+# 12
+# {13 12 11 10} 12 {BEEF XXXX 1234} 1234 BEEF
+# ** Error: examine: no signal or variable `nothing`

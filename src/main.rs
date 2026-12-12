@@ -1015,6 +1015,15 @@ impl tcl::Host for Session {
                 }
                 return self.command(tcl, "run", &["-continue".to_string()]);
             }
+            // `tb`: the calls that lead to the statement where the run stopped.
+            ("tb", []) => {
+                let Some(design) = &self.design else {
+                    return no_design();
+                };
+                for (i, entry) in design.k.stack().iter().enumerate() {
+                    say(&format!("{i}: {entry}"));
+                }
+            }
             ("bp", []) => {
                 let breaks = self.design.iter().flat_map(|d| d.k.breaks());
                 breaks.for_each(|at| say(&format!("bp {}", at.replace('(', " ").replace(')', ""))));
@@ -1100,10 +1109,17 @@ impl tcl::Host for Session {
                 while let Some(word) = words.next() {
                     match word.trim_start_matches('-') {
                         _ if !word.starts_with('-') => {
-                            let Some(probe) = design.k.probe(word).cloned() else {
-                                return fail(format!("examine: no signal `{word}`"));
-                            };
-                            values.push(design.k.examine(&probe, radix));
+                            // A signal, a variable of a process, or a memory (all of it, or
+                            // one element as `mem(3)` or `mem[3]`).
+                            if let Some(probe) = design.k.probe(word).cloned() {
+                                values.push(design.k.examine(&probe, radix));
+                            } else if let Some(var) = design.k.var(word).cloned() {
+                                values.push(design.k.examine_var(&var, radix));
+                            } else if let Some(text) = design.k.examine_array(word, radix) {
+                                values.push(text);
+                            } else {
+                                return fail(format!("examine: no signal or variable `{word}`"));
+                            }
                         }
                         "radix" => radix = words.next().copied().unwrap_or("symbolic"),
                         "time" | "delta" | "name" | "expr" => _ = words.next(),

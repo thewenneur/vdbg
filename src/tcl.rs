@@ -525,12 +525,11 @@ fn dict_get(dict: &str, keys: &[String]) -> Result<Option<String>, Flow> {
     Ok(Some(value))
 }
 
+/// What becomes of a value of a dictionary, `None` when it is not there or is removed.
+type Change<'a> = &'a mut dyn FnMut(Option<&str>) -> Result<Option<String>, Flow>;
+
 /// A dictionary with the value at a path of keys changed by `change`: `None` removes it.
-fn dict_put(
-    dict: &str,
-    keys: &[String],
-    change: &mut dyn FnMut(Option<&str>) -> Result<Option<String>, Flow>,
-) -> Result<String, Flow> {
+fn dict_put(dict: &str, keys: &[String], change: Change) -> Result<String, Flow> {
     let mut pairs = list(dict)?;
     if pairs.len() % 2 == 1 {
         return error("missing value to go with key");
@@ -1776,15 +1775,11 @@ impl Interp {
             }
             ("dict", 1..) => {
                 // The commands that change the dictionary in a variable.
-                let update =
-                    |me: &mut Self,
-                     keys: &[String],
-                     change: &mut dyn FnMut(Option<&str>) -> Result<Option<String>, Flow>|
-                     -> Res {
-                        let new = dict_put(&me.get(arg(1)).unwrap_or_default(), keys, change)?;
-                        me.set(arg(1), &new);
-                        Ok(new)
-                    };
+                let update = |me: &mut Self, keys: &[String], change: Change| -> Res {
+                    let new = dict_put(&me.get(arg(1)).unwrap_or_default(), keys, change)?;
+                    me.set(arg(1), &new);
+                    Ok(new)
+                };
                 match (arg(0), args.len() - 1) {
                     ("create", n) if n % 2 == 0 => dict_merge(&[join(&args[1..])]),
                     ("get", 1..) => match dict_get(arg(1), &args[2..])? {

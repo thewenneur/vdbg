@@ -392,6 +392,11 @@ struct App {
     /// The diagram last drawn (its scope, data flow or not): a new one starts at its
     /// first instance or process rather than at a corner that may be empty.
     blocks_shown: Option<(String, bool)>,
+    /// The scale the diagrams are drawn at: Ctrl and the wheel, or the buttons.
+    enlarged: f32,
+    /// How the diagram was last seen: its scale, where it was scrolled to and the size of
+    /// the view, so that a change of scale keeps the middle of the view in place.
+    viewed: (f32, egui::Vec2, egui::Vec2),
     flow: bool,
     /// Names in the wave view without their path.
     // shortcut: not kept for the next start; save it beside the theme when asked for.
@@ -1753,7 +1758,33 @@ impl App {
             ui.strong(&scope);
             ui.selectable_value(&mut self.flow, false, "Blocks");
             ui.selectable_value(&mut self.flow, true, "Data flow");
+            ui.separator();
+            if ui
+                .button("-")
+                .on_hover_text("Smaller (Ctrl + wheel)")
+                .clicked()
+            {
+                self.enlarged /= 1.25;
+            }
+            if ui
+                .button(format!("{:.0}%", self.enlarged * 100.0))
+                .clicked()
+            {
+                self.enlarged = 1.0;
+            }
+            if ui
+                .button("+")
+                .on_hover_text("Larger (Ctrl + wheel)")
+                .clicked()
+            {
+                self.enlarged *= 1.25;
+            }
         });
+        if ui.rect_contains_pointer(ui.available_rect_before_wrap()) {
+            self.enlarged *= ui.input(|i| i.zoom_delta());
+        }
+        self.enlarged = self.enlarged.clamp(0.3, 2.0);
+        let z = self.enlarged;
         let made = self.blocks.as_ref().filter(|(of, _)| *of == scope);
         // A scope with one of the two only shows that one.
         if let Some((_, both)) = made
@@ -1818,18 +1849,24 @@ impl App {
             let first = titled.min_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
             let first = first.map_or((0.0, 0.0), |b| (b.x as f32, b.y as f32));
             // The margin keeps what is left of it in view.
-            area = area.scroll_offset(egui::vec2(first.0, first.1));
+            area = area.scroll_offset(egui::vec2(first.0, first.1) * z);
+        } else if z != self.viewed.0 {
+            let (was, offset, view) = self.viewed;
+            // The drawing starts after a margin that does not scale.
+            let middle = view / 2.0 - egui::vec2(MARGIN, 20.0);
+            let offset = (offset + middle) * (z / was) - middle;
+            area = area.scroll_offset(offset.max(egui::Vec2::ZERO));
         }
-        area.auto_shrink(false).show(ui, |ui| {
+        let seen = area.auto_shrink(false).show(ui, |ui| {
             let ends = |b: &Block| ((b.x + b.w) as f32, (b.y + b.h) as f32);
             let (right, bottom) = (diagram.blocks.iter().map(ends))
                 .fold((0f32, 0f32), |a, b| (a.0.max(b.0), a.1.max(b.1)));
-            let size = egui::vec2(right + 2.0 * MARGIN, bottom + 40.0);
+            let size = egui::vec2(right * z + 2.0 * MARGIN, bottom * z + 40.0);
             let (space, painter) = ui.allocate_painter(size, egui::Sense::hover());
             let origin = space.rect.min + egui::vec2(MARGIN, 20.0);
-            let at = |x: f64, y: f64| origin + egui::vec2(x as f32, y as f32);
-            let font = egui::FontId::proportional(12.0);
-            let small = egui::FontId::proportional(10.5);
+            let at = |x: f64, y: f64| origin + egui::vec2(x as f32, y as f32) * z;
+            let font = egui::FontId::proportional(12.0 * z);
+            let small = egui::FontId::proportional(10.5 * z);
             // As vfl-doc cuts names in its drawings; its arrows are not in the font.
             let cut = |text: &str| {
                 let text = text.replace('↑', "rising").replace('↓', "falling");
@@ -1863,12 +1900,12 @@ impl App {
                     continue;
                 };
                 painter.rect(rect, 3.0, colors.field, line, egui::StrokeKind::Inside);
-                let head = rect.with_max_y(rect.top() + Block::HEAD as f32);
+                let head = rect.with_max_y(rect.top() + Block::HEAD as f32 * z);
                 painter.rect_filled(head.shrink(1.0), 2.0, colors.raised);
                 let middle = head.center().x;
                 let (name, of) = (
-                    egui::pos2(middle, head.top() + 10.0),
-                    egui::pos2(middle, head.top() + 25.0),
+                    egui::pos2(middle, head.top() + 10.0 * z),
+                    egui::pos2(middle, head.top() + 25.0 * z),
                 );
                 painter.text(
                     name,
@@ -1922,7 +1959,7 @@ impl App {
                 // A dot where the wire branches.
                 for y in w.sinks.iter().map(|s| s.1).chain([fy]) {
                     if y > low && y < high {
-                        painter.circle_filled(at(tx, y), 2.5, colors.known);
+                        painter.circle_filled(at(tx, y), 2.5 * z.max(0.6), colors.known);
                     }
                 }
                 if w.labelled {
@@ -1958,6 +1995,7 @@ impl App {
                 }
             }
         });
+        self.viewed = (z, seen.state.clamped_offset(), seen.inner_rect.size());
         for v in add {
             if !self.rows.contains(&v) {
                 self.rows.push(v);
@@ -3109,6 +3147,8 @@ pub fn run(
             blocks: None,
             blocks_asked: None,
             blocks_shown: None,
+            enlarged: 1.0,
+            viewed: (1.0, egui::Vec2::ZERO, egui::Vec2::ZERO),
             flow: false,
             short: false,
             tints: HashMap::new(),

@@ -125,9 +125,17 @@ fn scopes(store: &Store) -> Vec<Scope> {
     scopes
 }
 
-/// The file and the line that a line of the transcript ends with: `... File: <file>(<line>)`.
+/// The file and the line that a line of the transcript ends with: `... File: <file>(<line>)`,
+/// or `   Driver <process> <file>(<line>)` as `drivers` and `readers` answer.
 fn source_line(line: &str) -> Option<(&str, usize)> {
-    let (file, number) = line.rsplit_once(" File: ")?.1.rsplit_once('(')?;
+    let answer = line.strip_prefix("# ").unwrap_or(line);
+    let traced = answer.strip_prefix("   Driver ");
+    let traced = traced.or(answer.strip_prefix("   Process "));
+    let place = match traced {
+        Some(traced) => traced.split_once(' ')?.1,
+        None => line.rsplit_once(" File: ")?.1,
+    };
+    let (file, number) = place.rsplit_once('(')?;
     Some((file, number.strip_suffix(')')?.parse().ok()?))
 }
 
@@ -2282,6 +2290,7 @@ impl App {
 
     fn wave_view(&mut self, ui: &mut egui::Ui) {
         let (mut remove, mut moved, mut locate, mut divide) = (None, None, None, None);
+        let mut trace = None;
         let mut drop = None;
         // Names are dragged and double clicked: selecting their text would get in the way.
         ui.style_mut().interaction.selectable_labels = false;
@@ -2517,6 +2526,13 @@ impl App {
                             if ui.button("Show in Design").clicked() {
                                 locate = Some(v);
                             }
+                            // The processes that assign it or wait on it, in the shell:
+                            // a click on one shows its source.
+                            for command in ["drivers", "readers"] {
+                                if ui.button(format!("Show its {command}")).clicked() {
+                                    trace = Some(format!("{command} {path}"));
+                                }
+                            }
                             if ui.button("Remove").clicked() {
                                 remove = Some(v);
                             }
@@ -2606,6 +2622,10 @@ impl App {
         }
         if let Some((from, to)) = moved {
             self.rows.swap(from, to);
+        }
+        if let Some(command) = trace {
+            self.tab = Tab::Shell;
+            self.send(&command);
         }
         if let Some(sig) = locate {
             self.show_in_design(sig);
@@ -3224,6 +3244,9 @@ mod tests {
         let note = "#    Time: 216 ns  Iteration: 0  Process: /tb/stim File: /src/a b.vhd(62)";
         assert_eq!(source_line(note), Some(("/src/a b.vhd", 62)));
         assert_eq!(source_line("# ** Note: count = 4"), None);
+        let driver = "#    Driver /tb/dut/count /src/a b.vhd(14)";
+        assert_eq!(source_line(driver), Some(("/src/a b.vhd", 14)));
+        assert_eq!(source_line("   Process /tb/always@3"), None);
         assert_eq!(time_text(0), "0 fs");
         assert_eq!(time_text(216_000_000), "216 ns");
         assert_eq!(time_text(7_546_985_000_000), "7.547 ms");

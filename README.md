@@ -112,6 +112,9 @@ written for ModelSim still runs.
   read again each time the run stops. `mem list` and `mem display
   [-startaddress <i>] [-endaddress <i>] [-format <radix>] <memory>` give
   the same in scripts.
+  The window has a dark and a light theme, chosen in the toolbar (or as
+  the system has it); the choice is kept in `vdbg/theme` of the user's
+  configuration directory.
   In **Objects**, Ctrl and a click selects one more signal, Shift and a
   click all those in between, **All** every one listed; **Add to the
   waves** then adds them together.

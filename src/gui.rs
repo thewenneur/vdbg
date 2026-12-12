@@ -191,6 +191,8 @@ struct App {
     jump: Option<usize>,
     /// The signals of the wave view, and those that `add wave` named before they were known.
     rows: Vec<usize>,
+    /// The titles of the dividers among the rows.
+    dividers: Vec<String>,
     /// Each as after `add wave`: the signal, after `-radix <radix>` if it has one.
     wanted: Vec<String>,
     /// The radix of the signals that were given one.
@@ -241,6 +243,8 @@ fn cell(ui: &mut egui::Ui, width: f32, widget: impl egui::Widget) -> egui::Respo
 }
 
 const ROW: f32 = 20.0;
+/// A row of the wave view from this number on is a divider: its place in `App::dividers`.
+const DIVIDER: usize = 1 << 40;
 const NAMES: f32 = 220.0;
 const VALUES: f32 = 110.0;
 
@@ -279,6 +283,7 @@ impl App {
                     (self.sources, self.source, self.breaks) = (sources, None, vec![]);
                     let shown = self.row_paths();
                     (self.rows, self.radix, self.selected) = (vec![], HashMap::new(), None);
+                    self.dividers.clear();
                     (self.scopes, self.listed_for) = (scopes(&store), None);
                     let top = store.sigs.first();
                     let top = top.map_or("", |s| s.name.split('/').nth(1).unwrap_or(""));
@@ -325,6 +330,15 @@ impl App {
                 match self.store.is_none() && self.busy {
                     true => self.wanted.push(entry),
                     false => self.window_command(ctx, command),
+                }
+                continue;
+            }
+            if let Some(title) = entry.strip_prefix("-divider ") {
+                let title = title.trim_matches(['{', '}']).to_string();
+                // A group is named once, however many `add wave -group` fill it.
+                if !self.dividers.contains(&title) {
+                    self.rows.push(DIVIDER + self.dividers.len());
+                    self.dividers.push(title);
                 }
                 continue;
             }
@@ -406,6 +420,7 @@ impl App {
         let sigs = self.store.iter().flat_map(|s| &s.sigs);
         let sigs: Vec<&crate::wave::Sig> = sigs.collect();
         let entry = |v: &usize| match self.radix.get(v) {
+            _ if *v >= DIVIDER => format!("-divider {{{}}}", self.dividers[v - DIVIDER]),
             Some(radix) => format!("-radix {radix} {}", sigs[*v].name),
             None => sigs[*v].name.clone(),
         };
@@ -641,7 +656,8 @@ impl App {
     /// Moves the cursor to the next or the last change of the selected signal, the first
     /// of the wave view when none is, and brings it into view.
     fn edge(&mut self, after: bool) {
-        let sig = self.selected.or(self.rows.first().copied());
+        let first = self.rows.iter().find(|v| **v < DIVIDER);
+        let sig = self.selected.or(first.copied());
         let (Some(store), Some(sig)) = (&self.store, sig) else {
             return;
         };
@@ -927,7 +943,7 @@ impl App {
     }
 
     fn wave_view(&mut self, ui: &mut egui::Ui) {
-        let (mut remove, mut moved, mut locate) = (None, None, None);
+        let (mut remove, mut moved, mut locate, mut divide) = (None, None, None, None);
         ui.horizontal(|ui| {
             cell(ui, NAMES, egui::Label::new("Signal"));
             cell(ui, VALUES, egui::Label::new("Value"));
@@ -968,6 +984,26 @@ impl App {
                     let Some(store) = self.store.clone() else {
                         break;
                     };
+                    if v >= DIVIDER {
+                        let title = egui::RichText::new(&self.dividers[v - DIVIDER]).strong();
+                        let title = ui.horizontal(|ui| {
+                            let title = ui.add(egui::Label::new(title).sense(egui::Sense::click()));
+                            ui.add(egui::Separator::default().horizontal());
+                            title
+                        });
+                        title.inner.context_menu(|ui| {
+                            if ui.button("Move up").clicked() && n > 0 {
+                                moved = Some((n, n - 1));
+                            }
+                            if ui.button("Move down").clicked() && n + 1 < self.rows.len() {
+                                moved = Some((n, n + 1));
+                            }
+                            if ui.button("Remove").clicked() {
+                                remove = Some(n);
+                            }
+                        });
+                        continue;
+                    }
                     ui.horizontal(|ui| {
                         let path = &store.sigs[v].name;
                         let mut text = egui::RichText::new(path);
@@ -1000,6 +1036,9 @@ impl App {
                             }
                             if ui.button("Move down").clicked() && n + 1 < self.rows.len() {
                                 moved = Some((n, n + 1));
+                            }
+                            if ui.button("Divider above").clicked() {
+                                divide = Some(n);
                             }
                             if ui.button("Show in Design").clicked() {
                                 locate = Some(v);
@@ -1035,6 +1074,11 @@ impl App {
             });
         if let Some(n) = remove {
             self.radix.remove(&self.rows.remove(n));
+        }
+        if let Some(n) = divide {
+            self.rows.insert(n, DIVIDER + self.dividers.len());
+            self.dividers
+                .push(format!("Divider {}", self.dividers.len() + 1));
         }
         if let Some((from, to)) = moved {
             self.rows.swap(from, to);
@@ -1272,6 +1316,7 @@ pub fn run(
             stopped: None,
             jump: None,
             rows: vec![],
+            dividers: vec![],
             wanted: vec![],
             radix: HashMap::new(),
             all: None,
@@ -1314,6 +1359,8 @@ mod tests {
 
     #[test]
     fn names_values_and_times() {
+        let setup = ["-divider {Test bench}", "-radix hex /tb/a"].map(String::from);
+        assert_eq!(setup_paths(&setup_text(&setup)), setup);
         let path = std::env::temp_dir().join(format!("vdbg-gui-test-{}.waves", std::process::id()));
         let sig = |name: &str, len, kind| crate::wave::Sig {
             name: name.into(),

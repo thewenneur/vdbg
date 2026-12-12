@@ -113,6 +113,10 @@ written for ModelSim still runs.
   opens them later in the window, without the design. The file is in a
   format of vdbg's own, not ModelSim's WLF. A file that is cut short is
   refused, and one that is damaged inside reads as far as it goes.
+  `dataset open <file>` compares the run with one that was saved: where a
+  signal of the wave view differs from the saved run, its trace is red, and
+  **< Diff** and **Diff >** move the cursor from one difference to the next;
+  `dataset close` ends that.
   A `wave.do` saved by ModelSim loads with `do`: its `WaveRestoreZoom` and
   `WaveRestoreCursors` set the view and the cursor. `wave zoom full | in |
   out | range <from> <to>`, `wave cursor time -time <t>`, `delete wave

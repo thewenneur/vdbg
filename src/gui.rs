@@ -300,6 +300,10 @@ impl App {
                 }
                 Note::Idle(now) => {
                     (self.busy, self.now) = (false, now);
+                    // The run has stopped: all of it is there to read.
+                    if let Some(store) = &self.store {
+                        store.sync();
+                    }
                     self.forget();
                     if let Some(e) = self.store.as_ref().and_then(|s| s.failed()) {
                         self.lines

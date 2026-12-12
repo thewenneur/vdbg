@@ -201,6 +201,8 @@ struct App {
     shared: Arc<Mutex<Shared>>,
     /// The design units of the libraries, once the Library tab asked for them.
     units: Option<Vec<[String; 3]>>,
+    /// A compilation changed the libraries since the list was read.
+    stale: bool,
     commands: mpsc::Sender<String>,
     /// The transcript.
     lines: Vec<String>,
@@ -282,6 +284,8 @@ struct App {
     selected: Option<usize>,
     /// All the selected signals: with Ctrl or Shift and a click, there are several.
     selection: HashSet<usize>,
+    /// The signals drawn as a curve.
+    analog: HashSet<usize>,
     now: u64,
     busy: bool,
     /// The width of the traces, once they were shown.
@@ -301,6 +305,16 @@ fn cell(ui: &mut egui::Ui, width: f32, widget: impl egui::Widget) -> egui::Respo
 }
 
 const ROW: f32 = 20.0;
+
+/// Where a value of a curve is drawn between the lowest and the highest of the view.
+fn level(value: f64, (low, high): (f64, f64), (top, bottom): (f32, f32)) -> f32 {
+    let share = if high > low {
+        (value - low) / (high - low)
+    } else {
+        0.5
+    };
+    bottom - (bottom - top) * share as f32
+}
 /// A row of the wave view from this number on is a divider: its place in `App::dividers`.
 const DIVIDER: usize = 1 << 40;
 const NAMES: f32 = 220.0;
@@ -342,6 +356,7 @@ impl App {
                     (self.sources, self.source, self.breaks) = (sources, None, vec![]);
                     let shown = self.row_paths();
                     (self.rows, self.radix, self.selected) = (vec![], HashMap::new(), None);
+                    self.analog.clear();
                     self.dividers.clear();
                     self.folded.clear();
                     self.selection.clear();
@@ -420,6 +435,8 @@ impl App {
             // `-in {group}`: after the last signal of that group, not at the end.
             let placed = entry.strip_prefix("-in {").and_then(|e| e.split_once("} "));
             let (group, signal) = placed.map_or((None, &*entry), |(g, s)| (Some(g), s));
+            let curve = signal.strip_prefix("-analog ");
+            let signal = curve.unwrap_or(signal);
             let radix = signal
                 .strip_prefix("-radix ")
                 .and_then(|e| e.split_once(' '));
@@ -449,6 +466,9 @@ impl App {
                         }
                         if !radix.is_empty() {
                             self.radix.insert(v, radix.to_string());
+                        }
+                        if curve.is_some() {
+                            self.analog.insert(v);
                         }
                     }
                 }
@@ -492,6 +512,7 @@ impl App {
                 found.iter().for_each(|sig| _ = self.radix.remove(sig));
             }
             ["radix", radix] => self.all = Some(radix.to_string()).filter(|r| !r.is_empty()),
+            ["library"] => self.stale = true,
             ["compare"] => (self.reference, self.differ) = (None, HashMap::new()),
             ["compare", file @ ..] => {
                 let file = file.join(" ");
@@ -528,10 +549,17 @@ impl App {
     fn row_paths(&self) -> Vec<String> {
         let sigs = self.store.iter().flat_map(|s| &s.sigs);
         let sigs: Vec<&crate::wave::Sig> = sigs.collect();
+        let curve = |v: &usize| {
+            if self.analog.contains(v) {
+                "-analog "
+            } else {
+                ""
+            }
+        };
         let entry = |v: &usize| match self.radix.get(v) {
             _ if *v >= DIVIDER => format!("-divider {{{}}}", self.dividers[v - DIVIDER]),
-            Some(radix) => format!("-radix {radix} {}", sigs[*v].name),
-            None => sigs[*v].name.clone(),
+            Some(radix) => format!("{}-radix {radix} {}", curve(v), sigs[*v].name),
+            None => format!("{}{}", curve(v), sigs[*v].name),
         };
         self.rows.iter().map(entry).collect()
     }
@@ -1316,10 +1344,10 @@ impl App {
     fn library(&mut self, ui: &mut egui::Ui) {
         // shortcut: listed when the tab is first shown and on Refresh, not after each
         // compilation (the list costs an analysis of every source); upgrade with stored units.
-        let refresh = ui.button("Refresh").clicked();
+        let refresh = ui.button("Refresh").clicked() || self.stale;
         if (refresh || self.units.is_none()) && !self.busy {
-            self.units = Some(vec![]);
-            self.busy = true;
+            (self.stale, self.busy) = (false, true);
+            self.units.get_or_insert_default();
             let _ = self.commands.send("quietly vdir\n".into());
         }
         let units = self.units.clone().unwrap_or_default();
@@ -1575,6 +1603,16 @@ impl App {
                         }
                         title.context_menu(|ui| {
                             ui.text_edit_singleline(&mut self.dividers[v - DIVIDER]);
+                            // As `-format analog`: the numbers as a curve.
+                            let mut curve = self.analog.contains(&v);
+                            if ui.checkbox(&mut curve, "Curve (analog)").clicked() {
+                                for v in self.targets(Some(v)) {
+                                    match curve {
+                                        true => self.analog.insert(v),
+                                        false => self.analog.remove(&v),
+                                    };
+                                }
+                            }
                             if ui.button("Move up").clicked() && n > 0 {
                                 moved = Some((n, n - 1));
                             }
@@ -1682,7 +1720,9 @@ impl App {
                         let radix = self.radix.get(&v).or(self.all.as_ref()).cloned();
                         let value = self.value(v, radix.as_deref());
                         cell(ui, VALUES, egui::Label::new(value).truncate());
-                        let size = egui::vec2(ui.available_width(), ROW);
+                        // A curve needs room to be read.
+                        let tall = if self.analog.contains(&v) { 3.0 } else { 1.0 };
+                        let size = egui::vec2(ui.available_width(), ROW * tall);
                         let (trace, painter) =
                             ui.allocate_painter(size, egui::Sense::click_and_drag());
                         if ui.is_rect_visible(trace.rect) {
@@ -1921,8 +1961,51 @@ impl App {
         };
         let sig = &store.sigs[v];
         let bit = part.is_some() || sig.kind == Kind::Logic && sig.len == 1;
+        let analog = !bit && self.analog.contains(&v);
+        if analog {
+            // The radix says how a vector counts: signed in `decimal`, unsigned otherwise.
+            // shortcut: fixed-point and real types are not known here (the store has bits,
+            // integers and literals), so no binary point; needs the type on `wave::Sig`.
+            let radix = self.radix.get(&v).or(self.all.as_ref());
+            let radix = match (&sig.kind, radix.map(String::as_str)) {
+                (Kind::Logic, Some("decimal")) | (Kind::Int, _) => "decimal",
+                _ => "unsigned",
+            };
+            // The numbers of the view, the lowest at the bottom and the highest at the top.
+            let number = |seg: &Seg| {
+                let value = seg.value.as_ref()?;
+                shown(store, v, value, Some(radix)).parse::<f64>().ok()
+            };
+            let numbers: Vec<Option<f64>> = segs.iter().map(number).collect();
+            let known = || numbers.iter().flatten().copied();
+            let range = (
+                known().fold(f64::MAX, f64::min),
+                known().fold(f64::MIN, f64::max),
+            );
+            let mut before: Option<f32> = None;
+            for (i, (seg, number)) in segs.iter().zip(&numbers).enumerate() {
+                let from = self.x(rect, seg.time).max(rect.left());
+                let to = segs.get(i + 1);
+                let to = to.map_or(end, |next| self.x(rect, next.time).min(rect.right()));
+                let Some(number) = number else {
+                    // Many changes in a point, or no number (`X`): a band.
+                    let band =
+                        egui::Rect::from_min_max(egui::pos2(from, top), egui::pos2(to, bottom));
+                    let color = if seg.value.is_some() { red } else { green };
+                    painter.rect_filled(band, 0.0, color.gamma_multiply(0.4));
+                    before = None;
+                    continue;
+                };
+                let y = level(*number, range, (top, bottom));
+                if let Some(before) = before {
+                    painter.vline(from, before.min(y)..=before.max(y), (1.5, green));
+                }
+                painter.hline(from..=to, y, (1.5, green));
+                before = Some(y);
+            }
+        }
         let mut last = None;
-        for (i, seg) in segs.iter().enumerate() {
+        for (i, seg) in segs.iter().enumerate().filter(|_| !analog) {
             let from = self.x(rect, seg.time).max(rect.left());
             let to = segs.get(i + 1);
             let to = to.map_or(end, |next| self.x(rect, next.time).min(rect.right()));
@@ -2099,6 +2182,7 @@ pub fn run(
             listing: None,
             visits: None,
             units: None,
+            stale: false,
             reference: None,
             differ: HashMap::new(),
             find: String::new(),
@@ -2124,6 +2208,7 @@ pub fn run(
             range: None,
             selected: None,
             selection: HashSet::new(),
+            analog: HashSet::new(),
             now: 0,
             busy: true,
             traces: None,
@@ -2165,7 +2250,9 @@ mod tests {
         assert_eq!(differences(&ours, &theirs, 50), [(10, 25), (40, 50)]);
         assert_eq!(differences(&ours, &ours, 50), []);
 
-        let setup = ["-divider {Test bench}", "-radix hex /tb/a"].map(String::from);
+        assert_eq!(level(5.0, (0.0, 10.0), (10.0, 30.0)), 20.0);
+        assert_eq!(level(7.0, (7.0, 7.0), (10.0, 30.0)), 20.0);
+        let setup = ["-divider {Test bench}", "-analog -radix hex /tb/a"].map(String::from);
         assert_eq!(setup_paths(&setup_text(&setup)), setup);
         let path = std::env::temp_dir().join(format!("vdbg-gui-test-{}.waves", std::process::id()));
         let sig = |name: &str, len, kind| crate::wave::Sig {

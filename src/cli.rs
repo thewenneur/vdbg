@@ -156,6 +156,9 @@ pub struct Vsim {
     /// The same as -c
     #[arg(long)]
     pub batch: bool,
+    /// Accepted: the window opens unless -c or -batch is given
+    #[arg(long)]
+    pub gui: bool,
     /// Commands, or a file of commands, to run at start-up; may be given several times
     #[arg(long = "do", value_name = "COMMANDS|FILE")]
     pub scripts: Vec<String>,
@@ -373,7 +376,7 @@ mod tests {
         let v: Vsim = parse(
             "vsim",
             &words(
-                "-c -do a.do -gW=8 -GDEPTH=4 -voptargs=+acc -t ps -quiet -suppress 3009 +seed=3 -L lib work.tb",
+                "-c -gui -do a.do -gW=8 -GDEPTH=4 -voptargs=+acc -t ps -quiet -suppress 3009 +seed=3 -L lib work.tb",
             ),
         )
         .unwrap()

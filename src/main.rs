@@ -633,9 +633,12 @@ fn script_time(word: &str) -> Option<u64> {
 }
 
 /// The files of a design as vfl-doc models them: what its diagrams are drawn from.
-// shortcut: VHDL only, a Verilog module has no diagram; vfl-doc's reading of Verilog is not
-// public, ask vfl for it when Verilog designs are looked at this way.
-fn documented(files: &[(String, Standard, PathBuf)]) -> vfl_doc::model::Design {
+// shortcut: a Verilog file counts as of library `work`, right until `vlog -work` designs
+// are looked at this way.
+fn documented(
+    files: &[(String, Standard, PathBuf)],
+    verilog: &[(PathBuf, Vec<String>)],
+) -> vfl_doc::model::Design {
     let read = files.iter().filter_map(|(library, std, path)| {
         let text = String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned();
         let root = parse(&text, *std).syntax();
@@ -652,7 +655,41 @@ fn documented(files: &[(String, Standard, PathBuf)]) -> vfl_doc::model::Design {
         })
         .collect();
     let config = vfl_config::DocConfig::default();
-    vfl_doc::model::build(&inputs, (vec![], vec![]), &config, String::new())
+    // Each Verilog file as vfl reads it, with the directories and macros `vlog` was given.
+    let modules = verilog.iter().filter_map(|(path, options)| {
+        let text = String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned();
+        let mut config = vfl_config::Config::default();
+        config.verilog.mode = vfl_config::VerilogMode::Full;
+        for o in options {
+            if let Some(d) = o.strip_prefix("+incdir+") {
+                (config.verilog.include_dirs).extend(d.split('+').map(String::from));
+            } else if let Some(d) = o.strip_prefix("+define+") {
+                config
+                    .verilog
+                    .defines
+                    .extend(d.split('+').map(String::from));
+            }
+        }
+        let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("v");
+        let standard = config.verilog.standard_for_extension(extension);
+        let standard = standard.unwrap_or(config.verilog.standard);
+        let encoding = vfl_project::Encoding::Utf8;
+        let root = Path::new(".");
+        Some(vfl_project::VerilogFile::new(
+            path.clone(),
+            text,
+            encoding,
+            &config,
+            root,
+            standard,
+        ))
+    });
+    let modules: Vec<_> = modules.collect();
+    let modules: Vec<_> = (modules.iter())
+        .map(|file| (file, file.path.display().to_string(), "work"))
+        .collect();
+    let verilog = vfl_doc::verilog_units(&modules, &config);
+    vfl_doc::model::build(&inputs, verilog, &config, String::new())
 }
 
 /// The entity and the architecture of a scope (`/top/u1/u2`) in the model of vfl-doc:
@@ -1592,11 +1629,10 @@ impl tcl::Host for Session {
             ("onerror", [handler]) => self.on_error = handler.to_string(),
             // For the window: the diagrams of a scope of the design.
             ("architecture", [scope]) => {
-                let files = self.loaded.as_ref().map(|loaded| &loaded.0.0);
-                let Some(files) = files else {
+                let Some(((files, verilog, ..), _)) = &self.loaded else {
                     return no_design();
                 };
-                let design = self.doc.get_or_insert_with(|| documented(files));
+                let design = self.doc.get_or_insert_with(|| documented(files, verilog));
                 let unit = scope_unit(design, scope);
                 let diagrams = [
                     vfl_doc::block::block_diagram,
@@ -1854,12 +1890,23 @@ mod tests {
     #[test]
     fn scopes_of_diagrams() {
         let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/counter.vhd");
-        let design = documented(&[("work".into(), Standard::Vhdl2008, file)]);
+        let design = documented(&[("work".into(), Standard::Vhdl2008, file)], &[]);
         let (entity, arch) = scope_unit(&design, "/counter_tb/dut").unwrap();
         assert_eq!(design.entities[entity].name, "counter");
         assert_eq!(design.entities[entity].architectures[arch].name, "rtl");
         assert!(scope_unit(&design, "/counter_tb/other").is_none());
         let (top, arch) = scope_unit(&design, "/counter_tb").unwrap();
         assert!(vfl_doc::block::block_diagram(&design, top, arch).is_some());
+    }
+
+    /// The modules of a Verilog file have their diagrams too.
+    #[test]
+    fn scopes_of_verilog() {
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/verilog_hier.v");
+        let design = documented(&[], &[(file, vec![])]);
+        let (module, body) = scope_unit(&design, "/hier_tb/dut").unwrap();
+        assert_eq!(design.entities[module].name, "mid");
+        assert!(vfl_doc::block::block_diagram(&design, module, body).is_some());
+        assert!(scope_unit(&design, "/hier_tb/dut/inner").is_some());
     }
 }

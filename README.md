@@ -115,8 +115,8 @@ written for ModelSim still runs.
   processes and assignments too (**Data flow**). A double click on a block
   goes into it. The value of a signal at the cursor is under its wire, and in
   the text under the pointer on its name or its port; a click there adds
-  the signal to the waves. The diagrams are placed by vfl-doc from the VHDL source: a
-  Verilog module has none yet.
+  the signal to the waves. The diagrams are placed by vfl-doc from the source, VHDL
+  or Verilog.
   The **Locals** tab shows, while the run is stopped at a breakpoint or
   after a step, the calls that lead to the statement (a click shows the
   line) and the variables of that process and of its subprograms, with

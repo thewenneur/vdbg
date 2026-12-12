@@ -66,8 +66,16 @@ so existing scripts work unchanged.
 - **Source** tab: the source files; a click left of a line sets or removes
   its breakpoint, and a run that stops shows the line where it is.
 
-A first version: values in hexadecimal only, enumerations shown by position, and every signal is recorded
-through a VCD file read whole, which limits it to small and medium runs.
+Every signal is recorded from time 0, with nothing to ask for before the run.
+The changes go to a store on disk with an index in memory (`src/wave.rs`), of
+which the window reads what it shows and no more: on NEORV32 (10 142 signals,
+154 million changes in 2 ms) a view of the whole run or of a few clock cycles
+is read in a few milliseconds at most, and the waves follow a run while it is
+going on. Recording costs about half the speed of that run again (58 s against
+39 s without, where a VCD file of the same signals takes 78 s).
+
+A first version: bits and literals as they are, vectors in hexadecimal; the
+store is for the session that wrote it, not a file to open later.
 Checked on Linux under X11 with a software renderer; not on Windows, macOS or
 Wayland. Without a display, `vsim` runs as with `-c`. `cargo build
 --no-default-features` builds the command line alone.
@@ -301,7 +309,7 @@ nothing is silently ignored. The main gaps, in the order planned:
 4. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,
    `std_logic_arith`, fixed and floating point).
 5. The rest of Verilog and SystemVerilog (see "Verilog").
-6. The window: radix, an indexed waveform format for long runs.
+6. The window: radix, waveform files to open later, a tree of scopes.
 
 Known shortcuts are marked `shortcut:` in the code, each with the condition
 under which it must be replaced. The ones a user can meet:

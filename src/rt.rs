@@ -175,6 +175,8 @@ pub struct Kernel {
     seed: i32,
     vcd: Option<std::io::BufWriter<std::fs::File>>,
     vcd_time: u64,
+    /// The store that the window shows.
+    waves: Option<std::sync::Arc<crate::wave::Store>>,
     arena: Vec<Box<[u8]>>,
     /// The text of `line` variables; a variable holds its index plus one, or 0 before its first use.
     lines: Vec<String>,
@@ -196,8 +198,8 @@ pub enum Note {
     Line(String),
     /// `add wave <signal>`.
     Wave(String),
-    /// A design was loaded: its waveform file and its source files.
-    Loaded(std::path::PathBuf, Vec<String>),
+    /// A design was loaded: its waveforms and its source files.
+    Loaded(std::sync::Arc<crate::wave::Store>, Vec<String>),
     /// The run stopped at a statement: `file(line)`.
     Break(String),
     /// The breakpoints, each as `file(line)`.
@@ -281,6 +283,58 @@ unsafe fn bytes<'a>(p: i64, len: i64) -> &'a [u8] {
 
 unsafe fn bytes_mut<'a>(p: i64, len: i64) -> &'a mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(p as *mut u8, len as usize) }
+}
+
+/// A value in a radix: `symbolic`, `binary`, `hex`, `octal`, `decimal` or `unsigned`.
+pub fn value_text(kind: &Kind, bytes: &[u8], radix: &str, enums: &[Vec<String>]) -> String {
+    let number = |v: i64, bits: u32| match radix {
+        "hex" => format!("{:X}", v as u64 & (u64::MAX >> (64 - bits))),
+        "octal" => format!("{:o}", v as u64 & (u64::MAX >> (64 - bits))),
+        "binary" => format!("{:b}", v as u64 & (u64::MAX >> (64 - bits))),
+        "unsigned" => (v as u64 & (u64::MAX >> (64 - bits))).to_string(),
+        _ => v.to_string(),
+    };
+    match kind {
+        Kind::Int => number(i64::from_le_bytes(bytes[..8].try_into().unwrap()), 32),
+        Kind::Enum(e) => match (radix, enums[*e as usize].get(bytes[0] as usize)) {
+            ("symbolic", Some(literal)) => literal.trim_matches('\'').to_string(),
+            _ => number(bytes[0] as i64, 8),
+        },
+        Kind::Logic => {
+            let known = bytes.iter().all(|b| matches!(b, 2 | 3 | 6 | 7));
+            let digits = |per: usize| -> String {
+                let pad = (per - bytes.len() % per) % per;
+                let padded: Vec<u8> = [vec![2; pad], bytes.to_vec()].concat();
+                let digit = |group: &[u8]| {
+                    if group.iter().all(|b| *b == 4) {
+                        return 'Z';
+                    }
+                    if !group.iter().all(|b| matches!(b, 2 | 3 | 6 | 7)) {
+                        return 'X';
+                    }
+                    let v = group
+                        .iter()
+                        .fold(0, |acc, b| acc << 1 | (b % 4 == 3) as u32);
+                    char::from_digit(v, 16).unwrap_or('X').to_ascii_uppercase()
+                };
+                padded.chunks(per).map(digit).collect()
+            };
+            match radix {
+                "hex" => digits(4),
+                "octal" => digits(3),
+                "decimal" | "unsigned" if !known => "X".to_string(),
+                // Wider than `decode` takes.
+                "decimal" | "unsigned" if bytes.len() > 127 => digits(4),
+                "decimal" | "unsigned" => {
+                    let v = decode(bytes, radix == "decimal").unwrap_or(0);
+                    v.to_string()
+                }
+                _ => (bytes.iter())
+                    .map(|&b| b"UX01ZWLH-"[b as usize % 9] as char)
+                    .collect(),
+            }
+        }
+    }
 }
 
 pub fn fmt_time(fs: u64) -> String {
@@ -432,12 +486,38 @@ impl Kernel {
         self.vcd.as_mut().unwrap().flush()
     }
 
+    /// Records every probe from now on, for a window: the store, in a file at `path`.
+    pub fn log(&mut self, path: &Path) -> std::io::Result<std::sync::Arc<crate::wave::Store>> {
+        self.init();
+        let sig = |p: &Probe| crate::wave::Sig {
+            name: p.name.clone(),
+            net: p.net,
+            off: p.off,
+            len: p.len,
+            kind: p.kind.clone(),
+        };
+        let sigs = self.probes.iter().map(sig).collect();
+        let store = crate::wave::Store::create(path, sigs, self.enums.clone())?;
+        self.waves = Some(store.clone());
+        for i in 0..self.nets.len() {
+            self.dump(i, true);
+        }
+        Ok(store)
+    }
+
     /// Writes the probes of a net whose bytes changed; all of them with `all`.
     fn dump(&mut self, net: usize, all: bool) {
+        let (cur, prev) = self.net_bytes(net);
+        if let Some(store) = &self.waves {
+            let written = match all {
+                true => (0, cur.len()),
+                false => self.nets[net].stale,
+            };
+            (store.changes()).net(net, written, self.now, cur, (!all).then_some(&*prev));
+        }
         if self.vcd.is_none() {
             return;
         }
-        let (cur, prev) = self.net_bytes(net);
         let mut text = String::new();
         for &i in &self.nets[net].probes {
             let p = &self.probes[i as usize];
@@ -588,6 +668,9 @@ impl Kernel {
         if let Some(w) = &mut self.vcd {
             let _ = writeln!(w, "#{}", self.now);
             let _ = w.flush();
+        }
+        if let Some(store) = &self.waves {
+            store.set_now(self.now);
         }
         self.transcript("");
         false
@@ -800,52 +883,7 @@ impl Kernel {
         self.init();
         let (cur, _) = self.net_bytes(probe.net as usize);
         let bytes = &cur[probe.off..probe.off + probe.len];
-        let number = |v: i64, bits: u32| match radix {
-            "hex" => format!("{:X}", v as u64 & (u64::MAX >> (64 - bits))),
-            "octal" => format!("{:o}", v as u64 & (u64::MAX >> (64 - bits))),
-            "binary" => format!("{:b}", v as u64 & (u64::MAX >> (64 - bits))),
-            "unsigned" => (v as u64 & (u64::MAX >> (64 - bits))).to_string(),
-            _ => v.to_string(),
-        };
-        match &probe.kind {
-            Kind::Int => number(i64::from_le_bytes(bytes[..8].try_into().unwrap()), 32),
-            Kind::Enum(e) => match (radix, self.enums[*e as usize].get(bytes[0] as usize)) {
-                ("symbolic", Some(literal)) => literal.trim_matches('\'').to_string(),
-                _ => number(bytes[0] as i64, 8),
-            },
-            Kind::Logic => {
-                let known = bytes.iter().all(|b| matches!(b, 2 | 3 | 6 | 7));
-                let digits = |per: usize| -> String {
-                    let pad = (per - bytes.len() % per) % per;
-                    let padded: Vec<u8> = [vec![2; pad], bytes.to_vec()].concat();
-                    let digit = |group: &[u8]| {
-                        if group.iter().all(|b| *b == 4) {
-                            return 'Z';
-                        }
-                        if !group.iter().all(|b| matches!(b, 2 | 3 | 6 | 7)) {
-                            return 'X';
-                        }
-                        let v = group
-                            .iter()
-                            .fold(0, |acc, b| acc << 1 | (b % 4 == 3) as u32);
-                        char::from_digit(v, 16).unwrap_or('X').to_ascii_uppercase()
-                    };
-                    padded.chunks(per).map(digit).collect()
-                };
-                match radix {
-                    "hex" => digits(4),
-                    "octal" => digits(3),
-                    "decimal" | "unsigned" if !known => "X".to_string(),
-                    "decimal" | "unsigned" => {
-                        let v = decode(bytes, radix == "decimal").unwrap_or(0);
-                        v.to_string()
-                    }
-                    _ => (bytes.iter())
-                        .map(|&b| b"UX01ZWLH-"[b as usize % 9] as char)
-                        .collect(),
-                }
-            }
-        }
+        value_text(&probe.kind, bytes, radix, &self.enums)
     }
 
     /// The bytes that a text is as a value of a probe, for `force`: `1`, `1010`, `16#A5`,

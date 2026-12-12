@@ -245,6 +245,12 @@ fn force_examine() {
     transcript("force", 0);
 }
 
+/// `when` on a value, on an event and with `or`, `nowhen`, and `stop` from a `when`.
+#[test]
+fn when_stop() {
+    transcript("when", 0);
+}
+
 /// Runs `tests/<name>.do` with the tests directory as `$1` and compares the transcript.
 fn transcript(name: &str, code: i32) {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");

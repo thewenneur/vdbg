@@ -65,8 +65,8 @@ whole command line:
   `run [-all | <time> [unit]]`, `vcd file <path>`, `echo`, `do <file>
   [arguments]` (`$1`, `$2`... and `$argc` in the file), `onerror {commands}`
   (`resume` goes on with the next command), `quietly`, `quit [-sim] [-code
-  <n>]`. `log`, `add wave` and the like are accepted and do nothing; `when`,
-  `bp`, `step` are not there yet and give a warning.
+  <n>]`. `log`, `add wave` and the like are accepted and do nothing; `bp`
+  and `step` are not there yet and give a warning.
 - Debugging: `examine [-binary | -hex | -octal | -decimal | -unsigned | -radix
   <r>] <signal>...` returns the values, `force [-freeze | -deposit] <signal>
   <value> [<time>] [, <value> <time>]... [-repeat <time>] [-cancel <time>]`
@@ -77,6 +77,13 @@ whole command line:
   ns. A command of a script shows what it returns, so `examine count` alone
   prints the value and `quietly` hides it. The text `examine` returns was not compared with ModelSim's; `-drive` is
   taken as `-freeze`.
+- `when [-label <label>] {condition} {commands}` runs the commands each time
+  the condition becomes true during a `run`; `stop` in them ends the run where
+  it is, and the next `run` goes on from there. `when` alone lists them,
+  `nowhen <label>` or `nowhen *` removes them. A condition is made of
+  `signal = value`, `signal /= value`, `signal'event` or a signal alone (any
+  change), joined by `and` and `or`: `{clk'event and clk = '1'}`, `{count =
+  16#FF or err = '1'}`. No parentheses nor `$now` in a condition yet.
 - Tcl: variables and arrays, `$env(NAME)`, `proc`, `if`, `for`, `foreach`,
   `while`, `switch`, `expr`, `catch`, `error`, `return`, `eval`, `uplevel`,
   `upvar`, `global`, `source`, lists (`list`, `lindex`, `lappend`, `lsort`,
@@ -256,7 +263,7 @@ nothing is silently ignored. The main gaps, in the order planned:
 4. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,
    `std_logic_arith`, fixed and floating point).
 5. The rest of Verilog and SystemVerilog (see "Verilog").
-6. `when`, breakpoints, and the GUI.
+6. breakpoints (`bp`, `step`), and the GUI.
 
 Known shortcuts are marked `shortcut:` in the code, each with the condition
 under which it must be replaced. The ones a user can meet:

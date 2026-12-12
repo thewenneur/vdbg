@@ -41,6 +41,8 @@ pub struct Net {
     pub waits: Vec<u32>,
     pub resolved: bool,
     dirty: bool,
+    /// A `when` reads this net: `run` pauses at the end of a cycle that changed it.
+    watch: bool,
     /// What `force` holds: the offset and the bytes of each part that is forced.
     forced: Vec<(usize, Vec<u8>)>,
     /// The bytes that the current batch of transactions touches.
@@ -134,6 +136,8 @@ pub struct Kernel {
     delta_q: Vec<(u32, u32, u32)>,
     timed: BinaryHeap<Reverse<(u64, u64, Ev)>>,
     forces: Vec<Force>,
+    /// A watched net changed in this cycle.
+    hit: bool,
     seq: u64,
     runnable: Vec<u32>,
     cur_proc: u32,
@@ -224,6 +228,7 @@ impl Kernel {
             waits: vec![],
             resolved,
             dirty: false,
+            watch: false,
             forced: vec![],
             touched: (0, 0),
             stale: (0, 0),
@@ -407,8 +412,10 @@ impl Kernel {
         }
     }
 
-    /// Runs until `until` (exclusive), a `finish`, or until nothing is scheduled.
-    pub fn run(&mut self, until: Option<u64>) {
+    /// Runs until `until` (exclusive), a `finish`, or until nothing is scheduled. True when
+    /// it paused before that, at the end of a cycle that changed a watched net: the caller
+    /// calls again to go on.
+    pub fn run(&mut self, until: Option<u64>) -> bool {
         self.init();
         if !self.started {
             self.started = true;
@@ -479,6 +486,9 @@ impl Kernel {
                 self.force_step(force, step, self.cycle);
             }
             self.run_procs();
+            if std::mem::take(&mut self.hit) {
+                return true;
+            }
         }
         if let Some(u) = until.filter(|_| !self.finished) {
             self.now = u;
@@ -488,6 +498,19 @@ impl Kernel {
             let _ = w.flush();
         }
         self.transcript("");
+        false
+    }
+
+    /// A `when` reads this net.
+    pub fn watch(&mut self, net: u32) {
+        self.nets[net as usize].watch = true;
+    }
+
+    /// The bytes of a probe now.
+    pub fn bytes(&mut self, probe: &Probe) -> Vec<u8> {
+        self.init();
+        let (cur, _) = self.net_bytes(probe.net as usize);
+        cur[probe.off..probe.off + probe.len].to_vec()
     }
 
     /// `force`: part of a net takes `values` in turn, each after its delay from now, again
@@ -815,6 +838,7 @@ impl Kernel {
             cur[lo..hi].copy_from_slice(&new);
             self.nets[i].stale = (lo, hi);
             self.nets[i].stamp = stamp;
+            self.hit |= self.nets[i].watch;
             self.dump(i, false);
             for &w in &self.nets[i].waits {
                 let wait = &self.waits[w as usize];

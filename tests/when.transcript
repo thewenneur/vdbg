@@ -1,0 +1,27 @@
+# vsim -c -do do <tests>/when.do <tests>
+-- Compiling entity counter
+-- Compiling architecture rtl
+-- Compiling entity counter_tb
+-- Compiling architecture sim
+# Loading counter
+# when -label {edge} {clk'event and clk = '1'} {incr edges}
+# when -label {} {count = 16#03} {echo "count is 3 at $now"}
+# when -label {five} {count == 8'h05 or count = 00000111} {
+#     echo "count is [examine -decimal count] at $now"
+# }
+# when -label {halt} {count = 10#9} {
+#     echo "stopping at $now"
+#     stop
+# }
+# count is 3 at 35
+# count is 5 at 55
+# count is 7 at 75
+# stopping at 95
+# Simulation stop requested.
+# stopped at 95 after 10 rising edges, count=9
+# rst changed to 1 at 105
+# rst changed to 0 at 115
+# count is 3 at 135
+# now 155, still 10 edges, count=4
+# 1 when: no signal `nosuch`
+# 1 when: cannot read `count = 1 xor clk`

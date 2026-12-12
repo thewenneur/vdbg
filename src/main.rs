@@ -404,8 +404,7 @@ const IGNORED: [&str; 14] = [
 ];
 
 /// The commands of ModelSim that are known and not there yet: a warning, and the script goes on.
-const MISSING: [&str; 11] = [
-    "when",
+const MISSING: [&str; 10] = [
     "bp",
     "bd",
     "step",
@@ -431,6 +430,70 @@ struct Session {
     ended: bool,
     /// What `puts -nonewline` has written of a line that is not ended yet.
     open: String,
+    whens: Vec<When>,
+    /// `stop` was called: `run` gives up.
+    stop: bool,
+    running: bool,
+}
+
+/// `when [-label <label>] {condition} {commands}`.
+struct When {
+    label: String,
+    condition: String,
+    commands: String,
+    /// The condition held when it was last looked at: the commands run when it becomes true.
+    was: bool,
+    /// The values of its signals then, in the order of the condition.
+    last: Vec<Vec<u8>>,
+}
+
+impl When {
+    /// Whether the condition holds now, and whether it names an event (`clk'event`, or a
+    /// signal alone, for any change), which is true once per change.
+    /// shortcut: `signal`, `signal'event`, `signal = value`, `signal /= value`, joined by
+    /// `and` and `or`, no parentheses; upgrade when a script needs more.
+    fn holds(&mut self, k: &mut rt::Kernel) -> Result<(bool, bool), String> {
+        let text = self.condition.replace("/=", " ! ").replace("!=", " ! ");
+        let text = text.replace("==", "=").replace('=', " = ");
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let is = |w: &&str, a: &str, b: &str| w.eq_ignore_ascii_case(a) || *w == b;
+        let (mut any, mut event, mut n) = (false, false, 0);
+        for all in words.split(|w| is(w, "or", "||")) {
+            let mut every = true;
+            // Every term is read, so that `last` keeps its order.
+            for term in all.split(|w| is(w, "and", "&&")) {
+                let lower = term
+                    .first()
+                    .ok_or("when: a signal is missing")?
+                    .to_lowercase();
+                let name = lower.strip_suffix("'event").unwrap_or(&lower);
+                let Some(probe) = k.probe(name).cloned() else {
+                    return Err(format!("when: no signal `{name}`"));
+                };
+                k.watch(probe.net);
+                let now = k.bytes(&probe);
+                if self.last.len() == n {
+                    self.last.push(now.clone());
+                }
+                let changed = std::mem::replace(&mut self.last[n], now.clone()) != now;
+                n += 1;
+                every &= match term {
+                    [_] => {
+                        event = true;
+                        changed
+                    }
+                    [_, op @ ("=" | "!"), value] => {
+                        let value = value.trim_matches(|c| c == '\'' || c == '"');
+                        let value = k.parse(&probe, value).map_err(|e| format!("when: {e}"))?;
+                        (value == now) == (*op == "=")
+                    }
+                    _ => return Err(format!("when: cannot read `{}`", term.join(" "))),
+                };
+            }
+            any |= every;
+        }
+        Ok((any, event))
+    }
 }
 
 impl Session {
@@ -494,6 +557,7 @@ impl Session {
         let design = cg::build(&analysis, verilog, top, generics, plusargs)
             .map_err(|e| format!("(vsim) {e}"))?;
         (self.design, self.ended) = (Some(design), false);
+        self.whens.clear();
         println!("# Loading {top}");
         Ok(())
     }
@@ -585,21 +649,96 @@ impl tcl::Host for Session {
                 let Some(design) = &mut self.design else {
                     return no_design();
                 };
-                let k = &mut design.k;
-                match time {
-                    [] => k.run(Some(k.now + 100 * rt::FS_PER_NS)),
-                    ["-all" | "-a"] => k.run(None),
+                if self.running {
+                    return fail("run: the simulation is running".into());
+                }
+                let now = design.k.now;
+                let until = match time {
+                    [] => Some(now + 100 * rt::FS_PER_NS),
+                    ["-all" | "-a"] => None,
                     time => match parse_time(time) {
-                        Some(t) => k.run(Some(k.now + t)),
+                        Some(t) => Some(now + t),
                         None => return fail(format!("run: invalid time `{}`", time.join(" "))),
                     },
+                };
+                (self.running, self.stop) = (true, false);
+                // The run pauses each time a signal of a `when` changes.
+                while let Some(design) = &mut self.design {
+                    if !design.k.run(until) {
+                        break;
+                    }
+                    self.now(tcl);
+                    for i in 0..self.whens.len() {
+                        let (Some(when), Some(design)) = (self.whens.get_mut(i), &mut self.design)
+                        else {
+                            break;
+                        };
+                        let (holds, event) = when.holds(&mut design.k).unwrap_or_default();
+                        let fire = holds && (event || !when.was);
+                        when.was = holds;
+                        if fire {
+                            let commands = when.commands.clone();
+                            match tcl.eval(self, &commands) {
+                                Err(tcl::Flow::Error(e)) => say(&format!("** Error: when: {e}")),
+                                Err(tcl::Flow::Exit(code)) => {
+                                    return Some(Err(tcl::Flow::Exit(code)));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if self.stop {
+                        say("Simulation stop requested.");
+                        break;
+                    }
                 }
-                if k.finished && !self.ended {
-                    self.ended = true;
-                    println!("# End time: {}  Errors: {}", rt::fmt_time(k.now), k.errors);
+                self.running = false;
+                if let Some(design) = &self.design {
+                    let k = &design.k;
+                    if k.finished && !self.ended {
+                        self.ended = true;
+                        println!("# End time: {}  Errors: {}", rt::fmt_time(k.now), k.errors);
+                    }
                 }
                 self.now(tcl);
             }
+            ("stop", _) => self.stop = true,
+            // `when [-label <label>] {condition} {commands}`; alone, lists them.
+            ("when", []) => {
+                for when in &self.whens {
+                    say(&format!(
+                        "when -label {{{}}} {{{}}} {{{}}}",
+                        when.label, when.condition, when.commands
+                    ));
+                }
+            }
+            ("when", [options @ .., condition, commands]) => {
+                let Some(design) = &mut self.design else {
+                    return no_design();
+                };
+                let label = match options {
+                    [] => String::new(),
+                    ["-label", label] => label.to_string(),
+                    _ => return fail("usage: when [-label <label>] {condition} {commands}".into()),
+                };
+                let mut when = When {
+                    label,
+                    condition: condition.to_string(),
+                    commands: commands.to_string(),
+                    was: false,
+                    last: vec![],
+                };
+                match when.holds(&mut design.k) {
+                    Ok((holds, _)) => when.was = holds,
+                    Err(e) => return fail(e),
+                }
+                self.whens
+                    .retain(|w| w.label.is_empty() || w.label != when.label);
+                self.whens.push(when);
+            }
+            ("nowhen", labels) => self.whens.retain(|w| {
+                !labels.is_empty() && !labels.contains(&"*") && !labels.contains(&w.label.as_str())
+            }),
             // `quit -sim` ends the simulation, not the session.
             ("quit" | "exit", rest) if rest.contains(&"-sim") => self.design = None,
             ("quit" | "exit", rest) => {

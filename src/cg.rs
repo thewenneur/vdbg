@@ -5175,7 +5175,7 @@ impl<'a> Fx<'_, 'a, '_> {
         let k = &mut self.cx.k;
         let drv = *self.drv.entry(net).or_insert_with(|| k.add_driver(net));
         let (_, off, len) = self.span(p, net);
-        self.cx.k.drivers[drv as usize].mask[off as usize..(off + len) as usize].fill(true);
+        self.cx.k.drive(drv, off as usize, (off + len) as usize);
         let src = self.addr_of(&ty, v);
         self.call(
             rt::rt_assign as *const () as usize,

@@ -1,0 +1,12 @@
+# vsim -c -do vcd file out.vcd; run -all; quit many
+# Loading many
+# ** Note: last = 1, first = 4, middle = 1
+#    Time: 97 ns  Iteration: 0  Process: /many/line__46 File: <tests>/many.vhd(50)
+# ** Note: last = 91, first = 94, middle = 91
+#    Time: 194 ns  Iteration: 0  Process: /many/line__46 File: <tests>/many.vhd(50)
+# ** Note: last = 91, first = 94, middle = 91
+#    Time: 291 ns  Iteration: 0  Process: /many/line__46 File: <tests>/many.vhd(50)
+# ** Note: last = 91, first = 94, middle = 91
+#    Time: 388 ns  Iteration: 0  Process: /many/line__46 File: <tests>/many.vhd(50)
+# ** Note: last = 1, first = 4, middle = 1
+#    Time: 485 ns  Iteration: 0  Process: /many/line__46 File: <tests>/many.vhd(50)

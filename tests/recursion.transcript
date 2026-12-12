@@ -1,0 +1,10 @@
+# vsim -c -do vcd file out.vcd; run -all; quit recursion
+# Loading recursion
+# ** Note: factorial(5) = 120, factorial(10) = 3628800
+#    Time: 1 ns  Iteration: 0  Process: /recursion/line__53 File: <tests>/recursion.vhd(57)
+# ** Note: parity = '1' ones = 7
+#    Time: 1 ns  Iteration: 0  Process: /recursion/line__53 File: <tests>/recursion.vhd(58)
+# ** Note: parity = '0' ones = 6
+#    Time: 2 ns  Iteration: 0  Process: /recursion/line__53 File: <tests>/recursion.vhd(61)
+# ** Note: countdown: 10
+#    Time: 2 ns  Iteration: 0  Process: /recursion/line__53 File: <tests>/recursion.vhd(63)

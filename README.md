@@ -293,7 +293,9 @@ nothing is silently ignored. The main gaps, in the order planned:
    subprograms); `l.all` outside of a message,
    access types other than `line`, binary files, multi-dimensional arrays,
    record elements of an unconstrained type.
-2. Recursive subprograms, user-defined operators.
+2. Subprograms that call themselves to a depth that only the running code
+   decides (recursion that elaboration can unfold works: a vector halved at
+   each level, a constant counted down), user-defined operators.
 3. `block`, configurations, aliases, deferred constants,
    shared variables.
 4. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,
@@ -306,7 +308,7 @@ under which it must be replaced. The ones a user can meet:
 
 - `numeric_std` operands are limited to 127 bits.
 - A subprogram's body is compiled at each call, which is fast to run but
-  rules out recursion.
+  limits recursion to what elaboration can unfold.
 - The `std_logic` elements of a record signal are not resolved between several
   drivers. Memories (arrays of more than 64 vectors) are not in the VCD file.
 - `integer` is 32 bits wide for its default value, but arithmetic is done on

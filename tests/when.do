@@ -28,4 +28,6 @@ echo [catch {when {nosuch = 1} {echo no}} msg] $msg
 echo [catch {when {count = 1 xor clk} {echo no}} msg] $msg
 nowhen *
 when
+# Too late for a design that was loaded without `-debug`.
+echo [catch {bp counter.vhd 24} msg] $msg
 quit

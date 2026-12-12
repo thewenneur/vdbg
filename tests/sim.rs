@@ -251,6 +251,12 @@ fn when_stop() {
     transcript("when", 0);
 }
 
+/// `bp`, `bd`, `step`, `run -continue`, and leaving a design at a breakpoint.
+#[test]
+fn breakpoints() {
+    transcript("break", 0);
+}
+
 /// Runs `tests/<name>.do` with the tests directory as `$1` and compares the transcript.
 fn transcript(name: &str, code: i32) {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");

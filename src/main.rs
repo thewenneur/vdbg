@@ -10,7 +10,7 @@ mod tcl;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use vfl_sema::{Analysis, FileInput, codes};
 use vfl_syntax::{Standard, parse};
@@ -404,10 +404,7 @@ const IGNORED: [&str; 14] = [
 ];
 
 /// The commands of ModelSim that are known and not there yet: a warning, and the script goes on.
-const MISSING: [&str; 10] = [
-    "bp",
-    "bd",
-    "step",
+const MISSING: [&str; 7] = [
     "restart",
     "change",
     "checkpoint",
@@ -431,6 +428,22 @@ struct Session {
     /// What `puts -nonewline` has written of a line that is not ended yet.
     open: String,
     whens: Vec<When>,
+    /// While `run` waits at a breakpoint, on a thread of its own: where that thread tells
+    /// why it gave the hand back, and what lets it go on.
+    worker: Option<(mpsc::Receiver<rt::Stop>, mpsc::Sender<()>)>,
+    /// Designs are loaded for debugging: `vsim -debug`, or `bp` or `step` was used.
+    debug: bool,
+    /// What the design was loaded from.
+    #[allow(clippy::type_complexity)]
+    loaded: Option<(
+        (
+            Vec<(String, Standard, PathBuf)>,
+            Vec<(PathBuf, Vec<String>)>,
+            String,
+            Vec<(String, String)>,
+        ),
+        Vec<String>,
+    )>,
     /// `stop` was called: `run` gives up.
     stop: bool,
     running: bool,
@@ -497,6 +510,61 @@ impl When {
 }
 
 impl Session {
+    /// Lets go of the design.
+    fn unload(&mut self) {
+        self.whens.clear();
+        match self.worker.take() {
+            // shortcut: a run that waits at a breakpoint is left there, with its design, for
+            // ever: its thread is in the compiled code; unwind it if designs get reloaded
+            // often from one session.
+            Some(worker) => std::mem::forget((worker, self.design.take())),
+            None => self.design = None,
+        }
+    }
+
+    /// Runs the kernel until it gives the hand back: at `until`, the end, a signal of a
+    /// `when`, or a breakpoint. At a breakpoint, goes on from there.
+    fn simulate(&mut self, until: Option<u64>) -> rt::Stop {
+        let Some(design) = &mut self.design else {
+            return rt::Stop::Done(false);
+        };
+        let k = &mut design.k;
+        match &self.worker {
+            Some((_, go)) => {
+                k.until = until;
+                let _ = go.send(());
+            }
+            None if !k.is_armed() => return rt::Stop::Done(k.run(until)),
+            // A breakpoint stops in the middle of a process, and the script goes on from
+            // the `run` command: the kernel runs on a thread of its own, which waits there.
+            None => {
+                let (stopped, here) = mpsc::channel();
+                let (go, there) = mpsc::channel();
+                k.gate = Some((stopped.clone(), there));
+                struct Sent(*mut rt::Kernel);
+                // SAFETY: the kernel is boxed, and the session touches it only while that
+                // thread waits at a breakpoint or is done.
+                unsafe impl Send for Sent {}
+                let kernel = Sent(&mut **k);
+                let run = move || {
+                    let kernel = kernel;
+                    // SAFETY: as above.
+                    let paused = unsafe { (*kernel.0).run(until) };
+                    let _ = stopped.send(rt::Stop::Done(paused));
+                };
+                let thread = std::thread::Builder::new().stack_size(64 << 20);
+                thread.spawn(run).expect("a thread for the simulation");
+                self.worker = Some((here, go));
+            }
+        }
+        let stop = self.worker.as_ref().map(|(stopped, _)| stopped.recv());
+        let stop = stop.and_then(Result::ok).unwrap_or(rt::Stop::Done(false));
+        if let rt::Stop::Done(_) = stop {
+            self.worker = None;
+        }
+        stop
+    }
+
     /// `vsim [options] [top]`: loads the design of `top`. Gives the scripts of `-do`.
     fn vsim(&mut self, args: &[String]) -> Result<Vec<String>, String> {
         let (mut top, mut scripts, mut generics, mut console) = (None, vec![], vec![], false);
@@ -510,6 +578,9 @@ impl Session {
                     scripts.push(std::fs::read_to_string(cmd).unwrap_or_else(|_| cmd.clone()));
                 }
                 "-t" | "-L" | "-lib" | "-l" | "-wlf" => _ = it.next(),
+                // What gives breakpoints in Questa, and a name of our own.
+                "-debug" | "-novopt" => self.debug = true,
+                a if a.starts_with("-voptargs") && a.contains("+acc") => self.debug = true,
                 a if a.starts_with("-g") || a.starts_with("-G") => {
                     let (name, value) = a[2..]
                         .split_once('=')
@@ -538,6 +609,7 @@ impl Session {
         // `work.tb`, as ModelSim takes it.
         let top = top.rsplit('.').next().unwrap_or(&top);
         self.load(&library_files(&[]), &verilog, top, &generics, &plusargs)?;
+        println!("# Loading {top}");
         Ok(scripts)
     }
 
@@ -554,12 +626,36 @@ impl Session {
         if errors > 0 {
             return Err("vsim: the design has errors".into());
         }
-        let design = cg::build(&analysis, verilog, top, generics, plusargs)
+        let design = cg::build(&analysis, verilog, top, generics, plusargs, self.debug)
             .map_err(|e| format!("(vsim) {e}"))?;
+        self.unload();
         (self.design, self.ended) = (Some(design), false);
-        self.whens.clear();
-        println!("# Loading {top}");
+        // The first `bp` or `step` loads it again, for debugging.
+        let generics = generics.to_vec();
+        let args = (files.to_vec(), verilog.to_vec(), top.to_string(), generics);
+        self.loaded = Some((args, plusargs.to_vec()));
         Ok(())
+    }
+
+    /// Before `bp` and `step`: the design must stop at breakpoints, which costs speed, so
+    /// it is loaded that way only when asked, or here, when nothing has happened yet.
+    fn debuggable(&mut self) -> Result<(), String> {
+        match &self.design {
+            None => return Err("no design is loaded, use `vsim <top>` first".into()),
+            Some(design) if design.k.debug => return Ok(()),
+            Some(design) if !design.k.pristine() || !self.whens.is_empty() => {
+                return Err(
+                    "the design was loaded for speed, without breakpoints: load it \
+                    with `vsim -debug`, or set the first breakpoint before the first `run`, \
+                    `force`, `when` and `vcd file`"
+                        .into(),
+                );
+            }
+            _ => {}
+        }
+        let ((files, verilog, top, generics), plusargs) = self.loaded.clone().unwrap();
+        self.debug = true;
+        self.load(&files, &verilog, &top, &generics, &plusargs)
     }
 
     /// Runs the scripts, then the commands of the standard input: the code of the process.
@@ -656,6 +752,9 @@ impl tcl::Host for Session {
                 let until = match time {
                     [] => Some(now + 100 * rt::FS_PER_NS),
                     ["-all" | "-a"] => None,
+                    // After a breakpoint: to where the run was going.
+                    ["-continue"] if self.worker.is_some() => design.k.until,
+                    ["-continue"] => None,
                     time => match parse_time(time) {
                         Some(t) => Some(now + t),
                         None => return fail(format!("run: invalid time `{}`", time.join(" "))),
@@ -663,9 +762,18 @@ impl tcl::Host for Session {
                 };
                 (self.running, self.stop) = (true, false);
                 // The run pauses each time a signal of a `when` changes.
-                while let Some(design) = &mut self.design {
-                    if !design.k.run(until) {
-                        break;
+                while self.design.is_some() {
+                    match self.simulate(until) {
+                        rt::Stop::Break(loc) => {
+                            let k = &self.design.as_ref().unwrap().k;
+                            let (process, at) = k.whereabouts(loc);
+                            let (file, line) = at.rsplit_once('(').unwrap_or((at, ""));
+                            let line = line.trim_end_matches(')');
+                            say(&format!("Break in Process {process} at {file} line {line}"));
+                            break;
+                        }
+                        rt::Stop::Done(false) => break,
+                        rt::Stop::Done(true) => {}
                     }
                     self.now(tcl);
                     for i in 0..self.whens.len() {
@@ -703,6 +811,33 @@ impl tcl::Host for Session {
                 self.now(tcl);
             }
             ("stop", _) => self.stop = true,
+            // The next statement, then stops as at a breakpoint.
+            ("step", _) => {
+                if let Err(e) = self.debuggable() {
+                    return fail(format!("step: {e}"));
+                }
+                let Some(design) = &mut self.design else {
+                    return no_design();
+                };
+                design.k.step();
+                return self.command(tcl, "run", &["-continue".to_string()]);
+            }
+            ("bp", []) => {
+                let breaks = self.design.iter().flat_map(|d| d.k.breaks());
+                breaks.for_each(|at| say(&format!("bp {}", at.replace('(', " ").replace(')', ""))));
+            }
+            // `bp <file> <line>` sets a breakpoint, `bd <file> <line>` removes it.
+            ("bp" | "bd", [file, line]) => {
+                if let Err(e) = self.debuggable() {
+                    return fail(format!("{name}: {e}"));
+                }
+                let Some(design) = &mut self.design else {
+                    return no_design();
+                };
+                if design.k.set_break(file, line, name == "bp") == 0 {
+                    return fail(format!("{name}: no statement at line {line} of `{file}`"));
+                }
+            }
             // `when [-label <label>] {condition} {commands}`; alone, lists them.
             ("when", []) => {
                 for when in &self.whens {
@@ -740,7 +875,7 @@ impl tcl::Host for Session {
                 !labels.is_empty() && !labels.contains(&"*") && !labels.contains(&w.label.as_str())
             }),
             // `quit -sim` ends the simulation, not the session.
-            ("quit" | "exit", rest) if rest.contains(&"-sim") => self.design = None,
+            ("quit" | "exit", rest) if rest.contains(&"-sim") => self.unload(),
             ("quit" | "exit", rest) => {
                 let code = (rest.iter().position(|w| *w == "-code"))
                     .map_or(rest.first(), |i| rest.get(i + 1))
@@ -989,12 +1124,8 @@ fn run_project(args: &[String]) -> Result<u8, String> {
         project.root.dir.display()
     );
     let mut session = Session::default();
-    session.load(
-        &files,
-        &verilog,
-        top.rsplit('.').next().unwrap_or(&top),
-        &generics,
-        &plusargs,
-    )?;
+    let top = top.rsplit('.').next().unwrap_or(&top);
+    session.load(&files, &verilog, top, &generics, &plusargs)?;
+    println!("# Loading {top}");
     Ok(session.interact(&script))
 }

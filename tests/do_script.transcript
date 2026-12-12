@@ -14,7 +14,7 @@
 # in do_more.do with 2 arguments: alpha beta
 # quiet_value is 12
 # 0
-# ** Warning: the command `bp` is not supported yet; ignored.
+# ** Warning: the command `checkpoint` is not supported yet; ignored.
 # ** Error: invalid command name "no_such_command"
 # resumed after an error
 # ** Error: run: no design is loaded, use `vsim <top>` first

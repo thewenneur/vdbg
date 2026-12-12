@@ -1767,6 +1767,11 @@ impl Fx<'_, '_, '_> {
 
     fn vstmt(&mut self, sc: &Scope, n: &VNode) -> R<()> {
         let k = kids(n);
+        if !matches!(n.kind(), VK::BLOCK_STMT | VK::NULL_STMT) {
+            let (file, line) = place(sc, n);
+            self.cx.k.locs.push(format!("{file}({line})"));
+            self.breakable(self.cx.k.locs.len() as i64 - 1);
+        }
         match n.kind() {
             VK::NULL_STMT => Ok(()),
             VK::BLOCK_STMT => {

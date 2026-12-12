@@ -5,6 +5,8 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::io::Write;
+use std::path::Path;
+use std::sync::mpsc;
 
 pub const NONE: u32 = u32::MAX;
 pub const FS_PER_NS: u64 = 1_000_000;
@@ -138,6 +140,20 @@ pub struct Kernel {
     forces: Vec<Force>,
     /// A watched net changed in this cycle.
     hit: bool,
+    /// The compiled code stops at breakpoints: `armed` is read before each statement.
+    pub debug: bool,
+    /// Where `run` stops; `run` at a breakpoint moves it.
+    pub until: Option<u64>,
+    /// The statements with a breakpoint, by location.
+    breaks: Vec<bool>,
+    /// `step`: the next statement stops.
+    step: bool,
+    /// One byte that compiled code reads before each statement: not 0 when a breakpoint
+    /// is set or `step` is on.
+    armed: Option<*mut u8>,
+    /// While `run` is on a thread of its own: where a breakpoint tells that it stopped,
+    /// and where it waits to go on.
+    pub gate: Option<(mpsc::Sender<Stop>, mpsc::Receiver<()>)>,
     seq: u64,
     runnable: Vec<u32>,
     cur_proc: u32,
@@ -172,6 +188,15 @@ enum TextFile {
     Write(std::fs::File),
 }
 
+/// Why `run` gave the hand back.
+pub enum Stop {
+    /// At a statement with a breakpoint or after a `step`, in the middle of a process: the
+    /// location. `run` is still going on, and waits.
+    Break(u32),
+    /// `run` returned this.
+    Done(bool),
+}
+
 static mut KERNEL: *mut Kernel = std::ptr::null_mut();
 
 /// Makes `kernel` the one compiled code works on.
@@ -183,6 +208,28 @@ pub fn attach(kernel: &mut Kernel) {
 fn k() -> &'static mut Kernel {
     // SAFETY: set by `Kernel::run` for its duration; the simulation is single threaded.
     unsafe { &mut *KERNEL }
+}
+
+/// Before a statement, when the kernel is armed: stops here if the statement has a
+/// breakpoint or `step` is on, until the session lets `run` go on.
+pub extern "C" fn rt_break(loc: i64) -> i64 {
+    let k = k();
+    if !k.step && k.breaks.get(loc as usize) != Some(&true) {
+        return 0;
+    }
+    k.step = false;
+    k.arm();
+    k.transcript("");
+    if let Some((stopped, go)) = &k.gate {
+        let _ = stopped.send(Stop::Break(loc as u32));
+        if go.recv().is_err() {
+            // The session dropped the design: this thread never goes on.
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+    0
 }
 
 unsafe fn bytes<'a>(p: i64, len: i64) -> &'a [u8] {
@@ -416,6 +463,7 @@ impl Kernel {
     /// it paused before that, at the end of a cycle that changed a watched net: the caller
     /// calls again to go on.
     pub fn run(&mut self, until: Option<u64>) -> bool {
+        self.until = until;
         self.init();
         if !self.started {
             self.started = true;
@@ -431,7 +479,7 @@ impl Kernel {
                     break;
                 };
                 let t = *t;
-                if until.is_some_and(|u| t >= u) {
+                if self.until.is_some_and(|u| t >= u) {
                     break;
                 }
                 self.now = t;
@@ -490,7 +538,7 @@ impl Kernel {
                 return true;
             }
         }
-        if let Some(u) = until.filter(|_| !self.finished) {
+        if let Some(u) = self.until.filter(|_| !self.finished) {
             self.now = u;
         }
         if let Some(w) = &mut self.vcd {
@@ -499,6 +547,70 @@ impl Kernel {
         }
         self.transcript("");
         false
+    }
+
+    /// The address of the byte that tells compiled code to call `rt_break`.
+    pub fn armed(&mut self) -> *mut u8 {
+        if self.armed.is_none() {
+            self.armed = Some(self.alloc(1));
+        }
+        self.armed.unwrap()
+    }
+
+    fn arm(&mut self) {
+        let on = self.step || self.breaks.contains(&true);
+        // SAFETY: a byte of the arena, which lives as long as the kernel.
+        unsafe { *self.armed() = on as u8 };
+    }
+
+    /// Nothing was done yet that loading the design again would lose.
+    pub fn pristine(&self) -> bool {
+        !self.started && self.forces.is_empty() && self.vcd.is_none()
+    }
+
+    /// `bp` and `bd`: sets or removes the breakpoint of the statements of a line. Gives how
+    /// many statements the line has; `file` may be the end of the path.
+    pub fn set_break(&mut self, file: &str, line: &str, on: bool) -> usize {
+        self.breaks.resize(self.locs.len(), false);
+        let mut found = 0;
+        for (i, loc) in self.locs.iter().enumerate() {
+            let path = loc.strip_suffix(&format!("({line})"));
+            if path.is_some_and(|p| Path::new(p).ends_with(file)) {
+                self.breaks[i] = on;
+                found += 1;
+            }
+        }
+        self.arm();
+        found
+    }
+
+    /// The lines with a breakpoint, as `file(line)`.
+    pub fn breaks(&self) -> Vec<&str> {
+        let set = self.breaks.iter().zip(&self.locs).filter(|(on, _)| **on);
+        let mut lines: Vec<&str> = set.map(|(_, loc)| loc.as_str()).collect();
+        lines.dedup();
+        lines
+    }
+
+    /// `step`: the next statement stops, as a breakpoint does.
+    pub fn step(&mut self) {
+        self.step = true;
+        self.arm();
+    }
+
+    /// Whether a breakpoint or `step` can stop the next `run`.
+    pub fn is_armed(&mut self) -> bool {
+        // SAFETY: as in `arm`.
+        unsafe { *self.armed() != 0 }
+    }
+
+    /// The process that runs and the text of a location, for "Break in".
+    pub fn whereabouts(&self, loc: u32) -> (&str, &str) {
+        let path = self.procs.get(self.cur_proc as usize);
+        (
+            path.map_or("", |p| p.path.as_str()),
+            &self.locs[loc as usize],
+        )
     }
 
     /// A `when` reads this net.

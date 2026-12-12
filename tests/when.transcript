@@ -25,3 +25,4 @@
 # now 155, still 10 edges, count=4
 # 1 when: no signal `nosuch`
 # 1 when: cannot read `count = 1 xor clk`
+# 1 bp: the design was loaded for speed, without breakpoints: load it with `vsim -debug`, or set the first breakpoint before the first `run`, `force`, `when` and `vcd file`

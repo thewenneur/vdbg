@@ -798,6 +798,24 @@ impl<'a> Fx<'_, 'a, '_> {
         self.loc = self.cx.k.locs.len() as i64 - 1;
     }
 
+    /// Before a statement of a process at `loc`: a breakpoint or `step` stops here. One
+    /// load and one branch when none is set, which still cost 15% of the speed of NEORV32:
+    /// only in a design that was loaded for debugging.
+    fn breakable(&mut self, loc: i64) {
+        if self.proc == NONE || !self.cx.k.debug {
+            return;
+        }
+        let armed = self.cx.k.armed() as i64;
+        let armed = self.b.ins().iconst(I64, armed);
+        let on = self.b.ins().uload8(I64, MemFlags::trusted(), armed, 0);
+        let (stop, go) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(on, stop, &[], go, &[]);
+        self.b.switch_to_block(stop);
+        self.call(rt::rt_break as *const () as usize, &[V::K(loc)]);
+        self.b.ins().jump(go, &[]);
+        self.b.switch_to_block(go);
+    }
+
     fn targets(&self, t: &SyntaxToken) -> Vec<DeclId> {
         let r = self
             .cx
@@ -3893,6 +3911,7 @@ impl<'a> Fx<'_, 'a, '_> {
 
     fn stmt(&mut self, n: &SyntaxNode) -> R<()> {
         self.set_loc(n);
+        self.breakable(self.loc);
         match n.kind() {
             K::NULL_STMT => Ok(()),
             K::SIGNAL_ASSIGN_STMT => {
@@ -4526,6 +4545,7 @@ pub fn build(
     top: &str,
     generics: &[(String, String)],
     plusargs: &[String],
+    debug: bool,
 ) -> R<Design> {
     let mut flags = settings::builder();
     flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
@@ -4591,6 +4611,7 @@ pub fn build(
         string: standard("string")?,
         character: standard("character")?,
     };
+    cx.k.debug = debug;
 
     cx.vl.plusargs = plusargs.to_vec();
     for (path, options) in verilog {

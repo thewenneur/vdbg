@@ -228,13 +228,16 @@ impl Written {
     }
 }
 
-/// Calls `each` with the changes of a block.
+/// Calls `each` with the changes of a block. The bytes may be those of a file that was
+/// damaged since it was saved: what does not read as a change ends the block.
 fn decode(sig: &Sig, first: u64, bytes: &[u8], mut each: impl FnMut(u64, &[u8])) {
     let (mut time, mut at, mut value) = (first, 0, vec![0; sig.len]);
     while at < bytes.len() {
         let (mut head, mut shift) = (0u64, 0);
         loop {
-            let byte = bytes[at];
+            let Some(&byte) = bytes.get(at).filter(|_| shift < 64) else {
+                return;
+            };
             at += 1;
             head |= ((byte & 0x7f) as u64) << shift;
             shift += 7;
@@ -242,10 +245,16 @@ fn decode(sig: &Sig, first: u64, bytes: &[u8], mut each: impl FnMut(u64, &[u8]))
                 break;
             }
         }
-        time += head >> 1;
+        time = time.saturating_add(head >> 1);
+        let packed = sig.len.div_ceil(8);
         if head & 1 == 1 {
-            value.copy_from_slice(&bytes[at..at + sig.len]);
+            let Some(raw) = bytes.get(at..at + sig.len) else {
+                return;
+            };
+            value.copy_from_slice(raw);
             at += sig.len;
+        } else if bytes.len() - at < packed {
+            return;
         } else {
             for (bits, byte) in value.chunks_mut(8).zip(&bytes[at..]) {
                 let n = bits.len();
@@ -253,7 +262,7 @@ fn decode(sig: &Sig, first: u64, bytes: &[u8], mut each: impl FnMut(u64, &[u8]))
                     *bit = 2 + (byte >> (n - 1 - i) & 1);
                 }
             }
-            at += sig.len.div_ceil(8);
+            at += packed;
         }
         each(time, &value);
     }
@@ -388,7 +397,11 @@ impl Store {
                 _ => return Err(Index::bad()),
             };
             // A value is read into `len` bytes: more than a block has is not a value.
-            if len == 0 || len > 1 << 24 {
+            let sized = match kind {
+                Kind::Int => len == 8,
+                _ => len > 0 && len <= 1 << 24,
+            };
+            if !sized {
                 return Err(Index::bad());
             }
             let (first, last, gap) = (index.number()?, index.number()?, index.number()?);
@@ -564,7 +577,7 @@ impl Store {
                         many: value.is_none(),
                     }
                 }
-                Some(seg) if time < seg.time.max(from) + step => {
+                Some(seg) if time < seg.time.max(from).saturating_add(step) => {
                     seg.many = true;
                     match (&mut seg.value, value) {
                         (Some(old), Some(new)) => old.copy_from_slice(new),
@@ -583,7 +596,7 @@ impl Store {
         for (i, block) in blocks.iter().enumerate() {
             let next = (blocks.get(i + 1).map(|b| b.first)).or(tail.as_ref().map(|t| t.0));
             // Not read: a block where no value lasts for a point, its last one included.
-            if block.gap < step && next.is_some_and(|n| n - block.last < step) {
+            if block.gap < step && next.is_some_and(|n| n.saturating_sub(block.last) < step) {
                 add(block.first, None);
                 continue;
             }
@@ -794,6 +807,35 @@ mod tests {
         assert!(Store::open(&path).is_err());
         std::fs::write(&path, &bytes[bytes.len() - 30..]).unwrap();
         assert!(Store::open(&path).is_err());
+        // Damaged anywhere: refused, or read as far as it goes, and no panic either way.
+        let mut seed = 1u64;
+        let mut random = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..300 {
+            let mut damaged = bytes.clone();
+            for _ in 0..1 + random() % 4 {
+                // Half of the damage in the index, which is the end of the file.
+                let at = match random() % 2 {
+                    0 => damaged.len() - 1 - random() % 240,
+                    _ => random() % damaged.len(),
+                };
+                damaged[at] = random() as u8;
+            }
+            std::fs::write(&path, &damaged).unwrap();
+            if let Ok(opened) = Store::open(&path) {
+                for sig in 0..opened.sigs.len() {
+                    opened.window(sig, 0, 5_000_000, 5_000);
+                    opened.window(sig, 2_500_002, 2_500_020, 1);
+                    opened.edge(sig, 2_500_002, true);
+                    opened.edge(sig, 2_500_002, false);
+                    opened.at(sig, u64::MAX);
+                }
+            }
+        }
         let _ = std::fs::remove_file(&path);
     }
 }

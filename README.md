@@ -98,7 +98,8 @@ written for ModelSim still runs.
   `vsim -wlf <file> <top>` saves the waveforms of every signal when the
   design is left, and `dataset save sim <file>` at once; `vsim -view <file>`
   opens them later in the window, without the design. The file is in a
-  format of vdbg's own, not ModelSim's WLF.
+  format of vdbg's own, not ModelSim's WLF. A file that is cut short is
+  refused, and one that is damaged inside reads as far as it goes.
   A `wave.do` saved by ModelSim loads with `do`: its `WaveRestoreZoom` and
   `WaveRestoreCursors` set the view and the cursor. `wave zoom full | in |
   out | range <from> <to>`, `wave cursor time -time <t>`, `delete wave

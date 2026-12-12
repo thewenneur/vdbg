@@ -228,6 +228,8 @@ pub enum Note {
     Breaks(Vec<String>),
     /// The last command is done: the time of the simulation.
     Idle(u64),
+    /// The session is over without its window: no command runs any more.
+    Ended,
 }
 
 type Sink = Box<dyn Fn(Note) + Send>;

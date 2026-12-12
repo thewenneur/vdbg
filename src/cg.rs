@@ -222,6 +222,9 @@ enum Cls {
     LVec,
     Uns,
     Sgn,
+    /// The unsigned and signed of numeric_bit: bits, not std_ulogic.
+    BUns,
+    BSgn,
     Str,
     Arr,
 }
@@ -284,6 +287,9 @@ struct Cx<'a> {
     given: HashMap<String, String>,
     /// Those that some generic took.
     given_used: HashSet<String>,
+    /// While an operator or a function of `numeric_std_unsigned`, `std_logic_unsigned`
+    /// or `std_logic_signed` is compiled: what a `std_logic_vector` is for it.
+    vec_as: Option<(bool, Cls)>,
     /// The block configuration that applies to the architecture being elaborated, and the
     /// one for the instance about to be.
     config: Option<(FileId, SyntaxNode)>,
@@ -554,9 +560,22 @@ impl<'a> Cx<'a> {
             // An address: compared as a number.
             Ty::Acc(_) => Cls::Int,
             Ty::Arr(a) => match self.std_name(a.base) {
-                Some("std_ulogic_vector" | "std_logic_vector") => Cls::LVec,
-                Some("unresolved_unsigned" | "unsigned") => Cls::Uns,
-                Some("unresolved_signed" | "signed") => Cls::Sgn,
+                Some("std_ulogic_vector" | "std_logic_vector") => match self.vec_as {
+                    Some((false, c)) => c,
+                    _ => Cls::LVec,
+                },
+                Some("bit_vector") => match self.vec_as {
+                    Some((true, c)) => c,
+                    _ => Cls::Arr,
+                },
+                Some("unresolved_unsigned" | "unsigned") => match self.cls(&a.elem) {
+                    Cls::Bit => Cls::BUns,
+                    _ => Cls::Uns,
+                },
+                Some("unresolved_signed" | "signed") => match self.cls(&a.elem) {
+                    Cls::Bit => Cls::BSgn,
+                    _ => Cls::Sgn,
+                },
                 Some("string") => Cls::Str,
                 _ => Cls::Arr,
             },
@@ -692,7 +711,7 @@ impl<'a> Cx<'a> {
             kind,
             ty.arr().map_or(0, |a| a.left),
             ty.arr().is_none_or(|a| a.down),
-            self.cls(ty) == Cls::Sgn,
+            matches!(self.cls(ty), Cls::Sgn | Cls::BSgn),
         ));
         Ok(())
     }
@@ -2447,6 +2466,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     .filter(|_| named)
                     .map(|t| self.targets(&t))
                     .unwrap_or_default();
+                let ids: Vec<DeclId> = ids.iter().flat_map(|d| self.aliased(*d)).collect();
                 if ids.iter().any(|d| {
                     self.cx
                         .an
@@ -2485,8 +2505,17 @@ impl<'a> Fx<'_, 'a, '_> {
                 }
             }
             K::ATTRIBUTE_NAME => self.attribute(n, &[]),
-            K::UNARY_EXPR => self.unary(n, want),
-            K::BINARY_EXPR => self.binary(n, want),
+            K::UNARY_EXPR | K::BINARY_EXPR => {
+                let ids = tokens(n).next().map(|op| self.targets(&op));
+                let view = self.view(&ids.unwrap_or_default());
+                let outer = std::mem::replace(&mut self.cx.vec_as, view);
+                let done = match n.kind() {
+                    K::UNARY_EXPR => self.unary(n, want),
+                    _ => self.binary(n, want),
+                };
+                self.cx.vec_as = outer;
+                done
+            }
             K::AGGREGATE => self.aggregate(n, want),
             K::QUALIFIED_EXPR => {
                 let (Some(mark), Some(inner)) = (n.children().next(), n.children().last()) else {
@@ -2737,7 +2766,7 @@ impl<'a> Fx<'_, 'a, '_> {
             (K::MINUS, Cls::Real) => self.real(rt::R_SUB, V::K(0), v),
             (K::ABS_KW, Cls::Real) => self.real(rt::R_ABS, v, V::K(0)),
             (K::MINUS, Cls::Int | Cls::Time) => self.ibin(Op::Sub, V::K(0), v),
-            (K::MINUS | K::ABS_KW, Cls::Sgn) => {
+            (K::MINUS | K::ABS_KW, Cls::Sgn | Cls::BSgn) => {
                 let out = self.temp_v(size);
                 self.call(
                     rt::rt_num_bin as *const () as usize,
@@ -2750,7 +2779,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         V::K(2),
                         v,
                         size,
-                        V::K(1),
+                        V::K(1 | self.of_bits(&ty)),
                     ],
                 );
                 out
@@ -2818,14 +2847,50 @@ impl<'a> Fx<'_, 'a, '_> {
         self.ibin(Op::Eq, low, V::K(3))
     }
 
+    /// 4, the flag that tells the kernel's numeric functions that the elements are bits
+    /// (numeric_bit), for a vector of bits; else 0.
+    fn of_bits(&self, ty: &Ty) -> i64 {
+        (ty.arr()).map_or(0, |a| 4 * (self.cx.cls(&a.elem) == Cls::Bit) as i64)
+    }
+
+    /// A number written into a vector that numeric_std or numeric_bit reads.
+    fn number_into(&mut self, a: &Arr, out: V, len: V, v: V) {
+        self.call(rt::rt_num_from_int as *const () as usize, &[out, len, v]);
+        if self.cx.cls(&a.elem) == Cls::Bit {
+            self.call(rt::rt_num_bits as *const () as usize, &[out, len]);
+        }
+    }
+
     /// A numeric_std operand for the kernel: value or address, length, kind.
     fn num_operand(&mut self, n: &SyntaxNode, ty: &Ty, v: V) -> R<[V; 3]> {
         match self.cx.cls(ty) {
             Cls::Int => Ok([v, V::K(0), V::K(2)]),
-            Cls::Uns => Ok([v, self.size_v(ty), V::K(0)]),
-            Cls::Sgn => Ok([v, self.size_v(ty), V::K(1)]),
+            Cls::Uns | Cls::BUns => Ok([v, self.size_v(ty), V::K(self.of_bits(ty))]),
+            Cls::Sgn | Cls::BSgn => Ok([v, self.size_v(ty), V::K(1 | self.of_bits(ty))]),
+            // `count + carry`: a std_ulogic or a bit is a number of one bit.
+            c @ (Cls::Logic | Cls::Bit) => {
+                let bit = self.temp(1);
+                self.store(bit, 0, ty, v);
+                Ok([bit, V::K(1), V::K(if c == Cls::Bit { 4 } else { 0 })])
+            }
             _ => self.unsupported(n, "this operator on these types"),
         }
+    }
+
+    /// How an operator or function of one of these declarations reads a
+    /// `std_logic_vector` (the flag says `bit_vector`): as a number without a sign in `numeric_std_unsigned` and
+    /// `std_logic_unsigned`, with one in `std_logic_signed`.
+    fn view(&self, ids: &[DeclId]) -> Option<(bool, Cls)> {
+        ids.iter().find_map(|d| {
+            let unit = self.cx.an.units().get(d.unit as usize)?;
+            match (unit.library.as_str(), unit.name.as_str()) {
+                ("ieee", "numeric_std_unsigned" | "std_logic_unsigned") => Some((false, Cls::Uns)),
+                ("ieee", "std_logic_signed") => Some((false, Cls::Sgn)),
+                // The same for a `bit_vector`.
+                ("ieee", "numeric_bit_unsigned") => Some((true, Cls::BUns)),
+                _ => None,
+            }
+        })
     }
 
     /// An operator that the design declares, `function "+" (a, b : t) return t`, if the
@@ -2913,9 +2978,10 @@ impl<'a> Fx<'_, 'a, '_> {
             (rt_, rv) = self.expr(&rn, rhint)?;
         }
         let (lc, rc) = (self.cx.cls(&lt), self.cx.cls(&rt_));
-        let numeric = |c: Cls| matches!(c, Cls::Uns | Cls::Sgn);
-        let is_num =
-            (numeric(lc) && (numeric(rc) || rc == Cls::Int)) || (lc == Cls::Int && numeric(rc));
+        let numeric = |c: Cls| matches!(c, Cls::Uns | Cls::Sgn | Cls::BUns | Cls::BSgn);
+        let carry = |c: Cls| c == Cls::Logic && matches!(opk, K::PLUS | K::MINUS);
+        let is_num = (numeric(lc) && (numeric(rc) || rc == Cls::Int || carry(rc)))
+            || ((lc == Cls::Int || carry(lc)) && numeric(rc));
         let scalar = !lt.composite() && !rt_.composite();
         let (ls, rs) = (lt.extent(), rt_.extent());
         let dynamic = lt.dynamic() || rt_.dynamic();
@@ -3222,6 +3288,8 @@ impl<'a> Fx<'_, 'a, '_> {
         let (zero, mode) = match self.cx.cls(&l.0) {
             Cls::Uns => (2, 1),
             Cls::Sgn => (2, 2),
+            Cls::BUns => (0, 1),
+            Cls::BSgn => (0, 2),
             Cls::LVec => (2, 0),
             _ if self.bits(&l.0) => (0, 0),
             _ => return self.unsupported(n, &format!("`{}` on these types", n.text())),
@@ -3258,7 +3326,7 @@ impl<'a> Fx<'_, 'a, '_> {
             .iter()
             .position(|k| *k == opk)
             .ok_or("internal: not a matching operator")? as i64;
-        let numeric = |c: Cls| matches!(c, Cls::Uns | Cls::Sgn);
+        let numeric = |c: Cls| matches!(c, Cls::Uns | Cls::Sgn | Cls::BUns | Cls::BSgn);
         if (numeric(lc) && (numeric(rc) || rc == Cls::Int)) || (lc == Cls::Int && numeric(rc)) {
             let vec = if numeric(lc) { &lt } else { &rt_ };
             let elem = vec.arr().ok_or("internal: not an array")?.elem.clone();
@@ -3739,8 +3807,8 @@ impl<'a> Fx<'_, 'a, '_> {
         };
         let vector = |fx: &Self, ty: &Ty| -> R<i64> {
             match fx.cx.cls(ty) {
-                Cls::Uns => Ok(0),
-                Cls::Sgn => Ok(1),
+                Cls::Uns | Cls::BUns => Ok(fx.of_bits(ty)),
+                Cls::Sgn | Cls::BSgn => Ok(1 | fx.of_bits(ty)),
                 _ => fx.err(n, &format!("`{name}` expects an unsigned or signed value")),
             }
         };
@@ -3773,12 +3841,13 @@ impl<'a> Fx<'_, 'a, '_> {
             "rising_edge" | "falling_edge" => {
                 argc(self, 1)?;
                 let (p, net) = self.signal(&args[0])?;
+                let bit = 2 * matches!(self.cx.cls(&p.ty), Cls::Bit | Cls::Bool) as i64;
                 let v = self.call(
                     rt::rt_edge as *const () as usize,
                     &[
                         V::K(net as i64),
                         p.noff,
-                        V::K((name == "rising_edge") as i64),
+                        V::K((name == "rising_edge") as i64 | bit),
                     ],
                 );
                 Ok((self.bool_ty(), v))
@@ -3799,6 +3868,17 @@ impl<'a> Fx<'_, 'a, '_> {
                     return self.err(n, &format!("`{name}` needs an argument"));
                 }
                 let (from, v) = self.expr(&args[0], None)?;
+                if let (Ty::Int(_), [_, size], Some(d)) = (&from, args, decl.subtype) {
+                    // numeric_std_unsigned: a number as a vector of `size` elements.
+                    let len = length(self, size)?;
+                    let Ty::Arr(a) = self.mark(d)? else {
+                        return self.err(n, "internal: unknown result type");
+                    };
+                    let out = self.temp_v(len);
+                    self.number_into(&a, out, len, v);
+                    let left = self.ibin(Op::Sub, len, V::K(1));
+                    return Ok((self.sized(&a, left, true, len), out));
+                }
                 let table: &'static [u8] = match name {
                     "to_x01" => &[1, 1, 2, 3, 1, 1, 2, 3, 1],
                     "to_x01z" => &[1, 1, 2, 3, 4, 1, 2, 3, 1],
@@ -3899,11 +3979,14 @@ impl<'a> Fx<'_, 'a, '_> {
                 }
                 let larger = name == "maximum";
                 let (ca, cb) = (self.cx.cls(&ty), self.cx.cls(&tb));
-                let numeric = |c: Cls| matches!(c, Cls::Uns | Cls::Sgn);
+                let numeric = |c: Cls| matches!(c, Cls::Uns | Cls::Sgn | Cls::BUns | Cls::BSgn);
                 let first = if numeric(ca) || numeric(cb) {
                     // numeric_std: both at the longer length, an integer at that of the vector.
                     let vec = if numeric(ca) { ty.clone() } else { tb.clone() };
-                    let signed = V::K((self.cx.cls(&vec) == Cls::Sgn) as i64);
+                    let signed = V::K(
+                        matches!(self.cx.cls(&vec), Cls::Sgn | Cls::BSgn) as i64
+                            | self.of_bits(&vec),
+                    );
                     if ty.dynamic() || tb.dynamic() {
                         return self
                             .unsupported(n, &format!("`{name}` on vectors sized by the code"));
@@ -3919,11 +4002,12 @@ impl<'a> Fx<'_, 'a, '_> {
                     for (t, v) in [(&ty, &mut a), (&tb, &mut b)] {
                         let wide = self.temp(len);
                         match self.cx.cls(t) {
-                            Cls::Int => self.call(
-                                rt::rt_num_from_int as *const () as usize,
-                                &[wide, V::K(len as i64), *v],
-                            ),
-                            Cls::Uns | Cls::Sgn => self.call(
+                            Cls::Int => {
+                                let a = vec.arr().ok_or("internal: not an array")?.clone();
+                                self.number_into(&a, wide, V::K(len as i64), *v);
+                                V::K(0)
+                            }
+                            Cls::Uns | Cls::Sgn | Cls::BUns | Cls::BSgn => self.call(
                                 rt::rt_num_resize as *const () as usize,
                                 &[wide, V::K(len as i64), *v, V::K(t.size() as i64), signed],
                             ),
@@ -3997,7 +4081,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     return self.err(n, "internal: unknown result type");
                 };
                 let out = self.temp_v(len);
-                self.call(rt::rt_num_from_int as *const () as usize, &[out, len, v]);
+                self.number_into(&a, out, len, v);
                 let left = self.ibin(Op::Sub, len, V::K(1));
                 Ok((self.sized(&a, left, true, len), out))
             }
@@ -4030,6 +4114,98 @@ impl<'a> Fx<'_, 'a, '_> {
                 self.call(
                     rt::rt_num_shift as *const () as usize,
                     &[right, out, v, V::K(ty.size() as i64), V::K(signed), count],
+                );
+                Ok((ty, out))
+            }
+            // std_logic_arith, and std_logic_unsigned or std_logic_signed over it.
+            "conv_integer" => {
+                argc(self, 1)?;
+                // `conv_integer('1')`: the only scalar it takes is a std_ulogic.
+                let logic = (self.cx.an.decls())
+                    .find(|(id, d)| d.name == "std_ulogic" && self.cx.std_name(*id).is_some())
+                    .filter(|_| needs_ctx(&args[0]));
+                let hint = logic.map(|(id, _)| Ty::Enum(id));
+                let (ty, v) = self.expr(&args[0], hint.as_ref())?;
+                let v = match &ty {
+                    Ty::Int(_) => v,
+                    // A std_ulogic: 1 for '1'.
+                    Ty::Enum(_) => self.ibin(Op::Eq, v, V::K(3)),
+                    _ => {
+                        let signed = vector(self, &ty)?;
+                        let size = self.size_v(&ty);
+                        self.call(
+                            rt::rt_num_to_int as *const () as usize,
+                            &[v, size, V::K(signed)],
+                        )
+                    }
+                };
+                Ok((Ty::Int(i64::MIN), v))
+            }
+            "conv_unsigned" | "conv_signed" | "conv_std_logic_vector" | "ext" | "sxt" => {
+                argc(self, 2)?;
+                // A literal is of the type of the result: `sxt("1010", 8)`.
+                let hint = match decl.subtype.filter(|_| needs_ctx(&args[0])) {
+                    Some(d) => Some(self.mark(d)?),
+                    None => None,
+                };
+                let (from, v) = self.expr(&args[0], hint.as_ref())?;
+                let len = length(self, &args[1])?;
+                let to = match (name, decl.subtype) {
+                    ("ext" | "sxt", _) => from.clone(),
+                    (_, Some(d)) => self.mark(d)?,
+                    _ => return self.err(n, "internal: unknown result type"),
+                };
+                let Some(a) = to.arr() else {
+                    return self.err(n, &format!("`{name}` expects a vector"));
+                };
+                let out = self.temp_v(len);
+                match &from {
+                    Ty::Arr(_) => {
+                        let signed = match name {
+                            "ext" => 0,
+                            "sxt" => 1,
+                            _ => vector(self, &from)?,
+                        };
+                        let size = self.size_v(&from);
+                        self.call(
+                            rt::rt_num_resize as *const () as usize,
+                            &[out, len, v, size, V::K(signed)],
+                        );
+                    }
+                    _ => {
+                        let v = match &from {
+                            Ty::Enum(_) => self.ibin(Op::Eq, v, V::K(3)),
+                            _ => v,
+                        };
+                        self.call(rt::rt_num_from_int as *const () as usize, &[out, len, v]);
+                    }
+                }
+                let left = self.ibin(Op::Sub, len, V::K(1));
+                Ok((self.sized(a, left, true, len), out))
+            }
+            "shl" | "shr" => {
+                argc(self, 2)?;
+                let (ty, v) = self.expr(&args[0], None)?;
+                let signed = vector(self, &ty)?;
+                // A literal count is a vector of the same element type.
+                let hint = needs_ctx(&args[1]).then(|| ty.clone());
+                let (cty, count) = self.expr(&args[1], hint.as_ref())?;
+                let csize = self.size_v(&cty);
+                let count = self.call(
+                    rt::rt_num_to_int as *const () as usize,
+                    &[count, csize, V::K(0)],
+                );
+                let out = self.temp(ty.size());
+                self.call(
+                    rt::rt_num_shift as *const () as usize,
+                    &[
+                        V::K((name == "shr") as i64),
+                        out,
+                        v,
+                        V::K(ty.size() as i64),
+                        V::K(signed),
+                        count,
+                    ],
                 );
                 Ok((ty, out))
             }
@@ -4178,6 +4354,54 @@ impl<'a> Fx<'_, 'a, '_> {
         result
     }
 
+    /// The functions that an alias of a package of std or ieee names; anything else is
+    /// itself.
+    fn aliased(&self, d: DeclId) -> Vec<DeclId> {
+        let alias = (self.cx.an.decl(d))
+            .filter(|decl| decl.kind == DeclKind::Alias && self.cx.std_name(d).is_some())
+            .and_then(|decl| Some((decl.file, self.decl_node(decl, &[K::ALIAS_DECL]).ok()?)));
+        let named = alias.and_then(|(file, node)| {
+            // The name before a signature: `To_StdLogicVector[bit_vector return ...]`.
+            let token = (after(&node, K::IS_KW)?.descendants_with_tokens())
+                .filter_map(|e| e.into_token())
+                .take_while(|t| t.kind() != K::LBRACKET)
+                .filter(|t| matches!(t.kind(), K::IDENT | K::EXT_IDENT))
+                .last()?;
+            let r = (self.cx.ref_at).get(&(file, token.text_range().start().into()))?;
+            let found = r.targets.iter().filter_map(|t| match t {
+                Target::Decl(d) => Some(*d),
+                _ => None,
+            });
+            Some(found.collect::<Vec<_>>())
+        });
+        named.filter(|found| !found.is_empty()).unwrap_or(vec![d])
+    }
+
+    /// Whether the function `d` can be called with `given` arguments.
+    fn takes(&self, d: DeclId, given: usize) -> bool {
+        let node = (self.cx.an.decl(d)).and_then(|decl| {
+            self.decl_node(decl, &[K::SUBPROGRAM_BODY, K::SUBPROGRAM_DECL])
+                .ok()
+        });
+        let Some(node) = node else {
+            return false;
+        };
+        let params = node
+            .descendants()
+            .filter(|c| c.kind() == K::INTERFACE_OBJECT_DECL);
+        let (mut all, mut needed) = (0, 0);
+        for p in params {
+            let names = child(&p, K::IDENT_LIST).iter().flat_map(idents).count();
+            all += names;
+            needed += if after(&p, K::COLON_EQ).is_some() {
+                0
+            } else {
+                names
+            };
+        }
+        (needed..=all).contains(&given)
+    }
+
     fn call_function(
         &mut self,
         n: &SyntaxNode,
@@ -4190,10 +4414,17 @@ impl<'a> Fx<'_, 'a, '_> {
                 .decl(**d)
                 .is_some_and(|d| d.kind == DeclKind::Function)
         };
-        let (std, user): (Vec<DeclId>, Vec<DeclId>) = ids
+        // `to_slv` is an alias in the packages of ieee: the functions it names.
+        let ids: Vec<DeclId> = ids.iter().flat_map(|d| self.aliased(*d)).collect();
+        let (mut std, user): (Vec<DeclId>, Vec<DeclId>) = ids
             .iter()
             .filter(is_fn)
             .partition(|d| self.cx.std_name(**d).is_some());
+        // Of several functions of the packages, the first that takes this many arguments.
+        let given = call.map(args).unwrap_or_default().len();
+        if let Some(at) = std.iter().position(|d| self.takes(*d, given)) {
+            std.swap(0, at);
+        }
         match self.overload(n, &user, &call.map(elements).unwrap_or_default()) {
             Ok(Some(candidate)) => {
                 let result = self.expand(n, candidate)?;
@@ -4203,7 +4434,14 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             Err(e) if std.is_empty() => Err(e),
             _ => match std.first() {
-                Some(d) => self.builtin(n, self.cx.decl(*d)?, &call.map(args).unwrap_or_default()),
+                Some(d) => {
+                    let view = self.view(&std);
+                    let outer = std::mem::replace(&mut self.cx.vec_as, view);
+                    let done =
+                        self.builtin(n, self.cx.decl(*d)?, &call.map(args).unwrap_or_default());
+                    self.cx.vec_as = outer;
+                    done
+                }
                 None => self.err(n, "no function accepts these arguments"),
             },
         }
@@ -7467,6 +7705,7 @@ pub fn build(
         apart: vec![],
         given: HashMap::new(),
         given_used: HashSet::new(),
+        vec_as: None,
         config: None,
         next_config: None,
         implied: vec![],

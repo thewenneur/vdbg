@@ -1,0 +1,107 @@
+# vsim -c -do do <tests>/ieee_packages.do <tests>
+-- Compiling entity nu1
+-- Compiling architecture a
+-- Compiling entity sa1
+-- Compiling architecture a
+-- Compiling entity ss1
+-- Compiling architecture a
+-- Compiling entity nb1
+-- Compiling architecture a
+-- Compiling entity nbu1
+-- Compiling architecture a
+-- Compiling entity nb2
+-- Compiling architecture a
+# Loading nu1
+# ** Note: F1
+#    Time: 0 ns  Iteration: 0  Process: /nu1/line__8 File: <tests>/ieee_packages.vhd(12)
+# ** Note: F4
+#    Time: 0 ns  Iteration: 0  Process: /nu1/line__8 File: <tests>/ieee_packages.vhd(13)
+# ** Note: EF
+#    Time: 0 ns  Iteration: 0  Process: /nu1/line__8 File: <tests>/ieee_packages.vhd(14)
+# ** Note: F2
+#    Time: 0 ns  Iteration: 0  Process: /nu1/line__8 File: <tests>/ieee_packages.vhd(15)
+# ** Note: 242
+#    Time: 0 ns  Iteration: 0  Process: /nu1/line__8 File: <tests>/ieee_packages.vhd(16)
+# ** Note: C8 509
+#    Time: 0 ns  Iteration: 0  Process: /nu1/line__8 File: <tests>/ieee_packages.vhd(17)
+# ** Note: truetruetruetruefalsetrue
+#    Time: 0 ns  Iteration: 0  Process: /nu1/line__8 File: <tests>/ieee_packages.vhd(18)
+# ** Note: 09 42 2 04 038
+#    Time: 0 ns  Iteration: 0  Process: /nu1/line__8 File: <tests>/ieee_packages.vhd(19)
+# ** Note: 201991649064
+#    Time: 0 ns  Iteration: 0  Process: /nu1/line__8 File: <tests>/ieee_packages.vhd(20)
+# ** Note: C80F 73
+#    Time: 0 ns  Iteration: 0  Process: /nu1/line__8 File: <tests>/ieee_packages.vhd(21)
+# ** Note: '1''1''1'
+#    Time: 0 ns  Iteration: 0  Process: /nu1/line__8 File: <tests>/ieee_packages.vhd(22)
+# ** Note: 0103
+#    Time: 2 ns  Iteration: 0  Process: /nu1/line__8 File: <tests>/ieee_packages.vhd(23)
+# Loading sa1
+# ** Note: 243 129 -127
+#    Time: 0 ns  Iteration: 0  Process: /sa1/line__38 File: <tests>/ieee_packages.vhd(43)
+# ** Note: 243
+#    Time: 0 ns  Iteration: 0  Process: /sa1/line__38 File: <tests>/ieee_packages.vhd(44)
+# ** Note: 44 9 -3
+#    Time: 0 ns  Iteration: 0  Process: /sa1/line__38 File: <tests>/ieee_packages.vhd(45)
+# ** Note: truetruetruetruetruetrue
+#    Time: 0 ns  Iteration: 0  Process: /sa1/line__38 File: <tests>/ieee_packages.vhd(46)
+# ** Note: 174 -128
+#    Time: 0 ns  Iteration: 0  Process: /sa1/line__38 File: <tests>/ieee_packages.vhd(47)
+# ** Note: 3 -6 184 -64
+#    Time: 0 ns  Iteration: 0  Process: /sa1/line__38 File: <tests>/ieee_packages.vhd(48)
+# ** Note: 9 30276 -128 -128
+#    Time: 0 ns  Iteration: 0  Process: /sa1/line__38 File: <tests>/ieee_packages.vhd(49)
+# ** Note: 115
+#    Time: 0 ns  Iteration: 0  Process: /sa1/line__38 File: <tests>/ieee_packages.vhd(50)
+# ** Note: 0
+#    Time: 62 ns  Iteration: 0  Process: /sa1/line__38 File: <tests>/ieee_packages.vhd(51)
+# Loading ss1
+# ** Note: -16 -5
+#    Time: 0 ns  Iteration: 0  Process: /ss1/line__60 File: <tests>/ieee_packages.vhd(63)
+# ** Note: -21
+#    Time: 0 ns  Iteration: 0  Process: /ss1/line__60 File: <tests>/ieee_packages.vhd(64)
+# ** Note: -22
+#    Time: 0 ns  Iteration: 0  Process: /ss1/line__60 File: <tests>/ieee_packages.vhd(65)
+# ** Note: truetruetruefalse
+#    Time: 0 ns  Iteration: 0  Process: /ss1/line__60 File: <tests>/ieee_packages.vhd(66)
+# ** Note: 22
+#    Time: 0 ns  Iteration: 0  Process: /ss1/line__60 File: <tests>/ieee_packages.vhd(67)
+# ** Note: -22
+#    Time: 0 ns  Iteration: 0  Process: /ss1/line__60 File: <tests>/ieee_packages.vhd(68)
+# ** Note: 25
+#    Time: 0 ns  Iteration: 0  Process: /ss1/line__60 File: <tests>/ieee_packages.vhd(69)
+# ** Note: 6
+#    Time: 0 ns  Iteration: 0  Process: /ss1/line__60 File: <tests>/ieee_packages.vhd(70)
+# Loading nb1
+# ** Note: 129 -127
+#    Time: 0 ns  Iteration: 0  Process: /nb1/line__85 File: <tests>/ieee_packages.vhd(89)
+# ** Note: 73 -128
+#    Time: 0 ns  Iteration: 0  Process: /nb1/line__85 File: <tests>/ieee_packages.vhd(90)
+# ** Note: 51 -25 -2 3
+#    Time: 0 ns  Iteration: 0  Process: /nb1/line__85 File: <tests>/ieee_packages.vhd(91)
+# ** Note: truetruetruefalse
+#    Time: 0 ns  Iteration: 0  Process: /nb1/line__85 File: <tests>/ieee_packages.vhd(92)
+# ** Note: 52 -20
+#    Time: 0 ns  Iteration: 0  Process: /nb1/line__85 File: <tests>/ieee_packages.vhd(93)
+# ** Note: 161 -4 161
+#    Time: 0 ns  Iteration: 0  Process: /nb1/line__85 File: <tests>/ieee_packages.vhd(94)
+# ** Note: 174 20 20
+#    Time: 0 ns  Iteration: 0  Process: /nb1/line__85 File: <tests>/ieee_packages.vhd(95)
+# ** Note: 23
+#    Time: 0 ns  Iteration: 0  Process: /nb1/line__85 File: <tests>/ieee_packages.vhd(96)
+# ** Note: 4
+#    Time: 42 ns  Iteration: 0  Process: /nb1/line__85 File: <tests>/ieee_packages.vhd(97)
+# Loading nbu1
+# ** Note: 243
+#    Time: 0 ns  Iteration: 0  Process: /nbu1/line__106 File: <tests>/ieee_packages.vhd(109)
+# ** Note: 247
+#    Time: 0 ns  Iteration: 0  Process: /nbu1/line__106 File: <tests>/ieee_packages.vhd(110)
+# ** Note: 44truetrue
+#    Time: 0 ns  Iteration: 0  Process: /nbu1/line__106 File: <tests>/ieee_packages.vhd(111)
+# ** Note: 12
+#    Time: 0 ns  Iteration: 0  Process: /nbu1/line__106 File: <tests>/ieee_packages.vhd(112)
+# ** Note: 19 5
+#    Time: 0 ns  Iteration: 0  Process: /nbu1/line__106 File: <tests>/ieee_packages.vhd(113)
+# Loading nb2
+# ** Note: 4 4 4
+#    Time: 42 ns  Iteration: 0  Process: /nb2/line__130 File: <tests>/ieee_packages.vhd(131)

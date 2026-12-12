@@ -309,6 +309,11 @@ the design.
   `rising_edge`, `falling_edge`), `numeric_std` (`+ - * / rem mod`,
   comparisons, `to_integer`, `to_unsigned`, `to_signed`, `resize`,
   `shift_left`, `shift_right`, `rotate_left`, `rotate_right`, on any width),
+  the same on `std_logic_vector` with `numeric_std_unsigned`, on bits with
+  `numeric_bit` and `numeric_bit_unsigned`, and the Synopsys packages
+  `std_logic_arith`, `std_logic_unsigned` and `std_logic_signed`
+  (`conv_integer`, `conv_unsigned`, `conv_signed`, `conv_std_logic_vector`,
+  `ext`, `sxt`, `shl`, `shr`),
   the operators on every kind of vector (`and` to `xnor` and `not`, also with
   one bit and as reductions; `sll srl sla sra rol ror`; `< <= > >=`; the
   matching `?= ?/= ?< ?<= ?> ?>=`; `minimum`, `maximum`), `math_real`
@@ -459,8 +464,7 @@ nothing is silently ignored. The main gaps, in the order planned:
    computes.
 3. A protected object declared
    in a subprogram is one object for all its calls.
-4. The rest of the IEEE packages (`math_complex`, `numeric_std_unsigned`,
-   `numeric_bit`, `std_logic_arith`, fixed and floating point).
+4. The rest of the IEEE packages: `math_complex`, fixed and floating point.
 5. The rest of Verilog and SystemVerilog (see "Verilog").
 6. The window: waveform files to open later, a tree of scopes.
 

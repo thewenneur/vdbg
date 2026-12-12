@@ -196,8 +196,12 @@ pub enum Note {
     Line(String),
     /// `add wave <signal>`.
     Wave(String),
-    /// A design was loaded: its waveform file.
-    Loaded(std::path::PathBuf),
+    /// A design was loaded: its waveform file and its source files.
+    Loaded(std::path::PathBuf, Vec<String>),
+    /// The run stopped at a statement: `file(line)`.
+    Break(String),
+    /// The breakpoints, each as `file(line)`.
+    Breaks(Vec<String>),
     /// The last command is done: the time of the simulation.
     Idle(u64),
 }
@@ -622,6 +626,15 @@ impl Kernel {
         }
         self.arm();
         found
+    }
+
+    /// The source files that have statements.
+    pub fn sources(&self) -> Vec<String> {
+        let files = self.locs.iter().filter_map(|loc| loc.rsplit_once('('));
+        let mut files: Vec<String> = files.map(|(file, _)| file.to_string()).collect();
+        files.sort();
+        files.dedup();
+        files
     }
 
     /// The lines with a breakpoint, as `file(line)`.

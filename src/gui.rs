@@ -162,6 +162,7 @@ struct Shared {
 enum Tab {
     Shell,
     Script,
+    Source,
 }
 
 struct App {
@@ -178,6 +179,14 @@ struct App {
     script_file: String,
     waves: Waves,
     file: Option<PathBuf>,
+    /// The source files of the design; the one that is shown, with its lines.
+    sources: Vec<String>,
+    source: Option<(String, Vec<String>)>,
+    /// The breakpoints and where the run stopped, each as `file(line)`.
+    breaks: Vec<String>,
+    stopped: Option<String>,
+    /// The line to bring into view.
+    jump: Option<usize>,
     /// The signals of the wave view, and those that `add wave` named before they were known.
     rows: Vec<usize>,
     wanted: Vec<String>,
@@ -218,7 +227,8 @@ impl App {
         }
         self.lines
             .extend(command.lines().map(|l| format!("VSIM> {l}")));
-        self.busy = true;
+        // Where the run stopped holds until the next command.
+        (self.busy, self.stopped) = (true, None);
         let _ = self.commands.send(format!("{command}\n"));
     }
 
@@ -232,7 +242,17 @@ impl App {
             match note {
                 Note::Line(line) => self.lines.push(line),
                 Note::Wave(name) => self.wanted.push(name),
-                Note::Loaded(file) => {
+                Note::Break(at) => {
+                    if let Some((file, line)) = at.rsplit_once('(') {
+                        self.open(file);
+                        self.jump = line.trim_end_matches(')').parse().ok();
+                        self.tab = Tab::Source;
+                    }
+                    self.stopped = Some(at);
+                }
+                Note::Breaks(breaks) => self.breaks = breaks,
+                Note::Loaded(file, sources) => {
+                    (self.sources, self.source, self.breaks) = (sources, None, vec![]);
                     self.waves = Waves::default();
                     self.waves.read(&file);
                     self.file = Some(file);
@@ -281,6 +301,92 @@ impl App {
         }
         if code.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Shows a source file.
+    fn open(&mut self, file: &str) {
+        if self.source.as_ref().is_none_or(|(shown, _)| shown != file) {
+            let text = std::fs::read_to_string(file).unwrap_or_else(|e| format!("{file}: {e}"));
+            self.source = Some((file.to_string(), text.lines().map(String::from).collect()));
+        }
+    }
+
+    /// The source tab: a click left of a line sets or removes its breakpoint.
+    fn source_view(&mut self, ui: &mut egui::Ui) {
+        if self.source.is_none()
+            && let Some(first) = self.sources.first().cloned()
+        {
+            self.open(&first);
+        }
+        let Some((file, lines)) = self.source.clone() else {
+            ui.label("No design is loaded.");
+            return;
+        };
+        let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+        let mut chosen = None;
+        ui.horizontal(|ui| {
+            let files = egui::ComboBox::from_id_salt("sources").selected_text(name(&file));
+            files.show_ui(ui, |ui| {
+                for source in &self.sources {
+                    if ui.selectable_label(*source == file, name(source)).clicked() {
+                        chosen = Some(source.clone());
+                    }
+                }
+            });
+            ui.label(&file);
+        });
+        let row = ui.text_style_height(&egui::TextStyle::Monospace);
+        let mut view = egui::ScrollArea::both().auto_shrink(false);
+        if let Some(line) = self.jump.take() {
+            let pitch = row + ui.spacing().item_spacing.y;
+            view = view.vertical_scroll_offset((line as f32 - 6.0).max(0.0) * pitch);
+        }
+        let mut toggle = None;
+        view.show_rows(ui, row, lines.len(), |ui, rows| {
+            // Rows as high as their text, which is what the scrolling counts with.
+            ui.spacing_mut().interact_size.y = row;
+            for n in rows {
+                let at = format!("{file}({})", n + 1);
+                let (set, here) = (
+                    self.breaks.contains(&at),
+                    self.stopped.as_ref() == Some(&at),
+                );
+                ui.horizontal(|ui| {
+                    let mark = match (here, set) {
+                        (true, _) => "▶",
+                        (_, true) => "●",
+                        _ => "  ",
+                    };
+                    let mark = egui::RichText::new(mark)
+                        .monospace()
+                        .color(egui::Color32::RED);
+                    let number = egui::RichText::new(format!("{:4}", n + 1))
+                        .monospace()
+                        .weak();
+                    let click = egui::Sense::click();
+                    let mark = ui.add(egui::Label::new(mark).selectable(false).sense(click));
+                    let number = ui.add(egui::Label::new(number).selectable(false).sense(click));
+                    if mark.clicked() || number.on_hover_text("Breakpoint").clicked() {
+                        toggle = Some((n + 1, set));
+                    }
+                    let text = egui::RichText::new(&lines[n]).monospace();
+                    ui.label(if here {
+                        text.background_color(egui::Color32::DARK_BLUE)
+                    } else {
+                        text
+                    });
+                });
+            }
+        });
+        if let Some((line, set)) = toggle {
+            self.send(&format!(
+                "{} {{{file}}} {line}",
+                if set { "bd" } else { "bp" }
+            ));
+        }
+        if let Some(file) = chosen {
+            self.open(&file);
         }
     }
 
@@ -384,8 +490,12 @@ impl App {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Shell, "Tcl shell");
             ui.selectable_value(&mut self.tab, Tab::Script, "Script");
+            ui.selectable_value(&mut self.tab, Tab::Source, "Source");
         });
         ui.separator();
+        if self.tab == Tab::Source {
+            return self.source_view(ui);
+        }
         if self.tab == Tab::Script {
             ui.horizontal(|ui| {
                 if ui.button("Run the script").clicked() {
@@ -700,6 +810,11 @@ pub fn run(
             script_file: String::new(),
             waves: Waves::default(),
             file: None,
+            sources: vec![],
+            source: None,
+            breaks: vec![],
+            stopped: None,
+            jump: None,
             rows: vec![],
             wanted: vec![],
             scopes: vec![],

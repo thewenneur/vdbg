@@ -1,0 +1,50 @@
+# vsim -c -do do <tests>/configurations.do <tests>
+-- Compiling entity cell
+-- Compiling architecture one
+-- Compiling architecture two
+-- Compiling entity other
+-- Compiling architecture a
+-- Compiling entity ctop
+-- Compiling architecture a
+-- Compiling configuration c1
+-- Compiling configuration c2
+-- Compiling entity deep
+-- Compiling architecture s
+-- Compiling entity ctop2
+-- Compiling architecture a
+-- Compiling configuration c3
+-- Compiling configuration c5x
+-- Compiling configuration c4
+-- Compiling entity dtop
+-- Compiling architecture a
+-- Compiling configuration d1
+# Loading ctop
+# ** Note: 2 12 2 401
+#    Time: 1 ns  Iteration: 0  Process: /ctop/line__16 File: <tests>/configurations.vhd(17)
+# Loading c1
+# ** Note: 1 12 2 401
+#    Time: 1 ns  Iteration: 0  Process: /ctop/line__16 File: <tests>/configurations.vhd(17)
+# Loading c2
+# ** Note: 2 12 35 401
+#    Time: 1 ns  Iteration: 0  Process: /ctop/line__16 File: <tests>/configurations.vhd(17)
+# Loading ctop2
+# ** Note: 1 12 2 401
+#    Time: 1 ns  Iteration: 0  Process: /ctop2/u2/line__16 File: <tests>/configurations.vhd(17)
+# ** Note: 1002 1 1
+#    Time: 1 ns  Iteration: 0  Process: /ctop2/line__51 File: <tests>/configurations.vhd(52)
+# Loading c3
+# ** Note: 1 12 2 401
+#    Time: 1 ns  Iteration: 0  Process: /ctop2/u2/line__16 File: <tests>/configurations.vhd(17)
+# ** Note: 1002 1 1
+#    Time: 1 ns  Iteration: 0  Process: /ctop2/line__51 File: <tests>/configurations.vhd(52)
+# Loading c4
+# ** Note: 1 12 2 401
+#    Time: 1 ns  Iteration: 0  Process: /ctop2/u2/line__16 File: <tests>/configurations.vhd(17)
+# ** Note: 1001 1 1
+#    Time: 1 ns  Iteration: 0  Process: /ctop2/line__51 File: <tests>/configurations.vhd(52)
+# Loading dtop
+# ** Note: 38 6
+#    Time: 1 ns  Iteration: 0  Process: /dtop/line__84 File: <tests>/configurations.vhd(84)
+# Loading d1
+# ** Note: 38 35
+#    Time: 1 ns  Iteration: 0  Process: /dtop/line__84 File: <tests>/configurations.vhd(84)

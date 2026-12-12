@@ -230,6 +230,8 @@ struct App {
     range: Option<(f32, f32)>,
     /// The signal of the wave view that the keys work on.
     selected: Option<usize>,
+    /// All the selected signals: with Ctrl or Shift and a click, there are several.
+    selection: HashSet<usize>,
     now: u64,
     busy: bool,
     /// The width of the traces, once they were shown.
@@ -291,6 +293,7 @@ impl App {
                     (self.rows, self.radix, self.selected) = (vec![], HashMap::new(), None);
                     self.dividers.clear();
                     self.folded.clear();
+                    self.selection.clear();
                     self.expanded.clear();
                     (self.scopes, self.listed_for) = (scopes(&store), None);
                     let top = store.sigs.first();
@@ -647,10 +650,10 @@ impl App {
                         }
                     }
                 });
-            match (picked, self.selected) {
-                (Some(radix), Some(v)) => _ = self.radix.insert(v, radix),
-                (Some(radix), None) => self.all = Some(radix),
-                _ => {}
+            match picked {
+                Some(radix) if self.selection.is_empty() => self.all = Some(radix),
+                Some(radix) => self.set_radix(None, Some(&radix)),
+                None => {}
             }
             ui.separator();
             ui.label(format!("Now: {}", time_text(self.now)));
@@ -729,11 +732,57 @@ impl App {
         if pressed(egui::Key::F) {
             self.fit(ctx);
         }
-        let selected = self.selected.filter(|_| pressed(egui::Key::Delete));
-        if let Some(row) = selected.and_then(|v| self.rows.iter().position(|r| *r == v)) {
-            self.radix.remove(&self.rows.remove(row));
-            self.selected = None;
+        if pressed(egui::Key::Delete) {
+            self.remove(None);
         }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
+            self.selection = self.rows.iter().copied().filter(|v| *v < DIVIDER).collect();
+        }
+        // Ctrl+C: the selected signals, each with its value at the cursor.
+        if ctx.input(|i| i.events.contains(&egui::Event::Copy)) && !self.selection.is_empty() {
+            let mut lines = vec![];
+            for v in self.rows.clone() {
+                if self.selection.contains(&v) {
+                    let radix = self.radix.get(&v).or(self.all.as_ref()).cloned();
+                    let value = self.value(v, radix.as_deref());
+                    let name = self.store.as_ref().map(|s| s.sigs[v].name.clone());
+                    lines.push(format!("{} {value}", name.unwrap_or_default()));
+                }
+            }
+            ctx.copy_text(lines.join("\n"));
+        }
+    }
+
+    /// The signals that a command on one of them is for: all the selected ones when it is
+    /// one of them, or when none is given.
+    fn targets(&self, of: Option<usize>) -> Vec<usize> {
+        match of {
+            Some(v) if !self.selection.contains(&v) => vec![v],
+            _ => self.selection.iter().copied().collect(),
+        }
+    }
+
+    fn set_radix(&mut self, of: Option<usize>, radix: Option<&str>) {
+        for v in self.targets(of) {
+            match radix {
+                Some(radix) => self.radix.insert(v, radix.to_string()),
+                None => self.radix.remove(&v),
+            };
+        }
+    }
+
+    /// Removes rows from the wave view: a divider, or signals as `targets` has them.
+    fn remove(&mut self, of: Option<usize>) {
+        let gone = match of {
+            Some(divider) if divider >= DIVIDER => vec![divider],
+            of => self.targets(of),
+        };
+        self.rows.retain(|row| !gone.contains(row));
+        for v in gone {
+            self.radix.remove(&v);
+            self.selection.remove(&v);
+        }
+        self.selected = self.selected.filter(|v| self.selection.contains(v));
     }
 
     /// Selects the scope of a signal in the design tree, which opens down to it.
@@ -1072,7 +1121,7 @@ impl App {
                                 moved = Some((n, n + 1));
                             }
                             if ui.button("Remove").clicked() {
-                                remove = Some(n);
+                                remove = Some(v);
                             }
                         });
                         continue;
@@ -1094,7 +1143,7 @@ impl App {
                             (true, _) => "- ",
                         };
                         let mut text = egui::RichText::new(format!("{sign}{path}"));
-                        if self.selected == Some(v) {
+                        if self.selection.contains(&v) {
                             text = text.background_color(ui.visuals().selection.bg_fill);
                         }
                         let name = egui::Label::new(text)
@@ -1102,7 +1151,26 @@ impl App {
                             .sense(egui::Sense::click_and_drag());
                         let name = cell(ui, NAMES, name).on_hover_text(path);
                         if name.clicked() {
-                            self.selected = Some(v);
+                            let (more, range) =
+                                ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+                            let from = self.selected.filter(|_| range);
+                            let from = from.and_then(|s| self.rows.iter().position(|r| *r == s));
+                            match from {
+                                // Shift: all the signals from the last one clicked to this one.
+                                Some(from) => {
+                                    let between = &self.rows[from.min(n)..=from.max(n)];
+                                    self.selection
+                                        .extend(between.iter().filter(|v| **v < DIVIDER));
+                                }
+                                None if more && self.selection.contains(&v) => {
+                                    self.selection.remove(&v);
+                                }
+                                None if more => _ = self.selection.insert(v),
+                                None => self.selection = [v].into(),
+                            }
+                            if from.is_none() {
+                                self.selected = Some(v).filter(|v| self.selection.contains(v));
+                            }
                         }
                         if name.drag_started() {
                             self.drag = Some(n);
@@ -1117,11 +1185,11 @@ impl App {
                                 for radix in radixes {
                                     let chosen = self.radix.get(&v).is_some_and(|r| r == radix);
                                     if ui.radio(chosen, radix).clicked() {
-                                        self.radix.insert(v, radix.to_string());
+                                        self.set_radix(Some(v), Some(radix));
                                     }
                                 }
                                 if ui.button("Default").clicked() {
-                                    self.radix.remove(&v);
+                                    self.set_radix(Some(v), None);
                                 }
                             });
                             if ui.button("Move up").clicked() && n > 0 {
@@ -1147,7 +1215,7 @@ impl App {
                                 locate = Some(v);
                             }
                             if ui.button("Remove").clicked() {
-                                remove = Some(n);
+                                remove = Some(v);
                             }
                         });
                         let radix = self.radix.get(&v).or(self.all.as_ref()).cloned();
@@ -1208,8 +1276,8 @@ impl App {
                     ui.label("No signal yet: double click one in Objects, or `add wave <signal>`.");
                 }
             });
-        if let Some(n) = remove {
-            self.radix.remove(&self.rows.remove(n));
+        if let Some(row) = remove {
+            self.remove(Some(row));
         }
         if let Some(n) = divide {
             self.rows.insert(n, DIVIDER + self.dividers.len());
@@ -1490,6 +1558,7 @@ pub fn run(
             marker: None,
             range: None,
             selected: None,
+            selection: HashSet::new(),
             now: 0,
             busy: true,
             traces: None,

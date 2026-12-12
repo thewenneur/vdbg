@@ -91,7 +91,10 @@ written for ModelSim still runs.
   folds its signals away. Dragging a name or a title moves the row. A double
   click on a vector shows a row for each of its bits. The menu of a name
   copies its value or its path, and **Radix** in the toolbar sets the radix
-  of the selected signal, or of all those without one when none is selected.
+  of the selected signals, or of all those without one when none is selected.
+  Ctrl and a click selects one more signal, Shift and a click all those in
+  between, Ctrl+A all; Delete, the radix and **Remove** then hold for all of
+  them, and Ctrl+C copies their names and values at the cursor.
   A `wave.do` saved by ModelSim loads with `do`: its `WaveRestoreZoom` and
   `WaveRestoreCursors` set the view and the cursor. `wave zoom full | in |
   out | range <from> <to>`, `wave cursor time -time <t>`, `delete wave

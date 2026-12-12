@@ -288,6 +288,12 @@ struct Cx<'a> {
     /// one for the instance about to be.
     config: Option<(FileId, SyntaxNode)>,
     next_config: Option<(FileId, SyntaxNode)>,
+    /// The functions of the implicit signals that follow an expression, and the nets
+    /// each one reads.
+    implied: Vec<(FuncId, Vec<u32>)>,
+    /// The guard of the innermost guarded block: its condition, the net of the signal
+    /// GUARD and the file.
+    guard: Option<(SyntaxNode, u32, FileId)>,
     /// While the maps of a binding are read: the generics and ports of its component.
     stand_in: HashMap<String, DeclId>,
     /// Those given with `-G`: they also replace the value of a generic map.
@@ -5654,10 +5660,104 @@ impl<'a> Fx<'_, 'a, '_> {
                 None => statements |= el.kind() == K::BEGIN_KW,
                 Some(c) if c.kind() == K::LABEL => {}
                 Some(c) if statements => self.concurrent(c)?,
+                // The header of a block: `block` has dealt with it.
+                Some(c)
+                    if matches!(
+                        c.kind(),
+                        K::GENERIC_CLAUSE
+                            | K::PORT_CLAUSE
+                            | K::GENERIC_MAP_ASPECT
+                            | K::PORT_MAP_ASPECT
+                    ) || (self.cx.guard.as_ref())
+                        .is_some_and(|g| g.0 == *c && g.2 == self.cx.file) => {}
                 Some(c) => self.decl(c)?,
             }
         }
         Ok(())
+    }
+
+    /// The inside of a block statement: its generics and ports as `maps` gives them, its
+    /// guard, then its declarations and statements.
+    fn block(&mut self, n: &SyntaxNode, maps: Option<[HashMap<String, Obj>; 2]>) -> R<()> {
+        if let Some(maps) = maps {
+            self.interface(n, self.cx.file, &maps)?;
+            self.cx.stand_in.clear();
+            // A port left open is a signal of the block.
+            for decl in (child(n, K::PORT_CLAUSE).iter())
+                .flat_map(|c| c.descendants())
+                .filter(|d| d.kind() == K::INTERFACE_OBJECT_DECL)
+            {
+                for id in child(&decl, K::IDENT_LIST).iter().flat_map(idents) {
+                    let (d, key) = (self.decl_at(&id)?, identifier_key(id.text()));
+                    if maps[1].contains_key(&*key) {
+                        continue;
+                    }
+                    let ind = child(&decl, K::SUBTYPE_INDICATION)
+                        .ok_or("internal: interface without a subtype")?;
+                    let ty = self.subtype(&ind)?;
+                    let net = self.cx.new_net(format!("{}/{key}", self.cx.path), &ty)?;
+                    if let Some(init) = after(&decl, K::COLON_EQ) {
+                        self.init_net(net, &ty, &init)?;
+                    }
+                    self.cx.define(d, Obj::Sig { net, off: 0, ty }, false);
+                }
+            }
+        }
+        // `b : block (en = '1')`: the signal GUARD, which follows the expression.
+        let mut after_paren = (n.children_with_tokens())
+            .skip_while(|e| e.kind() != K::LPAREN)
+            .take_while(|e| e.kind() != K::RPAREN && e.kind() != K::BEGIN_KW);
+        let condition = after_paren.find_map(|e| e.into_node());
+        if let (Some(condition), Some(keyword)) = (
+            condition.filter(|_| child(n, K::LABEL).is_some() || has(n, K::LPAREN)),
+            n.children_with_tokens()
+                .filter_map(|e| e.into_token())
+                .find(|t| t.kind() == K::BLOCK_KW),
+        ) {
+            let ty = self.bool_ty();
+            let net = self.cx.new_net(format!("{}/guard", self.cx.path), &ty)?;
+            // vfl declares the implicit signal at the keyword `block`.
+            let own = self.decl_at(&keyword).ok();
+            // In the condition of an inner block, `guard` is the guard of the outer one.
+            if let (Some(d), Some((_, outer, _))) = (own, self.cx.guard.clone()) {
+                let ty = ty.clone();
+                self.cx.define(
+                    d,
+                    Obj::Sig {
+                        net: outer,
+                        off: 0,
+                        ty,
+                    },
+                    false,
+                );
+            }
+            let drv = self.cx.k.add_driver(net);
+            self.cx.k.drive(drv, 0, 1);
+            // GUARD has the value of the condition in the cycle where a signal of the
+            // condition changes: no process, the kernel computes it before any runs.
+            let before = self.cx.funcs.len();
+            let mut reads = vec![];
+            compile(self.cx, NONE, |fx| {
+                let (_, value) = fx.expr(&condition, Some(&ty))?;
+                fx.call(
+                    rt::rt_imply as *const () as usize,
+                    &[V::K(drv as i64), value],
+                );
+                reads = fx.reads.iter().map(|r| r.0).collect();
+                let zero = fx.b.ins().iconst(I64, 0);
+                fx.b.ins().return_(&[zero]);
+                Ok(())
+            })?;
+            if let Some((id, _)) = self.cx.funcs.get(before) {
+                self.cx.implied.push((*id, reads));
+            }
+            if let Some(d) = own {
+                let ty = ty.clone();
+                self.cx.define(d, Obj::Sig { net, off: 0, ty }, false);
+            }
+            self.cx.guard = Some((condition, net, self.cx.file));
+        }
+        self.region(n)
     }
 
     fn concurrent(&mut self, n: &SyntaxNode) -> R<()> {
@@ -5716,18 +5816,41 @@ impl<'a> Fx<'_, 'a, '_> {
             | K::ASSERT_STMT
             | K::PROCEDURE_CALL_STMT => process(self.cx, &name, |fx, start| {
                 fx.jump_to_new(start);
-                fx.stmt(n)?;
+                let guarded = n
+                    .descendants_with_tokens()
+                    .any(|t| t.kind() == K::GUARDED_KW);
+                if guarded {
+                    // `s <= guarded x;` assigns while the guard of the block is true.
+                    let Some((_, net, _)) = fx.cx.guard.clone() else {
+                        return fx.err(n, "a guarded assignment outside of a guarded block");
+                    };
+                    fx.reads.push((net, 0, 1));
+                    let cur = fx.cx.k.nets[net as usize].cur as i64;
+                    let open = fx.load_at(V::K(cur), &fx.bool_ty());
+                    let (then, done) = (fx.b.create_block(), fx.b.create_block());
+                    fx.branch(open, then, done);
+                    fx.b.switch_to_block(then);
+                    fx.stmt(n)?;
+                    fx.jump_to_new(done);
+                } else {
+                    fx.stmt(n)?;
+                }
                 let reads = std::mem::take(&mut fx.reads);
                 fx.wait(Some(reads), None, V::K(-1))
             }),
             K::COMPONENT_INSTANTIATION_STMT => self.instantiate(n, &name),
             // Declarations of its own around concurrent statements.
-            // shortcut: no generics, ports nor guard; they are refused as declarations.
             K::BLOCK_STMT => {
+                // Its generics and ports, as an instance has them.
+                let maps = match child(n, K::GENERIC_CLAUSE).or(child(n, K::PORT_CLAUSE)) {
+                    Some(_) => Some(self.associate(n, n, self.cx.file, &name)?),
+                    None => None,
+                };
                 let path = self.cx.path.clone();
                 self.cx.path = format!("{path}/{name}");
-                let done = self.region(n);
-                self.cx.path = path;
+                let guard = self.cx.guard.clone();
+                let done = self.block(n, maps);
+                (self.cx.path, self.cx.guard) = (path, guard);
                 done
             }
             K::FOR_GENERATE_STMT => {
@@ -7310,6 +7433,8 @@ pub fn build(
         given_used: HashSet::new(),
         config: None,
         next_config: None,
+        implied: vec![],
+        guard: None,
         stand_in: HashMap::new(),
         forced: HashSet::new(),
         depths: HashMap::new(),
@@ -7396,6 +7521,10 @@ fn finish(mut cx: Cx) -> R<Design> {
             NONE => cx.k.inits.push(f),
             p => cx.k.procs[p as usize].func = f,
         }
+    }
+    for (id, reads) in std::mem::take(&mut cx.implied) {
+        let f = cx.module.get_finalized_function(id) as usize;
+        cx.k.implied.push((f, reads));
     }
     Ok(Design {
         k: cx.k,

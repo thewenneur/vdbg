@@ -204,6 +204,10 @@ pub struct Kernel {
     pub waits: Vec<Wait>,
     /// Functions that compute initial values, run once before the processes.
     pub inits: Vec<usize>,
+    /// Implicit signals that follow an expression (GUARD): the function that computes
+    /// one, also among `inits`, and the nets it reads. It runs in the cycle where one of
+    /// them changes, before the processes.
+    pub implied: Vec<(usize, Vec<u32>)>,
     tracks: Vec<Track>,
     pub enums: Vec<Vec<String>>,
     pub locs: Vec<String>,
@@ -922,6 +926,17 @@ impl Kernel {
             self.update(updates, self.cycle);
             for (force, step) in forced {
                 self.force_step(force, step, self.cycle);
+            }
+            // In their order: one may read another made before it.
+            for i in 0..self.implied.len() {
+                let (f, reads) = &self.implied[i];
+                if reads
+                    .iter()
+                    .any(|&n| self.nets[n as usize].stamp == self.cycle)
+                {
+                    // SAFETY: `f` is a finalized function of this signature.
+                    unsafe { std::mem::transmute::<usize, extern "C" fn() -> i64>(*f)() };
+                }
             }
             self.run_procs();
             if std::mem::take(&mut self.hit) || STOP.load(Ordering::Relaxed) {
@@ -1757,6 +1772,21 @@ pub extern "C" fn rt_track(track: i64, what: i64, t: i64) -> i64 {
         4 => calm(track.event) as i64,
         _ => calm(track.active) as i64,
     }
+}
+
+/// Gives its value to an implicit signal of one byte, in the current cycle.
+pub extern "C" fn rt_imply(drv: i64, value: i64) -> i64 {
+    let k = k();
+    let net = k.drivers[drv as usize].net as usize;
+    if k.drivers[drv as usize].val.is_empty() {
+        // Before the first cycle: its initial value.
+        k.net_bytes(net).0[0] = value as u8;
+        return 0;
+    }
+    k.drivers[drv as usize].val[0] = value as u8;
+    k.nets[net].touched = (0, 1);
+    k.settle(net, k.cycle);
+    0
 }
 
 /// S'driving_value: the address of the value that a driver has for the byte `off` of its net.

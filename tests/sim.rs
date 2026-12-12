@@ -381,6 +381,12 @@ fn configurations() {
     transcript("configurations", 0);
 }
 
+/// Blocks with generics, ports and guards.
+#[test]
+fn blocks() {
+    transcript("blocks", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

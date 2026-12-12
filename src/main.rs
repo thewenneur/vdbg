@@ -1051,13 +1051,14 @@ impl tcl::Host for Session {
                 // the like hold for the signals after them; other options are skipped,
                 // with their value.
                 let (mut radix, mut words) = ("", signals.iter());
-                let mut curve = false;
+                let (mut curve, mut color) = (false, String::new());
                 // The signals after `-group <name>` go into that group.
                 let mut place = String::new();
                 while let Some(&word) = words.next() {
                     match word.trim_start_matches('-') {
                         _ if !word.starts_with('-') && radix.is_empty() => {
                             let analog = if curve { "-analog " } else { "" };
+                            let analog = format!("{analog}{color}");
                             rt::note(rt::Note::Wave(format!("{place}{analog}{word}")))
                         }
                         _ if !word.starts_with('-') => {
@@ -1067,6 +1068,7 @@ impl tcl::Host for Session {
                                 radix
                             };
                             let analog = if curve { "-analog " } else { "" };
+                            let analog = format!("{analog}{color}");
                             rt::note(rt::Note::Wave(format!(
                                 "{place}{analog}-radix {radix} {word}"
                             )))
@@ -1088,7 +1090,12 @@ impl tcl::Host for Session {
                                 place = format!("-in {{{title}}} ");
                             }
                         }
-                        "color" | "label" | "height" | "position" | "itemcolor" | "expand" => {
+                        // A name of two words (`{Orange Red}`) as one.
+                        "color" => {
+                            let name = words.next().copied().unwrap_or("").replace(' ', "");
+                            color = format!("-color {name} ");
+                        }
+                        "label" | "height" | "position" | "itemcolor" | "expand" => {
                             _ = words.next()
                         }
                         _ => {}

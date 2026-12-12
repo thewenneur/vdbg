@@ -104,6 +104,10 @@ written for ModelSim still runs.
   the lowest and the highest of the view. A real is drawn too; a vector
   counts as its radix says (`decimal` is signed, `unsigned`), else as its
   type does (`signed` and `sfixed` are signed).
+  **Colour** in the same menu, or `add wave -color <name>` (one of the nine
+  of the menu, a shade of them such as `OrangeRed`, or `#rrggbb`), gives a
+  signal its own colour; unknown and high-impedance values keep theirs.
+  Faint lines behind the waves continue the ticks of the time scale.
   The **Locals** tab shows, while the run is stopped at a breakpoint or
   after a step, the calls that lead to the statement (a click shows the
   line) and the variables of that process and of its subprograms, with

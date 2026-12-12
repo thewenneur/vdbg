@@ -101,7 +101,10 @@ written for ModelSim still runs.
   The **List** tab shows the signals of the wave view as a table, a line for
   each time one of them changes, from the start or from the cursor; a click
   on a line moves the cursor there. `add list` adds signals as `add wave`
-  does. Dragging one of several selected rows moves them all.
+  does, and `write list <file>` writes the List from the start as text.
+  Dragging one of several selected rows moves them all. **Find value** in
+  the toolbar moves the cursor to the next time the selected signal shows
+  the value typed, in its radix.
   Ctrl and a click selects one more signal, Shift and a click all those in
   between, Ctrl+A all; Delete, the radix and **Remove** then hold for all of
   them, and Ctrl+C copies their names and values at the cursor.

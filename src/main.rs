@@ -1356,6 +1356,8 @@ impl tcl::Host for Session {
             }
             // `write format wave [-window <w>] <file>`: the wave setup as a script for `do`.
             ("write", ["format", "wave", .., file]) => window(format!("write {file}")),
+            // `write list <file>`: the List of the window, from the start, as text.
+            ("write", ["list", .., file]) => window(format!("list {file}")),
             ("onerror", [handler]) => self.on_error = handler.to_string(),
             ("quietly", [_, ..]) => {
                 // The command loop turns it back on after this command.

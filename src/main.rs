@@ -481,6 +481,20 @@ const IGNORED: [&str; 18] = [
 /// The commands of ModelSim that are known and not there yet: a warning, and the script goes on.
 const MISSING: [&str; 4] = ["checkpoint", "restore", "coverage", "property"];
 
+/// Saves waveforms, and says so when the recording had to stop before the end of the run:
+/// the file is then good, and short.
+fn save_store(store: &wave::Store, file: &str) -> std::io::Result<()> {
+    store.save(Path::new(file))?;
+    if let Some(why) = store.failed() {
+        let dir = std::env::temp_dir();
+        say(&format!(
+            "** Warning: {file} does not hold the whole run: recording in {} stopped ({why})",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
 /// A command for the wave view of the window; nothing without a window.
 fn window(command: String) {
     rt::note(rt::Note::Wave(format!("!{command}")));
@@ -616,7 +630,7 @@ impl Session {
     fn save_waves(&mut self) {
         let store = self.design.as_ref().and_then(|d| d.k.waves.as_ref());
         if let (Some(store), Some(file)) = (store, &self.wlf)
-            && let Err(e) = store.save(Path::new(file))
+            && let Err(e) = save_store(store, file)
         {
             say(&format!("** Error: waveforms not saved: {file}: {e}"));
         }
@@ -949,7 +963,8 @@ impl tcl::Host for Session {
                 }
                 self.now(tcl);
             }
-            ("add", ["wave", signals @ ..]) => {
+            // `add list` too: the List tab of the window shows the signals of the wave view.
+            ("add", ["wave" | "list", signals @ ..]) => {
                 // As `wave.do` files written by ModelSim have them: `-radix <r>` or `-hex` and
                 // the like hold for the signals after them; other options are skipped,
                 // with their value.
@@ -1304,7 +1319,7 @@ impl tcl::Host for Session {
                     let why = "no waveforms are recorded: load the design with `vsim -wlf <file>`";
                     return fail(format!("dataset save: {why}, or in the window"));
                 };
-                if let Err(e) = store.save(Path::new(file)) {
+                if let Err(e) = save_store(&store, file) {
                     return fail(format!("dataset save: {file}: {e}"));
                 }
             }

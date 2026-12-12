@@ -23,7 +23,7 @@ use crate::rt::Kind;
 
 const BLOCK: usize = 4096;
 /// The last bytes of a saved file.
-const MAGIC: &[u8; 8] = b"VDBGWAV1";
+const MAGIC: &[u8; 8] = b"VDBGWAV2";
 /// How much the simulation hands over at a time.
 const CHUNK: usize = 1 << 16;
 /// In a chunk, in place of a signal: the time of the changes that follow.
@@ -38,6 +38,9 @@ pub struct Sig {
     pub off: usize,
     pub len: usize,
     pub kind: Kind,
+    /// The index of the first element of a vector, and whether its range goes `downto`.
+    pub left: i64,
+    pub down: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -338,6 +341,8 @@ impl Store {
         for (sig, track) in self.sigs.iter().zip(&w.tracks) {
             put_bytes(&mut index, sig.name.as_bytes());
             put(&mut index, sig.len as u64);
+            put(&mut index, sig.left as u64);
+            put(&mut index, sig.down as u64);
             put(
                 &mut index,
                 match sig.kind {
@@ -390,6 +395,7 @@ impl Store {
         for _ in 0..index.count(64)? {
             let name = index.text()?;
             let len = index.number()? as usize;
+            let (left, down) = (index.number()? as i64, index.number()? != 0);
             let kind = match index.number()? {
                 0 => Kind::Logic,
                 1 => Kind::Int,
@@ -430,6 +436,8 @@ impl Store {
                 off: 0,
                 len,
                 kind,
+                left,
+                down,
             });
             tracks.push(Track {
                 blocks,
@@ -677,6 +685,8 @@ mod tests {
             off,
             len,
             kind,
+            left: len as i64 - 1,
+            down: true,
         };
         // One net: a clock, a bus, and a number that the bus overlaps.
         let sigs = vec![
@@ -797,6 +807,7 @@ mod tests {
         store.save(&path).unwrap();
         let opened = Store::open(&path).unwrap();
         assert_eq!(opened.sigs[1].name, store.sigs[1].name);
+        assert_eq!((opened.sigs[1].left, opened.sigs[1].down), (10, true));
         assert_eq!(opened.now(), store.now());
         assert_eq!(opened.window(0, 2_500_002, 2_500_020, 1), near);
         assert_eq!(opened.window(0, 0, 5_000_000, 5_000), far);

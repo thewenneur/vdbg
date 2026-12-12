@@ -92,6 +92,16 @@ written for ModelSim still runs.
   click on a vector shows a row for each of its bits. The menu of a name
   copies its value or its path, and **Radix** in the toolbar sets the radix
   of the selected signals, or of all those without one when none is selected.
+  The **FSM** tab draws the states that an enumeration signal took in the
+  run and the steps between them, with how often each was taken; the state
+  at the cursor is lit, states never reached are grey, and a click on a
+  state moves the cursor to the next time it is entered. It is drawn from
+  the recorded values, so it shows what the run did, not what the source
+  allows.
+  The **List** tab shows the signals of the wave view as a table, a line for
+  each time one of them changes, from the start or from the cursor; a click
+  on a line moves the cursor there. `add list` adds signals as `add wave`
+  does. Dragging one of several selected rows moves them all.
   Ctrl and a click selects one more signal, Shift and a click all those in
   between, Ctrl+A all; Delete, the radix and **Remove** then hold for all of
   them, and Ctrl+C copies their names and values at the cursor.

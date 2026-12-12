@@ -58,6 +58,9 @@ so existing scripts work unchanged.
   click adds one to the waves, as `add wave <signal>` or `add wave *` does.
 - **Waves**: click sets the cursor, the wheel moves in time, Ctrl and the
   wheel zooms. Right click on a name removes the signal.
+  The signals of the wave view stay through `restart` and a design loaded
+  again, and come back in the next session: they are kept per top in
+  `.vdbg/<top>.wave.do`, a script of `add wave` commands.
 - **Run**, **Run all**, **Continue**, **Step**, and **Break**, which stops a
   run that is going on.
 - **Source** tab: the source files; a click left of a line sets or removes
@@ -90,7 +93,8 @@ whole command line:
   `run [-all | <time> [unit]]`, `vcd file <path>`, `echo`, `do <file>
   [arguments]` (`$1`, `$2`... and `$argc` in the file), `onerror {commands}`
   (`resume` goes on with the next command), `quietly`, `quit [-sim] [-code
-  <n>]`. `log`, `add wave` and the like are accepted and do nothing.
+  <n>]`, `restart` (the design again from time 0, with its breakpoints and
+  `when`s). `log`, `add wave` and the like are accepted and do nothing.
 - Debugging: `examine [-binary | -hex | -octal | -decimal | -unsigned | -radix
   <r>] <signal>...` returns the values, `force [-freeze | -deposit] <signal>
   <value> [<time>] [, <value> <time>]... [-repeat <time>] [-cancel <time>]`

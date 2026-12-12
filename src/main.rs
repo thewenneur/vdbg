@@ -444,8 +444,7 @@ const IGNORED: [&str; 14] = [
 ];
 
 /// The commands of ModelSim that are known and not there yet: a warning, and the script goes on.
-const MISSING: [&str; 7] = [
-    "restart",
+const MISSING: [&str; 6] = [
     "change",
     "checkpoint",
     "restore",
@@ -861,6 +860,30 @@ impl tcl::Host for Session {
                 self.now(tcl);
             }
             ("stop", _) => self.stop = true,
+            // `restart [-f]`: the design again from time 0, with its breakpoints and `when`s.
+            ("restart", _) => {
+                let (Some(design), Some(loaded)) = (&self.design, self.loaded.clone()) else {
+                    return no_design();
+                };
+                let breaks: Vec<String> = design.k.breaks().into_iter().map(String::from).collect();
+                let whens = std::mem::take(&mut self.whens);
+                let ((files, verilog, top, generics), plusargs) = loaded;
+                if let Err(e) = self.load(&files, &verilog, &top, &generics, &plusargs) {
+                    return fail(e);
+                }
+                self.whens = whens;
+                if let Some(design) = &mut self.design {
+                    // Looking at a condition watches its signals in the new kernel.
+                    for when in &mut self.whens {
+                        when.was = when.holds(&mut design.k).is_ok_and(|(holds, _)| holds);
+                    }
+                    for (file, line) in breaks.iter().filter_map(|at| at.rsplit_once('(')) {
+                        design.k.set_break(file, line.trim_end_matches(')'), true);
+                    }
+                    rt::note(rt::Note::Breaks(breaks));
+                }
+                self.now(tcl);
+            }
             ("add", ["wave", signals @ ..]) => {
                 let signals = signals.iter().filter(|s| !s.starts_with('-'));
                 signals.for_each(|s| rt::note(rt::Note::Wave(s.to_string())));

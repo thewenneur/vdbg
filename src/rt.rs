@@ -232,6 +232,8 @@ pub enum Note {
     Breaks(Vec<String>),
     /// The last command is done: the time of the simulation.
     Idle(u64),
+    /// The design units of the libraries: library, kind, name.
+    Units(Vec<[String; 3]>),
     /// The session is over without its window: no command runs any more.
     Ended,
 }

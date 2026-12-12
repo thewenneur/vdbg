@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 
-use vfl_sema::{Analysis, FileInput, codes};
+use vfl_sema::{Analysis, DeclKind, FileInput, codes};
 use vfl_syntax::{Standard, parse};
 
 /// The file of a library directory that lists its sources: `<standard>\t<path>` per line.
@@ -33,12 +33,12 @@ fn main() -> ExitCode {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
     let command = match invoked.as_str() {
-        "vlib" | "vmap" | "vcom" | "vlog" | "vsim" | "vdel" => invoked,
+        "vlib" | "vmap" | "vcom" | "vlog" | "vsim" | "vdel" | "vdir" => invoked,
         _ if !args.is_empty() => args.remove(0),
         _ => String::new(),
     };
-    const COMMANDS: [&str; 8] = [
-        "vlib", "vmap", "vcom", "vlog", "vsim", "run", "vdel", "clean",
+    const COMMANDS: [&str; 9] = [
+        "vlib", "vmap", "vcom", "vlog", "vsim", "run", "vdel", "vdir", "clean",
     ];
     if !COMMANDS.contains(&command.as_str()) {
         // Help, the version, or a mistake: clap answers.
@@ -70,6 +70,10 @@ fn main() -> ExitCode {
         "vsim" => vsim(&args),
         "run" => run_project(&args),
         "vdel" => vdel(&args),
+        "vdir" => vdir(&args).map(|list| {
+            println!("{list}");
+            0
+        }),
         _ => cli::parse::<cli::Clean>("clean", &args).and_then(|asked| match asked {
             Some(_) => clean(libraries().into_iter().map(|(_, dir)| dir)),
             None => Ok(0),
@@ -249,6 +253,62 @@ fn vdel(args: &[String]) -> Result<u8, String> {
         return Err("vdel: only `vdel -all [-lib <library>]` is supported yet".into());
     }
     clean(std::iter::once(library_dir(lib)))
+}
+
+/// The design units of the libraries (of one, when named), as `vdir` lists them: library,
+/// kind and name.
+fn units(only: Option<&str>) -> Result<Vec<[String; 3]>, String> {
+    let libs: Vec<(String, PathBuf)> = (libraries().into_iter())
+        .filter(|(name, _)| only.is_none_or(|o| o.eq_ignore_ascii_case(name)))
+        .collect();
+    let (analysis, _) = analyze(&library_files(&[]), |_| false)?;
+    let mut found = vec![];
+    for (lib, dir) in &libs {
+        for unit in analysis.units().iter().filter(|u| u.library == *lib) {
+            let (kind, of) = match (&unit.kind, &unit.primary) {
+                (DeclKind::Entity, _) => ("ENTITY", String::new()),
+                (DeclKind::Architecture, Some(of)) => ("ARCHITECTURE", format!(" of {of}")),
+                (DeclKind::Package, _) => ("PACKAGE", String::new()),
+                (DeclKind::PackageBody, _) => ("PACKAGE BODY", String::new()),
+                (DeclKind::Configuration, _) => ("CONFIGURATION", String::new()),
+                (DeclKind::Context, _) => ("CONTEXT", String::new()),
+                _ => continue,
+            };
+            found.push([lib.clone(), kind.to_string(), format!("{}{of}", unit.name)]);
+        }
+        for (tag, path) in source_lines(dir) {
+            let mut words = tag.split(OPTION).map(String::from);
+            if words.next().as_deref() == Some("verilog") {
+                let options: Vec<String> = words.collect();
+                let modules = cg::verilog_check(&path, &options).unwrap_or_default();
+                found.extend(
+                    modules
+                        .into_iter()
+                        .map(|m| [lib.clone(), "MODULE".into(), m]),
+                );
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    Ok(found)
+}
+
+/// `vdir [-lib <library>]`: the design units, each as `KIND name`, under their library.
+fn vdir(args: &[String]) -> Result<String, String> {
+    let Some(asked) = cli::parse::<cli::Vdir>("vdir", args)? else {
+        return Ok(String::new());
+    };
+    let units = units(asked.lib.as_deref())?;
+    rt::note(rt::Note::Units(units.clone()));
+    let mut lines: Vec<String> = vec![];
+    for (i, [lib, kind, name]) in units.iter().enumerate() {
+        if i == 0 || units[i - 1][0] != *lib {
+            lines.push(format!("Library {lib}"));
+        }
+        lines.push(format!("{kind} {name}"));
+    }
+    Ok(lines.join("\n"))
 }
 
 /// Removes what vdbg wrote in library directories, and the directories it leaves empty.
@@ -1218,6 +1278,7 @@ impl tcl::Host for Session {
                     Err(e) => return fail(e),
                 }
             }
+            ("vdir", _) => return Some(vdir(args).map_err(tcl::Flow::Error)),
             ("vsim", _) => match cli::parse("vsim", args)
                 .and_then(|asked| asked.map_or(Ok(vec![]), |asked| self.vsim(asked)))
             {

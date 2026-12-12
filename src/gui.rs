@@ -186,6 +186,7 @@ enum Tab {
     Source,
     List,
     Fsm,
+    Library,
 }
 
 /// What the FSM tab shows of an enumeration signal: for which signal and time it was
@@ -198,6 +199,8 @@ type Listing = ((u64, usize, Vec<String>, u64), Vec<(u64, Vec<String>)>);
 
 struct App {
     shared: Arc<Mutex<Shared>>,
+    /// The design units of the libraries, once the Library tab asked for them.
+    units: Option<Vec<[String; 3]>>,
     commands: mpsc::Sender<String>,
     /// The transcript.
     lines: Vec<String>,
@@ -325,6 +328,7 @@ impl App {
             match note {
                 Note::Line(line) => self.lines.push(line),
                 Note::Wave(name) => self.wanted.push(name),
+                Note::Units(units) => self.units = Some(units),
                 Note::Break(at) => {
                     if let Some((file, line)) = at.rsplit_once('(') {
                         self.open(file);
@@ -374,6 +378,10 @@ impl App {
                 }
                 Note::Idle(now) => {
                     (self.busy, self.now) = (false, now);
+                    // Opened without a design: the first thing to do is to pick one.
+                    if self.store.is_none() && self.units.is_none() && self.lines.is_empty() {
+                        self.tab = Tab::Library;
+                    }
                     // The run has stopped: all of it is there to read.
                     if let Some(store) = &self.store {
                         store.sync();
@@ -1303,6 +1311,56 @@ impl App {
         }
     }
 
+    /// The Library tab: the design units of each library; a double click on an entity or
+    /// a module simulates it.
+    fn library(&mut self, ui: &mut egui::Ui) {
+        // shortcut: listed when the tab is first shown and on Refresh, not after each
+        // compilation (the list costs an analysis of every source); upgrade with stored units.
+        let refresh = ui.button("Refresh").clicked();
+        if (refresh || self.units.is_none()) && !self.busy {
+            self.units = Some(vec![]);
+            self.busy = true;
+            let _ = self.commands.send("quietly vdir\n".into());
+        }
+        let units = self.units.clone().unwrap_or_default();
+        if units.is_empty() {
+            ui.weak("No design unit: compile with vcom or vlog, then Refresh.");
+        }
+        let mut load = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                for lib in units.chunk_by(|a, b| a[0] == b[0]) {
+                    let name = &lib[0][0];
+                    let head = egui::CollapsingHeader::new(name).default_open(true);
+                    head.show(ui, |ui| {
+                        for [_, kind, unit] in lib {
+                            let top = kind == "ENTITY" || kind == "MODULE";
+                            let text = format!("{kind} {unit}");
+                            let row = ui
+                                .add_enabled_ui(top, |ui| ui.selectable_label(false, text))
+                                .inner;
+                            if !top {
+                                continue;
+                            }
+                            row.context_menu(|ui| {
+                                if ui.button("Simulate").clicked() {
+                                    load = Some(format!("vsim {name}.{unit}"));
+                                }
+                            });
+                            if row.double_clicked() {
+                                load = Some(format!("vsim {name}.{unit}"));
+                            }
+                        }
+                    });
+                }
+            });
+        if let Some(command) = load {
+            self.send(&command);
+            self.tab = Tab::Shell;
+        }
+    }
+
     fn shell(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Shell, "Tcl shell");
@@ -1310,6 +1368,7 @@ impl App {
             ui.selectable_value(&mut self.tab, Tab::Source, "Source");
             ui.selectable_value(&mut self.tab, Tab::List, "List");
             ui.selectable_value(&mut self.tab, Tab::Fsm, "FSM");
+            ui.selectable_value(&mut self.tab, Tab::Library, "Library");
         });
         ui.separator();
         if self.tab == Tab::List {
@@ -1317,6 +1376,9 @@ impl App {
         }
         if self.tab == Tab::Fsm {
             return self.fsm(ui);
+        }
+        if self.tab == Tab::Library {
+            return self.library(ui);
         }
         if self.tab == Tab::Source {
             return self.source_view(ui);
@@ -2036,6 +2098,7 @@ pub fn run(
             list_lines: 200,
             listing: None,
             visits: None,
+            units: None,
             reference: None,
             differ: HashMap::new(),
             find: String::new(),

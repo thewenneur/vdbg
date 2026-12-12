@@ -674,6 +674,14 @@ impl Store {
         found
     }
 
+    /// Times that cut the changes of a signal into parts of a few blocks each: what must
+    /// read all of a long signal reads it part by part.
+    pub fn marks(&self, sig: usize) -> Vec<u64> {
+        let w = self.written.lock().unwrap();
+        let blocks = w.tracks[sig].blocks.iter().step_by(16);
+        blocks.map(|b| b.first).collect()
+    }
+
     /// The value of a signal at a time.
     pub fn at(&self, sig: usize, time: u64) -> Option<Vec<u8>> {
         self.window(sig, time, time, 1).pop()?.value

@@ -8,6 +8,9 @@ mod cg;
 mod gui;
 mod rt;
 mod tcl;
+// Only a window reads the store.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+mod wave;
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -672,11 +675,10 @@ impl Session {
         self.unload();
         (self.design, self.ended) = (Some(design), false);
         if let (true, Some(design)) = (self.window, &mut self.design) {
-            // shortcut: every signal, to a file that the window reads whole; log only what
-            // `add wave` and `log` name when designs get too big for that.
-            let waves = std::env::temp_dir().join(format!("vdbg-{}.vcd", std::process::id()));
-            match design.k.open_vcd(&waves.to_string_lossy()) {
-                Ok(()) => rt::note(rt::Note::Loaded(waves, design.k.sources())),
+            // Every signal is recorded: none is missing when it turns out to matter.
+            let waves = std::env::temp_dir().join(format!("vdbg-{}.waves", std::process::id()));
+            match design.k.log(&waves) {
+                Ok(store) => rt::note(rt::Note::Loaded(store, design.k.sources())),
                 Err(e) => out!("# ** Warning: no waveforms: {e}"),
             }
         }

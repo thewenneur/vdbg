@@ -3,44 +3,35 @@
 //!
 //! The session runs on a thread of its own and knows nothing of the window: it takes
 //! command lines from a channel and tells what happens through `rt::note`. The waveforms
-//! are read from the VCD file that the kernel writes.
+//! come from the store that the kernel fills (`wave.rs`), of which each frame reads what
+//! it shows and no more: the window stays as fast on a long run as on a short one, also
+//! while the run is going on.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 
 use eframe::egui;
 
-use crate::rt::{self, Note};
+use crate::rt::{self, Kind, Note};
+use crate::wave::{Seg, Store};
 
-/// One signal of the waveform file.
-struct Var {
-    path: String,
-    bits: usize,
-    /// The time and the value of each change, in VCD's letters.
-    changes: Vec<(u64, String)>,
-}
-
-impl Var {
-    fn at(&self, time: u64) -> &str {
-        let after = self.changes.partition_point(|c| c.0 <= time);
-        after.checked_sub(1).map_or("", |i| &self.changes[i].1)
+/// A value as shown: one bit or a literal as it is, more bits in hexadecimal.
+fn shown(store: &Store, sig: usize, value: &[u8]) -> String {
+    let sig = &store.sigs[sig];
+    let radix = match sig.kind {
+        Kind::Logic if sig.len > 1 => "hex",
+        _ => "symbolic",
+    };
+    // No more than a cell or a trace has room for: a memory is thousands of digits.
+    let value = &value[..value.len().min(if radix == "hex" { 256 } else { 64 })];
+    let text = rt::value_text(&sig.kind, value, radix, &store.enums);
+    match value.len() < sig.len {
+        true => text + "...",
+        false => text,
     }
-}
-
-/// A value as shown: one bit as it is, more bits in hexadecimal when all are known.
-fn shown(value: &str, bits: usize) -> String {
-    if bits == 1 || value.is_empty() || value.contains(|c| c != '0' && c != '1') {
-        return value.to_string();
-    }
-    let padded = format!("{value:0>width$}", width = value.len().div_ceil(4) * 4);
-    let digits = padded.as_bytes().chunks(4).map(|nibble| {
-        let n = nibble.iter().fold(0, |n, b| n * 2 + (b - b'0') as u32);
-        char::from_digit(n, 16).unwrap().to_ascii_uppercase()
-    });
-    digits.collect()
 }
 
 /// A time in the unit that reads best: `7.5 ms`, `216 ns`.
@@ -52,102 +43,37 @@ fn time_text(fs: u64) -> String {
     format!("{value} {}", units[unit])
 }
 
-/// What was read of a VCD file so far.
-/// shortcut: every change of every signal, in memory; read the visible part of an indexed
-/// format when designs get too big for that.
-#[derive(Default)]
-pub struct Waves {
-    vars: Vec<Var>,
-    ids: HashMap<String, usize>,
-    scope: Vec<String>,
-    /// The time of the last `#` line, in fs.
-    now: u64,
-    /// How much of the file was read, and its end when that was not a whole line.
-    offset: u64,
-    rest: String,
-}
-
-impl Waves {
-    /// Reads what the file has gained.
-    fn read(&mut self, path: &Path) {
-        let Ok(mut file) = std::fs::File::open(path) else {
-            return;
-        };
-        let mut bytes = vec![];
-        if file.seek(SeekFrom::Start(self.offset)).is_err() || file.read_to_end(&mut bytes).is_err()
-        {
-            return;
+/// The signals that `add wave` names: a path from the root or from the top, any case,
+/// with `*` for all the signals of a scope.
+fn find(store: &Store, name: &str) -> Vec<usize> {
+    let name = name.strip_prefix("sim:").unwrap_or(name).replace('.', "/");
+    let top = store.sigs.first();
+    let top = top.map_or("", |s| s.name.split('/').nth(1).unwrap_or(""));
+    let wanted = [
+        format!("/{}", name.trim_start_matches('/')),
+        format!("/{top}/{}", name.trim_start_matches('/')),
+    ];
+    let is = |path: &str, wanted: &str| match wanted.strip_suffix('*') {
+        Some(scope) => {
+            let leaf = path.get(scope.len()..).filter(|_| {
+                path.get(..scope.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(scope))
+            });
+            leaf.is_some_and(|leaf| !leaf.contains('/'))
         }
-        self.offset += bytes.len() as u64;
-        let text = std::mem::take(&mut self.rest) + &String::from_utf8_lossy(&bytes);
-        let whole = text.rfind('\n').map_or(0, |i| i + 1);
-        text[..whole].lines().for_each(|line| self.line(line));
-        self.rest = text[whole..].to_string();
-    }
-
-    fn line(&mut self, line: &str) {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        match words.as_slice() {
-            ["$scope", _, name, ..] => self.scope.push(name.to_string()),
-            ["$upscope", ..] => _ = self.scope.pop(),
-            ["$var", _, bits, id, name, ..] => {
-                self.ids.insert(id.to_string(), self.vars.len());
-                self.vars.push(Var {
-                    path: format!("/{}/{name}", self.scope.join("/")),
-                    bits: bits.parse().unwrap_or(1),
-                    changes: vec![],
-                });
-            }
-            [time] if time.starts_with('#') => self.now = time[1..].parse().unwrap_or(self.now),
-            [value, id] if value.starts_with('b') => self.change(id, &value[1..]),
-            [change] if change.is_ascii() && !change.starts_with('$') => {
-                let (value, id) = change.split_at(1);
-                self.change(id, value);
-            }
-            _ => {}
-        }
-    }
-
-    fn change(&mut self, id: &str, value: &str) {
-        if let Some(&var) = self.ids.get(id) {
-            self.vars[var].changes.push((self.now, value.to_string()));
-        }
-    }
-
-    /// The signals that `add wave` names: a path from the root or from the top, any case,
-    /// with `*` for all the signals of a scope.
-    fn find(&self, name: &str) -> Vec<usize> {
-        let name = name.strip_prefix("sim:").unwrap_or(name).replace('.', "/");
-        let top = self
-            .vars
-            .first()
-            .map_or("", |v| v.path.split('/').nth(1).unwrap_or(""));
-        let wanted = [
-            format!("/{}", name.trim_start_matches('/')),
-            format!("/{top}/{}", name.trim_start_matches('/')),
-        ];
-        let is = |path: &str, wanted: &str| match wanted.strip_suffix('*') {
-            Some(scope) => {
-                let leaf = path.get(scope.len()..).filter(|_| {
-                    path.get(..scope.len())
-                        .is_some_and(|p| p.eq_ignore_ascii_case(scope))
-                });
-                leaf.is_some_and(|leaf| !leaf.contains('/'))
-            }
-            None => path.eq_ignore_ascii_case(wanted),
-        };
-        let found = |wanted: &String| -> Vec<usize> {
-            let vars = self.vars.iter().enumerate();
-            vars.filter(|(_, v)| is(&v.path, wanted))
-                .map(|(i, _)| i)
-                .collect()
-        };
-        wanted
-            .iter()
-            .map(found)
-            .find(|f| !f.is_empty())
-            .unwrap_or_default()
-    }
+        None => path.eq_ignore_ascii_case(wanted),
+    };
+    let found = |wanted: &String| -> Vec<usize> {
+        let sigs = store.sigs.iter().enumerate();
+        sigs.filter(|(_, s)| is(&s.name, wanted))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    wanted
+        .iter()
+        .map(found)
+        .find(|f| !f.is_empty())
+        .unwrap_or_default()
 }
 
 /// The wave setup as a script, which `do` also reads: an `add wave` for each signal.
@@ -161,6 +87,9 @@ fn setup_paths(text: &str) -> Vec<String> {
         .filter_map(|l| l.trim().strip_prefix("add wave "));
     lines.map(|path| path.trim().to_string()).collect()
 }
+
+/// The times at the left and at the right of a view, and the time of a point.
+type View = (u64, u64, u64);
 
 /// What the session thread leaves for the window.
 #[derive(Default)]
@@ -189,8 +118,15 @@ struct App {
     tab: Tab,
     script: String,
     script_file: String,
-    waves: Waves,
-    file: Option<PathBuf>,
+    /// The waveforms of the design, which the kernel fills.
+    store: Option<Arc<Store>>,
+    /// What was read of the store for this frame and the ones before, as long as `epoch`
+    /// holds: the trace of a signal for a view, and the values at the cursor.
+    traces_read: HashMap<usize, (View, Rc<Vec<Seg>>)>,
+    values: HashMap<usize, String>,
+    values_at: u64,
+    /// When the store was last looked at during a run.
+    looked: std::time::Instant,
     /// The source files of the design; the one that is shown, with its lines.
     sources: Vec<String>,
     source: Option<(String, Vec<String>)>,
@@ -268,15 +204,22 @@ impl App {
                     self.stopped = Some(at);
                 }
                 Note::Breaks(breaks) => self.breaks = breaks,
-                Note::Loaded(file, sources) => {
+                Note::Loaded(store, sources) => {
                     (self.sources, self.source, self.breaks) = (sources, None, vec![]);
                     let shown = self.row_paths();
-                    self.waves = Waves::default();
-                    self.waves.read(&file);
-                    self.file = Some(file);
-                    (self.rows, self.scopes) = (vec![], vec![]);
-                    let top = self.waves.vars.first();
-                    let top = top.map_or("", |v| v.path.split('/').nth(1).unwrap_or(""));
+                    self.rows = vec![];
+                    let mut scopes: Vec<(String, Vec<usize>)> = vec![];
+                    for (i, sig) in store.sigs.iter().enumerate() {
+                        let scope = sig.name.rsplit_once('/').map_or("", |(scope, _)| scope);
+                        match scopes.iter_mut().find(|(s, _)| s == scope) {
+                            Some((_, sigs)) => sigs.push(i),
+                            None => scopes.push((scope.to_string(), vec![i])),
+                        }
+                    }
+                    scopes.sort_by(|a, b| a.0.cmp(&b.0));
+                    self.scopes = scopes;
+                    let top = store.sigs.first();
+                    let top = top.map_or("", |s| s.name.split('/').nth(1).unwrap_or(""));
                     // The same design again keeps its signals and the view; another one
                     // gets the signals it had in the last session.
                     if top != self.top {
@@ -290,11 +233,15 @@ impl App {
                     } else {
                         self.wanted.splice(0..0, shown);
                     }
+                    self.store = Some(store);
+                    self.forget();
                 }
                 Note::Idle(now) => {
                     (self.busy, self.now) = (false, now);
-                    if let Some(file) = &self.file {
-                        self.waves.read(file);
+                    self.forget();
+                    if let Some(e) = self.store.as_ref().and_then(|s| s.failed()) {
+                        self.lines
+                            .push(format!("# ** Warning: the waveforms stop here: {e}"));
                     }
                     // The first run is shown whole.
                     if !self.fitted && self.end() > 0 {
@@ -305,8 +252,11 @@ impl App {
             }
         }
         for name in std::mem::take(&mut self.wanted) {
-            match self.waves.find(&name) {
-                found if found.is_empty() && self.busy => self.wanted.push(name),
+            let found = self.store.as_ref().map(|s| find(s, &name));
+            match found.unwrap_or_default() {
+                found if found.is_empty() && self.store.is_none() && self.busy => {
+                    self.wanted.push(name)
+                }
                 found if found.is_empty() => {
                     self.lines
                         .push(format!("# ** Error: add wave: no signal `{name}`"));
@@ -320,16 +270,12 @@ impl App {
                 }
             }
         }
-        if self.scopes.is_empty() && !self.waves.vars.is_empty() {
-            let mut scopes: Vec<(String, Vec<usize>)> = vec![];
-            for (i, var) in self.waves.vars.iter().enumerate() {
-                let scope = var.path.rsplit_once('/').map_or("", |(scope, _)| scope);
-                match scopes.iter_mut().find(|(s, _)| s == scope) {
-                    Some((_, vars)) => vars.push(i),
-                    None => scopes.push((scope.to_string(), vec![i])),
-                }
-            }
-            self.scopes = scopes;
+        // A run that is going on shows, ten times a second.
+        if self.busy && self.looked.elapsed().as_millis() >= 100 {
+            self.forget();
+        }
+        if self.busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         if code.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -337,18 +283,45 @@ impl App {
     }
 
     fn row_paths(&self) -> Vec<String> {
-        let rows = self.rows.iter();
-        rows.map(|&v| self.waves.vars[v].path.clone()).collect()
+        let sigs = self.store.iter().flat_map(|s| &s.sigs);
+        let sigs: Vec<&crate::wave::Sig> = sigs.collect();
+        (self.rows.iter().map(|&v| sigs[v].name.clone())).collect()
+    }
+
+    /// The store has more than what was read of it.
+    fn forget(&mut self) {
+        self.traces_read.clear();
+        self.values.clear();
+        self.looked = std::time::Instant::now();
+        if let (true, Some(store)) = (self.busy, &self.store) {
+            self.now = store.now();
+        }
+    }
+
+    /// The value of a signal at the cursor, as shown.
+    fn value(&mut self, sig: usize) -> String {
+        if self.values_at != self.cursor {
+            self.values.clear();
+            self.values_at = self.cursor;
+        }
+        let Some(store) = &self.store else {
+            return String::new();
+        };
+        let read = || {
+            let value = store.at(sig, self.cursor);
+            value.map_or(String::new(), |v| shown(store, sig, &v))
+        };
+        self.values.entry(sig).or_insert_with(read).clone()
     }
 
     /// Writes the wave setup when it changed, for the next session.
     fn save_setup(&mut self) {
-        let rows = self.rows.iter().map(|&v| &self.waves.vars[v].path);
         // Not while signals are still looked for, which is a setup half restored.
-        if self.busy || !self.wanted.is_empty() || rows.eq(&self.saved) {
+        let rows = self.row_paths();
+        if self.busy || !self.wanted.is_empty() || rows == self.saved {
             return;
         }
-        self.saved = self.row_paths();
+        self.saved = rows;
         let written = (self.setup.parent().map(std::fs::create_dir_all))
             .unwrap_or(Ok(()))
             .and_then(|()| std::fs::write(&self.setup, setup_text(&self.saved)));
@@ -500,7 +473,7 @@ impl App {
 
     /// The end of what there is to show.
     fn end(&self) -> u64 {
-        self.now.max(self.waves.now)
+        self.now
     }
 
     fn objects(&mut self, ui: &mut egui::Ui) {
@@ -508,35 +481,44 @@ impl App {
         ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter"));
         let filter = self.filter.to_lowercase();
         let mut add = vec![];
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                for (n, (scope, vars)) in self.scopes.iter().enumerate() {
-                    let matching: Vec<usize> = (vars.iter().copied())
-                        .filter(|&v| self.waves.vars[v].path.to_lowercase().contains(&filter))
-                        .collect();
-                    if matching.is_empty() {
-                        continue;
-                    }
-                    let header = egui::CollapsingHeader::new(scope)
-                        .id_salt(n)
-                        .default_open(n == 0 || !filter.is_empty());
-                    header.show(ui, |ui| {
-                        for v in matching {
-                            let var = &self.waves.vars[v];
-                            let leaf = var.path.rsplit('/').next().unwrap_or_default();
-                            let value = shown(var.at(self.cursor), var.bits);
-                            let label = ui.selectable_label(false, format!("{leaf}  {value}"));
-                            if label
-                                .on_hover_text("Double click to add to the waves")
-                                .double_clicked()
-                            {
-                                add.push(v);
-                            }
-                        }
-                    });
+        let (Some(store), scopes) = (self.store.clone(), std::mem::take(&mut self.scopes)) else {
+            return;
+        };
+        // Scope names can be long: they scroll, the panel keeps its width.
+        egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+            for (n, (scope, sigs)) in scopes.iter().enumerate() {
+                let named = |&v: &usize| store.sigs[v].name.to_lowercase().contains(&filter);
+                let matching: Vec<usize> = match filter.is_empty() {
+                    true => sigs.clone(),
+                    false => sigs.iter().copied().filter(named).collect(),
+                };
+                if matching.is_empty() {
+                    continue;
                 }
-            });
+                let header = egui::CollapsingHeader::new(scope)
+                    .id_salt(n)
+                    .default_open(n == 0 || !filter.is_empty());
+                header.show(ui, |ui| {
+                    for v in matching {
+                        let leaf = store.sigs[v].name.rsplit('/').next().unwrap_or_default();
+                        // What is out of sight is not read.
+                        let value = match ui.is_rect_visible(ui.cursor()) {
+                            true => self.value(v),
+                            false => String::new(),
+                        };
+                        let label = format!("{leaf}  {value}");
+                        let label = ui.selectable_label(false, label);
+                        if label
+                            .on_hover_text("Double click to add to the waves")
+                            .double_clicked()
+                        {
+                            add.push(v);
+                        }
+                    }
+                });
+            }
+        });
+        self.scopes = scopes;
         add.retain(|v| !self.rows.contains(v));
         self.rows.extend(add);
     }
@@ -653,23 +635,28 @@ impl App {
             .auto_shrink(false)
             .show(ui, |ui| {
                 for (n, &v) in self.rows.clone().iter().enumerate() {
+                    let Some(store) = self.store.clone() else {
+                        break;
+                    };
                     ui.horizontal(|ui| {
-                        let var = &self.waves.vars[v];
-                        let name = egui::Label::new(&var.path)
+                        let path = &store.sigs[v].name;
+                        let name = egui::Label::new(path)
                             .truncate()
                             .sense(egui::Sense::click());
-                        let name = cell(ui, NAMES, name).on_hover_text(&var.path);
+                        let name = cell(ui, NAMES, name).on_hover_text(path);
                         name.context_menu(|ui| {
                             if ui.button("Remove").clicked() {
                                 remove = Some(n);
                             }
                         });
-                        let value = shown(var.at(self.cursor), var.bits);
+                        let value = self.value(v);
                         cell(ui, VALUES, egui::Label::new(value).truncate());
                         let size = egui::vec2(ui.available_width(), ROW);
                         let (trace, painter) =
                             ui.allocate_painter(size, egui::Sense::click_and_drag());
-                        self.trace(&painter, trace.rect, &self.waves.vars[v]);
+                        if ui.is_rect_visible(trace.rect) {
+                            self.trace(&painter, trace.rect, &store, v);
+                        }
                         self.pointer(ui, &trace);
                     });
                 }
@@ -740,7 +727,7 @@ impl App {
         }
     }
 
-    fn trace(&self, painter: &egui::Painter, rect: egui::Rect, var: &Var) {
+    fn trace(&mut self, painter: &egui::Painter, rect: egui::Rect, store: &Store, v: usize) {
         let (green, red, blue) = (
             egui::Color32::from_rgb(90, 220, 110),
             egui::Color32::from_rgb(230, 80, 80),
@@ -748,39 +735,47 @@ impl App {
         );
         let (top, bottom) = (rect.top() + 3.0, rect.bottom() - 3.0);
         let end = self.x(rect, self.end()).min(rect.right());
+        // What the store has for this view, read once for as long as neither changes.
         let first = self.start.max(0.0) as u64;
-        let mut i = var
-            .changes
-            .partition_point(|c| c.0 <= first)
-            .saturating_sub(1);
-        while let Some((time, _)) = var.changes.get(i) {
-            let from = self.x(rect, *time).max(rect.left());
-            if from >= rect.right() {
-                break;
+        let last = (self.start + rect.width() as f64 * self.scale) as u64;
+        let view = (
+            first,
+            last.min(self.end()),
+            (self.scale.ceil() as u64).max(1),
+        );
+        let segs = match self.traces_read.get(&v) {
+            Some((read, segs)) if *read == view => segs.clone(),
+            _ => {
+                let segs = Rc::new(store.window(v, view.0, view.1, view.2));
+                self.traces_read.insert(v, (view, segs.clone()));
+                segs
             }
-            // The changes that fall on the same point are one line: the last one shows.
-            let next_point = self.start + (from - rect.left() + 1.0) as f64 * self.scale;
-            let within = var.changes.partition_point(|c| (c.0 as f64) < next_point);
-            let crowded = within > i + 1;
-            i = i.max(within.saturating_sub(1));
-            let value = var.changes[i].1.as_str();
-            let to = var
-                .changes
-                .get(i + 1)
-                .map_or(end, |c| self.x(rect, c.0).min(rect.right()));
-            let known = !value.contains(|c| c != '0' && c != '1');
-            let color = match value {
-                _ if known => green,
-                v if v.chars().all(|c| c == 'z') => blue,
-                _ => red,
+        };
+        let sig = &store.sigs[v];
+        let bit = sig.kind == Kind::Logic && sig.len == 1;
+        for (i, seg) in segs.iter().enumerate() {
+            let from = self.x(rect, seg.time).max(rect.left());
+            let to = segs.get(i + 1);
+            let to = to.map_or(end, |next| self.x(rect, next.time).min(rect.right()));
+            let Some(value) = &seg.value else {
+                // Changes closer than a point: a band.
+                let band = egui::Rect::from_min_max(egui::pos2(from, top), egui::pos2(to, bottom));
+                painter.rect_filled(band, 0.0, green.gamma_multiply(0.6));
+                continue;
             };
-            if crowded || *time > first {
+            let logic = sig.kind == Kind::Logic;
+            let color = match value {
+                v if logic && v.iter().all(|b| *b == 4) => blue,
+                v if logic && !v.iter().all(|b| matches!(b, 2 | 3 | 6 | 7)) => red,
+                _ => green,
+            };
+            if seg.many || seg.time > first {
                 painter.vline(from, top..=bottom, (1.0, color));
             }
-            if var.bits == 1 {
-                let y = match value {
-                    "1" => top,
-                    "0" => bottom,
+            if bit {
+                let y = match value[0] {
+                    3 | 7 => top,
+                    2 | 6 => bottom,
                     _ => (top + bottom) / 2.0,
                 };
                 painter.hline(from..=to, y, (1.5, color));
@@ -792,18 +787,16 @@ impl App {
                         egui::Rect::from_min_max(egui::pos2(from, top), egui::pos2(to, bottom));
                     let at = egui::pos2(from + 4.0, rect.center().y);
                     let font = egui::FontId::monospace(11.0);
-                    let text = shown(value, var.bits);
                     let white = egui::Color32::from_gray(230);
                     (painter.with_clip_rect(clip)).text(
                         at,
                         egui::Align2::LEFT_CENTER,
-                        text,
+                        shown(store, v, value),
                         font,
                         white,
                     );
                 }
             }
-            i += 1;
         }
         self.cursor_line(painter, rect);
     }
@@ -864,8 +857,11 @@ pub fn run(
             tab: Tab::Shell,
             script: String::new(),
             script_file: String::new(),
-            waves: Waves::default(),
-            file: None,
+            store: None,
+            traces_read: HashMap::new(),
+            values: HashMap::new(),
+            values_at: 0,
+            looked: std::time::Instant::now(),
             sources: vec![],
             source: None,
             breaks: vec![],
@@ -904,31 +900,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vcd_is_read_in_pieces() {
-        let path = std::env::temp_dir().join(format!("vdbg-gui-test-{}.vcd", std::process::id()));
-        let head = "$timescale 1 fs $end\n$scope module tb $end\n$var wire 1 p0 clk $end\n\
-            $scope module dut $end\n$var wire 8 p1 count $end\n$upscope $end\n$upscope $end\n\
-            $enddefinitions $end\n#0\n0p0\nbxxxxxxxx p1\n#5000000\n1p";
-        std::fs::write(&path, head).unwrap();
-        let mut waves = Waves::default();
-        waves.read(&path);
-        assert_eq!(waves.vars[1].path, "/tb/dut/count");
-        assert_eq!(
-            waves.vars[0].changes.len(),
-            1,
-            "`1p` is not a whole line yet"
-        );
-        std::fs::write(&path, format!("{head}0\nb00001010 p1\n")).unwrap();
-        waves.read(&path);
-        assert_eq!(waves.vars[0].at(5_000_000), "1");
-        assert_eq!(waves.vars[0].at(4_999_999), "0");
-        assert_eq!(shown(waves.vars[1].at(waves.now), 8), "0A");
-        assert_eq!(shown(waves.vars[1].at(0), 8), "xxxxxxxx");
-        assert_eq!(waves.find("dut/count"), [1]);
-        assert_eq!(waves.find("sim:/TB/clk"), [0]);
-        assert_eq!(waves.find("*"), [0]);
-        assert_eq!(waves.find("/tb/dut/*"), [1]);
-        assert!(waves.find("nosuch").is_empty());
+    fn names_values_and_times() {
+        let path = std::env::temp_dir().join(format!("vdbg-gui-test-{}.waves", std::process::id()));
+        let sig = |name: &str, len, kind| crate::wave::Sig {
+            name: name.into(),
+            net: 0,
+            off: 0,
+            len,
+            kind,
+        };
+        let sigs = vec![
+            sig("/tb/clk", 1, Kind::Logic),
+            sig("/tb/dut/count", 8, Kind::Logic),
+            sig("/tb/dut/state", 1, Kind::Enum(0)),
+        ];
+        let enums = vec![vec!["idle".to_string(), "busy".to_string()]];
+        let store = Store::create(&path, sigs, enums).unwrap();
+        assert_eq!(shown(&store, 0, &[3]), "1");
+        assert_eq!(shown(&store, 0, &[0]), "U");
+        assert_eq!(shown(&store, 1, &[2, 2, 2, 2, 3, 2, 3, 2]), "0A");
+        assert_eq!(shown(&store, 1, &[2, 2, 2, 2, 1, 2, 3, 2]), "0X");
+        assert_eq!(shown(&store, 2, &[1]), "busy");
+        assert_eq!(find(&store, "dut/count"), [1]);
+        assert_eq!(find(&store, "sim:/TB/clk"), [0]);
+        assert_eq!(find(&store, "*"), [0]);
+        assert_eq!(find(&store, "/tb/dut/*"), [1, 2]);
+        assert!(find(&store, "nosuch").is_empty());
         let setup = ["/tb/clk".to_string(), "/tb/dut/count".to_string()];
         assert_eq!(
             setup_text(&setup),
@@ -939,6 +936,5 @@ mod tests {
         assert_eq!(time_text(216_000_000), "216 ns");
         assert_eq!(time_text(7_546_985_000_000), "7.547 ms");
         assert_eq!(time_text(68_457_446), "68.457 ns");
-        let _ = std::fs::remove_file(path);
     }
 }

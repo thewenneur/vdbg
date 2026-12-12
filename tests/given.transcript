@@ -1,0 +1,41 @@
+# vsim -c -do do <tests>/given.do <tests>
+-- Compiling entity leaf
+-- Compiling architecture a
+-- Compiling entity gtop
+-- Compiling architecture a
+# Loading gtop
+# ** Note: :gtop(a):u1@leaf(a):leaf n8 8
+#    Time: 0 ns  Iteration: 0  Process: /gtop/u1/line__7 File: <tests>/given.vhd(7)
+# ** Note: :gtop(a):u2@leaf(a):leaf n5 5
+#    Time: 0 ns  Iteration: 0  Process: /gtop/u2/line__7 File: <tests>/given.vhd(7)
+# ** Note: :gtop(a):u3@leaf(a):leaf x8 8
+#    Time: 0 ns  Iteration: 0  Process: /gtop/u3/line__7 File: <tests>/given.vhd(7)
+# ** Note: 8
+#    Time: 0 ns  Iteration: 0  Process: /gtop/line__17 File: <tests>/given.vhd(17)
+# Loading gtop
+# ** Note: :gtop(a):u1@leaf(a):leaf zz3 3
+#    Time: 0 ns  Iteration: 0  Process: /gtop/u1/line__7 File: <tests>/given.vhd(7)
+# ** Note: :gtop(a):u2@leaf(a):leaf zz5 5
+#    Time: 0 ns  Iteration: 0  Process: /gtop/u2/line__7 File: <tests>/given.vhd(7)
+# ** Note: :gtop(a):u3@leaf(a):leaf x2 2
+#    Time: 0 ns  Iteration: 0  Process: /gtop/u3/line__7 File: <tests>/given.vhd(7)
+# ** Note: 2
+#    Time: 0 ns  Iteration: 0  Process: /gtop/line__17 File: <tests>/given.vhd(17)
+# Loading gtop
+# ** Note: :gtop(a):u1@leaf(a):leaf n4 4
+#    Time: 0 ns  Iteration: 0  Process: /gtop/u1/line__7 File: <tests>/given.vhd(7)
+# ** Note: :gtop(a):u2@leaf(a):leaf n4 4
+#    Time: 0 ns  Iteration: 0  Process: /gtop/u2/line__7 File: <tests>/given.vhd(7)
+# ** Note: :gtop(a):u3@leaf(a):leaf x4 4
+#    Time: 0 ns  Iteration: 0  Process: /gtop/u3/line__7 File: <tests>/given.vhd(7)
+# ** Note: 4
+#    Time: 0 ns  Iteration: 0  Process: /gtop/line__17 File: <tests>/given.vhd(17)
+# Loading gtop
+# ** Note: :gtop(a):u1@leaf(a):leaf n1 1
+#    Time: 0 ns  Iteration: 0  Process: /gtop/u1/line__7 File: <tests>/given.vhd(7)
+# ** Note: :gtop(a):u2@leaf(a):leaf n6 6
+#    Time: 0 ns  Iteration: 0  Process: /gtop/u2/line__7 File: <tests>/given.vhd(7)
+# ** Note: :gtop(a):u3@leaf(a):leaf x1 1
+#    Time: 0 ns  Iteration: 0  Process: /gtop/u3/line__7 File: <tests>/given.vhd(7)
+# ** Note: 1
+#    Time: 0 ns  Iteration: 0  Process: /gtop/line__17 File: <tests>/given.vhd(17)

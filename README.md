@@ -49,7 +49,7 @@ written for ModelSim still runs.
 | `vdel -all [-lib <lib>]` | deletes a library |
 | `vdir [-lib <lib>]` | lists the design units of the libraries, each as `KIND name` |
 | `vdbg clean` | deletes every library: `work` and those mapped in `modelsim.ini` |
-| `vsim -c [-debug] [-do <commands or file>] [-g<name>=<value>] [+<plusarg>[=<value>]] [<top>]` | loads the top if one is named, runs the scripts, then reads commands from standard input; see "Scripts" |
+| `vsim -c [-debug] [-do <commands or file>] [-g<name>=<value>] [-G<name>=<value>] [+<plusarg>[=<value>]] [<top>]` | loads the top if one is named, runs the scripts, then reads commands from standard input; see "Scripts" |
 
 ### The window
 
@@ -267,9 +267,13 @@ the design.
 
 - Entities, architectures, generics, ports, component and entity
   instantiation, `for ... generate` and `if ... generate`, `block` (without
-  generics, ports or a guard). `-g<name>=<value>` sets a generic of the top
-  of any type: numbers (`16#FF#`, `2.5`), `10ns`, enumeration literals,
+  generics, ports or a guard). `-g<name>=<value>` sets every generic of
+  that name that no generic map sets, `-g/tb/dut/<name>=<value>` the one of an
+  instance, and `-G` also replaces what a generic map gives. The value is of any
+  type: numbers (`16#FF#`, `2.5`), `10ns`, enumeration literals,
   `true`, text for a string, `0101` for a vector.
+- A unit compiled again, from the same file or another, replaces the earlier one.
+  An assertion of severity failure during elaboration stops the load.
 - Processes with sensitivity lists, `process (all)`, and `wait on / until /
   for`; concurrent, conditional and sequential signal assignments, with
   `after`, `transport` and several waveform elements; concurrent assertions.

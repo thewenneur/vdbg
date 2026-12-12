@@ -282,6 +282,10 @@ struct Cx<'a> {
     apart: Vec<Apart>,
     /// The values that `-g` gives to the generics of the top, as written.
     given: HashMap<String, String>,
+    /// Those that some generic took.
+    given_used: HashSet<String>,
+    /// Those given with `-G`: they also replace the value of a generic map.
+    forced: HashSet<String>,
     /// For each process compiled for debugging: where it counts the subprogram calls it is in.
     depths: HashMap<u32, usize>,
     vl: vl::State,
@@ -887,8 +891,6 @@ fn instance(
         std::mem::replace(&mut cx.path, path),
     );
     let result = compile(cx, NONE, |fx| {
-        // For the top only: the instances inside find none left.
-        let mut given = std::mem::take(&mut fx.cx.given);
         fx.cx.file = fx.cx.an.units()[ent as usize].file;
         let entity = fx.cx.unit_node(ent)?;
         for decl in entity
@@ -951,7 +953,9 @@ fn instance(
                             ty: ty.clone(),
                         }
                     }
-                    None => match (given.remove(&key), &default) {
+                    // `-gW=8` reaches every generic of that name that no generic map sets, as
+                    // in ModelSim; `-g/top/u1/W=8` only that one.
+                    None => match (fx.cx.given_for(&key), &default) {
                         (Some(text), _) => {
                             let value = fx
                                 .given(&ty, &text)
@@ -969,7 +973,6 @@ fn instance(
         }
         if let Some(name) = generics
             .keys()
-            .chain(given.keys())
             .chain(ports.keys())
             .chain(wires.keys())
             .next()
@@ -988,6 +991,24 @@ fn instance(
     });
     (cx.scope, cx.file, cx.path) = saved;
     result
+}
+
+impl Cx<'_> {
+    /// The value that `-g` gives to the generic `key` of the instance being elaborated.
+    fn given_for(&mut self, key: &str) -> Option<String> {
+        let path = self.path.clone();
+        self.given_at(&path, key)
+    }
+
+    /// The same for the instance at `path`.
+    fn given_at(&mut self, path: &str, key: &str) -> Option<String> {
+        let full = format!("{path}/{key}");
+        let name = [full.as_str(), key]
+            .into_iter()
+            .find(|k| self.given.contains_key(*k))?;
+        self.given_used.insert(name.to_string());
+        self.given.get(name).cloned()
+    }
 }
 
 impl<'a> Fx<'_, 'a, '_> {
@@ -5798,6 +5819,15 @@ impl<'a> Fx<'_, 'a, '_> {
                 if has(&el, K::OPEN_KW) {
                     continue;
                 }
+                // `-G` wins over the generic map.
+                let full = format!("{path}/{formal}");
+                if i == 0
+                    && [&full, &formal]
+                        .into_iter()
+                        .any(|k| self.cx.forced.contains(k))
+                {
+                    continue;
+                }
                 let Some(actual) = el.children().last() else {
                     return self.err(&el, "association without an actual");
                 };
@@ -5827,7 +5857,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                 } else if i == 0 {
                     let want = if needs_ctx(&actual) {
-                        Some(self.formal_ty(&entity, ent, &formal, &maps[0])?)
+                        Some(self.formal_ty(&entity, ent, &formal, &maps[0], name)?)
                     } else {
                         None
                     };
@@ -5850,7 +5880,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         return self.err(&actual, &format!("the port `{formal}` is an output: it needs a signal, not an expression"));
                     }
                     let want = if needs_ctx(&actual) {
-                        Some(self.formal_ty(&entity, ent, &formal, &maps[0])?)
+                        Some(self.formal_ty(&entity, ent, &formal, &maps[0], name)?)
                     } else {
                         None
                     };
@@ -6070,7 +6100,7 @@ impl<'a> Fx<'_, 'a, '_> {
         let port = match maps[1].get(&*key) {
             Some(port) => port.clone(),
             None => {
-                let ty = self.formal_ty(entity, ent, &key, &maps[0])?;
+                let ty = self.formal_ty(entity, ent, &key, &maps[0], name)?;
                 if !ty.constrained() {
                     return self.unsupported(
                         el,
@@ -6138,7 +6168,9 @@ impl<'a> Fx<'_, 'a, '_> {
         ent: UnitId,
         key: &str,
         generics: &HashMap<String, Obj>,
+        instance: &str,
     ) -> R<Ty> {
+        let path = format!("{}/{instance}", self.cx.path);
         let file = self.cx.an.units()[ent as usize].file;
         let saved = self.cx.scope.clone();
         let ty = self.in_file(file, |fx| {
@@ -6155,8 +6187,17 @@ impl<'a> Fx<'_, 'a, '_> {
                         .an
                         .decl(d)
                         .is_some_and(|x| matches!(x.kind, DeclKind::Generic { .. }));
+                    let given = generic.then(|| fx.cx.given_at(&path, &name)).flatten();
                     if let Some(obj) = generics.get(&*name) {
                         fx.cx.scope.insert(d, obj.clone());
+                    } else if let (Some(text), Some(ind)) =
+                        (given, child(&decl, K::SUBTYPE_INDICATION))
+                    {
+                        // As the instance will take it: the value that `-g` gives.
+                        let ty = fx.subtype(&ind)?;
+                        let value = fx.given(&ty, &text)?;
+                        let obj = fx.bind(&decl, &name, &ty, value, false)?;
+                        fx.cx.scope.insert(d, obj);
                     } else if let (true, Some(init), Some(ind)) = (
                         generic,
                         after(&decl, K::COLON_EQ),
@@ -7010,6 +7051,8 @@ pub fn build(
         texts: HashMap::new(),
         apart: vec![],
         given: HashMap::new(),
+        given_used: HashSet::new(),
+        forced: HashSet::new(),
         depths: HashMap::new(),
         vl: vl::State::default(),
         vars: HashSet::new(),
@@ -7029,7 +7072,7 @@ pub fn build(
         let mut params = HashMap::new();
         for (key, value) in generics {
             params.insert(
-                key.clone(),
+                key.trim_start_matches('!').to_string(),
                 value.parse().map_err(|_| {
                     format!("parameter {key}={value}: only integer values are supported yet")
                 })?,
@@ -7047,8 +7090,12 @@ pub fn build(
         .find_entity(&name)
         .ok_or_else(|| format!("no entity `{name}` in the compiled libraries"))?;
     let arch = cx.find_arch(ent, arch.as_deref())?;
+    // `-G` comes with a `!` before the name.
     cx.given = (generics.iter())
-        .map(|(key, value)| (identifier_key(key), value.clone()))
+        .map(|(key, value)| (identifier_key(key.trim_start_matches('!')), value.clone()))
+        .collect();
+    cx.forced = (generics.iter())
+        .filter_map(|(key, _)| Some(identifier_key(key.strip_prefix('!')?)))
         .collect();
     instance(
         &mut cx,
@@ -7059,11 +7106,20 @@ pub fn build(
         HashMap::new(),
         HashMap::new(),
     )?;
+    if let Some(name) = cx.given.keys().find(|k| !cx.given_used.contains(*k)) {
+        return Err(format!(
+            "no generic `{name}` in the design takes the value given with -g"
+        ));
+    }
     finish(cx)
 }
 
 /// Links the compiled code to the processes it belongs to.
 fn finish(mut cx: Cx) -> R<Design> {
+    // An assertion of severity failure in what elaboration computes: nothing is loaded.
+    if cx.k.finished {
+        return Err("Error loading design".into());
+    }
     cx.module
         .finalize_definitions()
         .map_err(|e| e.to_string())?;

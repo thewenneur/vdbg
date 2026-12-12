@@ -77,9 +77,13 @@ pub struct Run {
     /// Commands, or a file of commands, to run once the design is loaded
     #[arg(long = "do", value_name = "COMMANDS|FILE")]
     pub scripts: Vec<String>,
-    /// Give a value to a generic or a parameter of the top: `-gWIDTH=8`
-    #[arg(short = 'g', short_alias = 'G', value_name = "NAME=VALUE")]
+    /// Give a value to every generic of that name that no generic map sets, or to the one
+    /// of an instance: `-gWIDTH=8`, `-g/tb/dut/WIDTH=8`
+    #[arg(short = 'g', value_name = "NAME=VALUE")]
     pub generics: Vec<String>,
+    /// The same, and it also replaces the value that a generic map gives: `-GWIDTH=8`
+    #[arg(short = 'G', value_name = "NAME=VALUE")]
+    pub forced: Vec<String>,
     #[arg(long = "plusarg", hide = true)]
     pub plusargs: Vec<String>,
     /// The top: an entity or a module, as `tb` or `lib.tb`
@@ -155,9 +159,13 @@ pub struct Vsim {
     /// Commands, or a file of commands, to run at start-up; may be given several times
     #[arg(long = "do", value_name = "COMMANDS|FILE")]
     pub scripts: Vec<String>,
-    /// Give a value to a generic or a parameter of the top: `-gWIDTH=8`
-    #[arg(short = 'g', short_alias = 'G', value_name = "NAME=VALUE")]
+    /// Give a value to every generic of that name that no generic map sets, or to the one
+    /// of an instance: `-gWIDTH=8`, `-g/tb/dut/WIDTH=8`
+    #[arg(short = 'g', value_name = "NAME=VALUE")]
     pub generics: Vec<String>,
+    /// The same, and it also replaces the value that a generic map gives: `-GWIDTH=8`
+    #[arg(short = 'G', value_name = "NAME=VALUE")]
+    pub forced: Vec<String>,
     /// Compile the design so that breakpoints and `step` work (about 15% slower)
     #[arg(long)]
     pub debug: bool,
@@ -214,10 +222,21 @@ pub struct Clean {}
 
 /// `NAME=VALUE`, as `-g` takes it.
 pub fn generic(text: &str) -> Result<(String, String), String> {
-    let (name, value) = text
-        .split_once('=')
-        .ok_or_else(|| format!("malformed generic `-g{text}`: expected -g<name>=<value>"))?;
+    let (name, value) = text.split_once('=').ok_or_else(|| {
+        format!(
+            "malformed generic `{}`: expected <name>=<value>",
+            text.trim_start_matches('!')
+        )
+    })?;
     Ok((name.to_string(), value.to_string()))
+}
+
+/// What `-g` and `-G` give; a name from `-G` comes with a `!` before it.
+pub fn generics(plain: &[String], forced: &[String]) -> Result<Vec<(String, String)>, String> {
+    let forced = forced.iter().map(|g| format!("!{g}"));
+    (plain.iter().cloned().chain(forced))
+        .map(|g| generic(&g))
+        .collect()
 }
 
 /// The arguments of the command `name`, written as for ModelSim. `Ok(None)`: help was
@@ -361,7 +380,10 @@ mod tests {
         .unwrap();
         assert!(v.console && v.voptargs == ["+acc"]);
         assert_eq!(v.scripts, ["a.do"]);
-        assert_eq!(v.generics, ["W=8", "DEPTH=4"]);
+        assert_eq!(
+            (v.generics, v.forced),
+            (vec!["W=8".into()], vec!["DEPTH=4".to_string()])
+        );
         assert_eq!(v.plusargs, ["seed=3"]);
         assert_eq!(v.top.as_deref(), Some("work.tb"));
         let v: Vlog = parse(

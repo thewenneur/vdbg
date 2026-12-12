@@ -357,6 +357,24 @@ fn protected() {
     transcript("protected", 0);
 }
 
+/// A unit compiled again from another file replaces the first one.
+#[test]
+fn recompile() {
+    transcript("recompile", 0);
+}
+
+/// `-g` and `-G` on generics below the top.
+#[test]
+fn given() {
+    transcript("given", 0);
+}
+
+/// A failure during elaboration stops the load.
+#[test]
+fn failure_load() {
+    transcript("failure_load", 1);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

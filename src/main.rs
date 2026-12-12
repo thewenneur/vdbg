@@ -360,22 +360,72 @@ fn library_files(extra: &[(String, Standard, PathBuf)]) -> Vec<(String, Standard
     files
 }
 
+/// The design units of a file, last first: what each declares (`entity x`, `architecture a of
+/// x`, `package body p`) and where its text is.
+fn design_units(text: &str, std: Standard) -> Vec<(String, std::ops::Range<usize>)> {
+    use vfl_syntax::SyntaxKind as K;
+    let mut units = vec![];
+    for unit in parse(text, std).syntax().children() {
+        let head = unit.children().find(|c| c.kind() != K::CONTEXT_CLAUSE);
+        let words: Vec<String> = head
+            .iter()
+            .flat_map(|h| h.descendants_with_tokens())
+            .filter_map(|e| e.into_token())
+            .filter(|t| !t.kind().is_trivia())
+            .take_while(|t| t.kind() != K::IS_KW)
+            .map(|t| t.text().to_ascii_lowercase())
+            .collect();
+        if unit.kind() == K::DESIGN_UNIT && !words.is_empty() {
+            units.push((words.join(" "), unit.text_range().into()));
+        }
+    }
+    units.reverse();
+    units
+}
+
 fn analyze(
     files: &[(String, Standard, PathBuf)],
     report: impl Fn(&Path) -> bool,
 ) -> Result<(Analysis, usize), String> {
-    let (mut inputs, mut errors): (Vec<FileInput>, _) = (vec![], 0);
+    let mut read: Vec<(Vec<String>, Standard, &PathBuf, String)> = vec![];
     for (lib, std, path) in files {
         // A file compiled into several libraries is one input.
-        if let Some(seen) = inputs.iter_mut().find(|i| i.path == *path) {
-            seen.libraries.push(lib.clone());
+        if let Some(seen) = read.iter_mut().find(|i| i.2 == path) {
+            seen.0.push(lib.clone());
             continue;
         }
         let bytes =
             std::fs::read(path).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
         let text: String = String::from_utf8(bytes)
             .unwrap_or_else(|e| e.into_bytes().iter().map(|&b| b as char).collect());
-        let parsed = parse(&text, *std);
+        read.push((vec![lib.clone()], *std, path, text));
+    }
+    // A unit compiled again from another file replaces the first one: the last compilation
+    // wins, as in ModelSim. The old text is blanked, which keeps the lines of the file.
+    let units: Vec<Vec<(String, std::ops::Range<usize>)>> = read
+        .iter()
+        .map(|(_, std, _, text)| design_units(text, *std))
+        .collect();
+    for i in 0..read.len() {
+        for (key, range) in &units[i] {
+            let later = |lib: &String| {
+                (i + 1..read.len())
+                    .any(|j| read[j].0.contains(lib) && units[j].iter().any(|u| u.0 == *key))
+            };
+            if read[i].0.iter().all(later) {
+                let blank: String = read[i].3[range.clone()]
+                    .chars()
+                    .map(|c| if c == '\n' { '\n' } else { ' ' })
+                    .collect();
+                // The units come last first, so a change of length (a character of several
+                // bytes becomes one space) moves no range that is still to be used.
+                read[i].3.replace_range(range.clone(), &blank);
+            }
+        }
+    }
+    let (mut inputs, mut errors): (Vec<FileInput>, _) = (vec![], 0);
+    for (libraries, std, path, text) in read {
+        let parsed = parse(&text, std);
         if report(path) {
             let lines = vfl_syntax::LineIndex::new(&text);
             for e in parsed.errors() {
@@ -392,7 +442,7 @@ fn analyze(
             path: path.clone(),
             text: Arc::from(text.as_str()),
             green: parsed.green().clone(),
-            libraries: vec![lib.clone()],
+            libraries,
         });
     }
     let analysis = Analysis::new(inputs);
@@ -764,9 +814,8 @@ impl Session {
         // What gives breakpoints in Questa, and a name of our own.
         self.debug |=
             asked.debug || asked.novopt || asked.voptargs.iter().any(|o| o.contains("+acc"));
-        let generics = (asked.generics.iter().map(|g| cli::generic(g)))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("vsim: {e}"))?;
+        let generics =
+            cli::generics(&asked.generics, &asked.forced).map_err(|e| format!("vsim: {e}"))?;
         let (top, plusargs) = (asked.top, asked.plusargs);
         self.wlf = asked.wlf.or(self.wlf.take());
         if let Some(file) = asked.view {
@@ -1674,9 +1723,8 @@ fn run_project(args: &[String]) -> Result<u8, String> {
     };
     let read = |cmd: &String| std::fs::read_to_string(cmd).unwrap_or_else(|_| cmd.clone());
     let mut script: Vec<String> = asked.scripts.iter().map(read).collect();
-    let generics = (asked.generics.iter().map(|g| cli::generic(g)))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("run: {e}"))?;
+    let generics =
+        cli::generics(&asked.generics, &asked.forced).map_err(|e| format!("run: {e}"))?;
     let (top, plusargs) = (asked.top, asked.plusargs);
     if script.is_empty() {
         script.push("run -all; quit".into());

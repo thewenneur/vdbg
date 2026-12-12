@@ -1,0 +1,9 @@
+# vsim -c -do do <tests>/failure_load.do <tests>
+-- Compiling entity ftop
+-- Compiling architecture a
+# Loading ftop
+# ** Note: running 3
+#    Time: 0 ns  Iteration: 0  Process: /ftop/line__10 File: <tests>/failure_load.vhd(10)
+# ** Failure: W must be positive
+#    Time: 0 ns  Iteration: 0  Process: (elaboration) File: <tests>/failure_load.vhd(4)
+# ** Error: (vsim) Error loading design

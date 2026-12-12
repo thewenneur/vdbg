@@ -95,8 +95,10 @@ The changes go to a store on disk with an index in memory (`src/wave.rs`), of
 which the window reads what it shows and no more: on NEORV32 (10 142 signals,
 154 million changes in 2 ms) a view of the whole run or of a few clock cycles
 is read in a few milliseconds at most, and the waves follow a run while it is
-going on. Recording costs about half the speed of that run again (58 s against
-39 s without, where a VCD file of the same signals takes 78 s).
+going on. The simulation only appends each change to a chunk of memory; a
+thread of the store sorts the chunks into blocks. Recording costs about a
+tenth of that run (48 s against 43 s without, where a VCD file of the same
+signals took twice the time of the run).
 
 A first version: bits and literals as they are, vectors in hexadecimal; the
 store is for the session that wrote it, not a file to open later.

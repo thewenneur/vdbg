@@ -333,6 +333,12 @@ fn locals() {
     transcript("locals", 1);
 }
 
+/// Deferred constants, aliases, standard functions and attributes.
+#[test]
+fn attributes() {
+    transcript("attributes", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

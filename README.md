@@ -2,7 +2,7 @@
 
 A compiled VHDL and Verilog simulator and debugger in Rust, meant as an open-source
 replacement for ModelSim/Questa: the same commands for scripts and CI, and
-(later) a GUI for debugging.
+a window for debugging.
 
 vdbg parses and resolves names with [vfl](https://github.com/thewenneur/vhdl-fmt-lint),
 elaborates the design, compiles every process to native code with
@@ -43,6 +43,30 @@ so existing scripts work unchanged.
 | `vdel -all [-lib <lib>]` | deletes a library |
 | `vdbg clean` | deletes every library: `work` and those mapped in `modelsim.ini` |
 | `vsim -c [-debug] [-do <commands or file>] [-g<name>=<value>] [+<plusarg>[=<value>]] [<top>]` | loads the top if one is named, runs the scripts, then reads commands from standard input; see "Scripts" |
+
+### The window
+
+`vsim` without `-c` opens a window, with the design ready for breakpoints:
+
+![The window of vdbg: signals, waveforms and the Tcl shell](docs/window.png)
+
+- **Tcl shell** tab: the transcript and a command line that takes every
+  command of "Scripts" below (`run 100 ns`, `examine`, `force`, `bp`, `do
+  file.do`...), with the up and down arrows for the commands typed before.
+  **Script** tab: an editor to write or open a script and run it.
+- **Objects**: the signals by scope, with their value at the cursor; double
+  click adds one to the waves, as `add wave <signal>` or `add wave *` does.
+- **Waves**: click sets the cursor, the wheel moves in time, Ctrl and the
+  wheel zooms. Right click on a name removes the signal.
+- **Run**, **Run all**, **Continue**, **Step**, and **Break**, which stops a
+  run that is going on.
+
+A first version: no source view yet (breakpoints are set with `bp`), values in
+hexadecimal only, enumerations shown by position, and every signal is recorded
+through a VCD file read whole, which limits it to small and medium runs.
+Checked on Linux under X11 with a software renderer; not on Windows, macOS or
+Wayland. Without a display, `vsim` runs as with `-c`. `cargo build
+--no-default-features` builds the command line alone.
 
 ### Scripts
 
@@ -272,7 +296,8 @@ nothing is silently ignored. The main gaps, in the order planned:
 4. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,
    `std_logic_arith`, fixed and floating point).
 5. The rest of Verilog and SystemVerilog (see "Verilog").
-6. The GUI.
+6. The window: source view with breakpoints, radix, an indexed waveform
+   format for long runs.
 
 Known shortcuts are marked `shortcut:` in the code, each with the condition
 under which it must be replaced. The ones a user can meet:

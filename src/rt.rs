@@ -6,7 +6,8 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::io::Write;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, mpsc};
 
 pub const NONE: u32 = u32::MAX;
 pub const FS_PER_NS: u64 = 1_000_000;
@@ -188,6 +189,41 @@ enum TextFile {
     Write(std::fs::File),
 }
 
+/// What the session tells a window, when there is one.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub enum Note {
+    /// A line of the transcript.
+    Line(String),
+    /// `add wave <signal>`.
+    Wave(String),
+    /// A design was loaded: its waveform file.
+    Loaded(std::path::PathBuf),
+    /// The last command is done: the time of the simulation.
+    Idle(u64),
+}
+
+type Sink = Box<dyn Fn(Note) + Send>;
+
+/// Where notes go; without it, the transcript goes to the standard output.
+pub static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+
+/// The window asks the run to stop.
+pub static STOP: AtomicBool = AtomicBool::new(false);
+
+pub fn note(note: Note) {
+    match (&*SINK.lock().unwrap(), note) {
+        (Some(sink), note) => sink(note),
+        (None, Note::Line(line)) => println!("{line}"),
+        _ => {}
+    }
+}
+
+/// `println!` for the transcript.
+#[macro_export]
+macro_rules! out {
+    ($($arg:tt)*) => { $crate::rt::note($crate::rt::Note::Line(format!($($arg)*))) };
+}
+
 /// Why `run` gave the hand back.
 pub enum Stop {
     /// At a statement with a breakpoint or after a `step`, in the middle of a process: the
@@ -220,6 +256,9 @@ pub extern "C" fn rt_break(loc: i64) -> i64 {
     k.step = false;
     k.arm();
     k.transcript("");
+    if let Some(w) = &mut k.vcd {
+        let _ = w.flush();
+    }
     if let Some((stopped, go)) = &k.gate {
         let _ = stopped.send(Stop::Break(loc as u32));
         if go.recv().is_err() {
@@ -385,7 +424,8 @@ impl Kernel {
         for i in 0..self.nets.len() {
             self.dump(i, true);
         }
-        Ok(())
+        // A window reads the names right away.
+        self.vcd.as_mut().unwrap().flush()
     }
 
     /// Writes the probes of a net whose bytes changed; all of them with `all`.
@@ -534,7 +574,7 @@ impl Kernel {
                 self.force_step(force, step, self.cycle);
             }
             self.run_procs();
-            if std::mem::take(&mut self.hit) {
+            if std::mem::take(&mut self.hit) || STOP.load(Ordering::Relaxed) {
                 return true;
             }
         }
@@ -1037,10 +1077,10 @@ impl Kernel {
         // A line that `$write` left open ends here.
         let open = std::mem::take(&mut *self.line.borrow_mut());
         if !open.is_empty() {
-            println!("# {open}");
+            crate::out!("# {open}");
         }
         for line in text.lines() {
-            println!("# {line}");
+            crate::out!("# {line}");
         }
     }
 
@@ -2221,7 +2261,7 @@ pub extern "C" fn rt_vl_print(newline: i64) -> i64 {
     }
     let (lines, open) = text.rsplit_once('\n').unwrap_or(("", &text));
     if text.contains('\n') {
-        lines.split('\n').for_each(|line| println!("# {line}"));
+        lines.split('\n').for_each(|line| crate::out!("# {line}"));
     }
     *k.line.borrow_mut() = open.to_string();
     0

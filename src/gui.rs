@@ -159,7 +159,12 @@ enum Tab {
     Script,
     Source,
     List,
+    Fsm,
 }
+
+/// What the FSM tab shows of an enumeration signal: for which signal and time it was
+/// made, then each time the signal took a value, in order.
+type Visits = ((usize, u64), Vec<(u64, u8)>);
 
 /// What the List tab shows: for what it was made, then a line for each time one of the
 /// signals changes, with the values of all of them.
@@ -204,6 +209,7 @@ struct App {
     list_from: u64,
     list_lines: usize,
     listing: Option<Listing>,
+    visits: Option<Visits>,
     /// The vectors whose bits have rows of their own under them.
     expanded: HashSet<usize>,
     /// The row that is being dragged to another place.
@@ -1013,16 +1019,161 @@ impl App {
         }
     }
 
+    /// The FSM tab: the states that an enumeration signal took in the run and the steps
+    /// between them, as the run showed them; the state at the cursor is lit. It is the
+    /// selected signal when that is an enumeration, the first one of the wave view if not.
+    fn fsm(&mut self, ui: &mut egui::Ui) {
+        let Some(store) = self.store.clone() else {
+            ui.label("No design yet.");
+            return;
+        };
+        let is_enum = |v: &usize| *v < DIVIDER && matches!(store.sigs[*v].kind, Kind::Enum(_));
+        let sig = (self.selected.filter(|v| is_enum(v))).or(self
+            .rows
+            .iter()
+            .copied()
+            .find(|v| is_enum(v)));
+        let Some(sig) = sig else {
+            ui.label(
+                "Add a signal of an enumeration type to the waves: a state of a state machine.",
+            );
+            return;
+        };
+        let Kind::Enum(of) = store.sigs[sig].kind else {
+            return;
+        };
+        let literals = &store.enums[of as usize];
+        let key = (sig, self.now);
+        if self
+            .visits
+            .as_ref()
+            .is_none_or(|(made_for, _)| *made_for != key)
+        {
+            // shortcut: every change of the signal is read at once; read it in parts on a
+            // thread when a state signal with millions of changes makes the tab slow.
+            let segs = store.window(sig, 0, self.now, 1);
+            let state = |seg: &Seg| Some((seg.time, *seg.value.as_ref()?.first()?));
+            let mut visits: Vec<(u64, u8)> = segs.iter().filter_map(state).collect();
+            visits.dedup_by_key(|(_, state)| *state);
+            self.visits = Some((key, visits));
+        }
+        let Some((_, visits)) = &self.visits else {
+            return;
+        };
+        let mut steps: HashMap<(u8, u8), usize> = HashMap::new();
+        for pair in visits.windows(2) {
+            *steps.entry((pair[0].1, pair[1].1)).or_default() += 1;
+        }
+        let now = visits.partition_point(|(time, _)| *time <= self.cursor);
+        let current = now.checked_sub(1).map(|i| visits[i].1);
+        ui.horizontal(|ui| {
+            ui.strong(&store.sigs[sig].name);
+            ui.label(format!(
+                "{} states, {} of them reached, {} steps. A click on a state moves the cursor to \
+                 the next time it is entered.",
+                literals.len(),
+                literals
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| visits.iter().any(|v| v.1 as usize == *i))
+                    .count(),
+                visits.len().saturating_sub(1),
+            ));
+        });
+        let (area, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::hover());
+        let rect = area.rect;
+        let (center, radius) = (
+            rect.center(),
+            (rect.height().min(rect.width()) / 2.0 - 30.0).max(20.0),
+        );
+        // The states on an ellipse, the first one at the top.
+        let place = |state: u8| {
+            let angle = state as f32 / literals.len().max(1) as f32 * std::f32::consts::TAU;
+            let wide = (rect.width() / 2.0 - 80.0).max(radius);
+            center + egui::vec2(angle.sin() * wide, -angle.cos() * radius)
+        };
+        let grey = egui::Color32::from_gray(150);
+        for (&(from, to), count) in &steps {
+            let (a, b) = (place(from), place(to));
+            // Bent a little to the side, so that a step and the step back do not overlap.
+            let side = (b - a).normalized().rot90() * 14.0;
+            let middle = a + (b - a) / 2.0 + side;
+            let bent = egui::epaint::QuadraticBezierShape::from_points_stroke(
+                [a, middle + side, b],
+                false,
+                egui::Color32::TRANSPARENT,
+                (1.0, grey),
+            );
+            painter.add(bent);
+            let tip = a + (b - a) * 0.62 + side * 0.9;
+            painter.arrow(
+                tip - (b - a).normalized() * 18.0,
+                (b - a).normalized() * 18.0,
+                (2.0, grey),
+            );
+            let font = egui::FontId::proportional(10.0);
+            painter.text(
+                middle + side * 0.4,
+                egui::Align2::CENTER_CENTER,
+                count,
+                font,
+                grey,
+            );
+        }
+        let mut go = None;
+        for (i, literal) in literals.iter().enumerate() {
+            let state = i as u8;
+            let reached = visits.iter().any(|v| v.1 == state);
+            let hue = (i as f32 * 0.381966) % 1.0;
+            let fill = match (current == Some(state), reached) {
+                (true, _) => egui::ecolor::Hsva::new(hue, 0.8, 0.75, 1.0).into(),
+                (false, true) => egui::ecolor::Hsva::new(hue, 0.65, 0.35, 1.0).into(),
+                (false, false) => egui::Color32::from_gray(50),
+            };
+            let font = egui::FontId::proportional(13.0);
+            let text = painter.layout_no_wrap(literal.clone(), font, egui::Color32::WHITE);
+            let node =
+                egui::Rect::from_center_size(place(state), text.size() + egui::vec2(18.0, 10.0));
+            painter.rect_filled(node, 8.0, fill);
+            if current == Some(state) {
+                let line = egui::Stroke::new(2.0, egui::Color32::WHITE);
+                painter.rect_stroke(node, 8.0, line, egui::StrokeKind::Outside);
+            }
+            painter.galley(
+                node.center() - text.size() / 2.0,
+                text,
+                egui::Color32::WHITE,
+            );
+            let click = ui.interact(node, ui.scope_id().with(("state", i)), egui::Sense::click());
+            if click.clicked() {
+                // The next time it is entered, from the start again after the last one.
+                let later = visits[now..].iter().chain(&visits[..now]);
+                go = later.into_iter().find(|v| v.1 == state).map(|v| v.0);
+            }
+        }
+        if let Some(time) = go {
+            self.cursor = time;
+            let width = self.traces.unwrap_or(600.0) as f64 * self.scale;
+            if (time as f64) < self.start || time as f64 > self.start + width {
+                self.start = (time as f64 - width / 2.0).max(0.0);
+            }
+        }
+    }
+
     fn shell(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Shell, "Tcl shell");
             ui.selectable_value(&mut self.tab, Tab::Script, "Script");
             ui.selectable_value(&mut self.tab, Tab::Source, "Source");
             ui.selectable_value(&mut self.tab, Tab::List, "List");
+            ui.selectable_value(&mut self.tab, Tab::Fsm, "FSM");
         });
         ui.separator();
         if self.tab == Tab::List {
             return self.list(ui);
+        }
+        if self.tab == Tab::Fsm {
+            return self.fsm(ui);
         }
         if self.tab == Tab::Source {
             return self.source_view(ui);
@@ -1674,6 +1825,7 @@ pub fn run(
             list_from: 0,
             list_lines: 200,
             listing: None,
+            visits: None,
             expanded: HashSet::new(),
             drag: None,
             wanted: vec![],

@@ -921,10 +921,12 @@ impl tcl::Host for Session {
                 // the like hold for the signals after them; other options are skipped,
                 // with their value.
                 let (mut radix, mut words) = ("", signals.iter());
+                // The signals after `-group <name>` go into that group.
+                let mut place = String::new();
                 while let Some(&word) = words.next() {
                     match word.trim_start_matches('-') {
                         _ if !word.starts_with('-') && radix.is_empty() => {
-                            rt::note(rt::Note::Wave(word.to_string()))
+                            rt::note(rt::Note::Wave(format!("{place}{word}")))
                         }
                         _ if !word.starts_with('-') => {
                             let radix = if radix.starts_with("hex") {
@@ -932,16 +934,17 @@ impl tcl::Host for Session {
                             } else {
                                 radix
                             };
-                            rt::note(rt::Note::Wave(format!("-radix {radix} {word}")))
+                            rt::note(rt::Note::Wave(format!("{place}-radix {radix} {word}")))
                         }
                         "radix" => radix = words.next().copied().unwrap_or(""),
                         "hex" | "hexadecimal" | "binary" | "octal" | "decimal" | "unsigned"
                         | "symbolic" => radix = &word[1..],
-                        // shortcut: a group is a divider with its name, it does not fold;
-                        // make it a folding row when someone needs that.
                         "divider" | "group" => {
                             let title = words.next().copied().unwrap_or("");
-                            rt::note(rt::Note::Wave(format!("-divider {title}")))
+                            rt::note(rt::Note::Wave(format!("-divider {title}")));
+                            if word == "-group" {
+                                place = format!("-in {{{title}}} ");
+                            }
                         }
                         "color" | "label" | "height" | "format" | "position" | "itemcolor"
                         | "expand" => _ = words.next(),

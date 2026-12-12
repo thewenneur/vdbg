@@ -86,7 +86,12 @@ written for ModelSim still runs.
   again, and come back in the next session: they are kept per top in
   `.vdbg/<top>.wave.do`, a script of `add wave` commands, with their radix.
   `add wave -divider <title>` puts a title between signals, as **Divider
-  above** in the menu of a name does; `-group <name>` gives such a title too.
+  above** in the menu of a name does; its menu renames it. `-group <name>`
+  gives such a title too, and its signals go under it. A click on a title
+  folds its signals away. Dragging a name or a title moves the row. A double
+  click on a vector shows a row for each of its bits. The menu of a name
+  copies its value or its path, and **Radix** in the toolbar sets the radix
+  of the selected signal, or of all those without one when none is selected.
   A `wave.do` saved by ModelSim loads with `do`: its `WaveRestoreZoom` and
   `WaveRestoreCursors` set the view and the cursor. `wave zoom full | in |
   out | range <from> <to>`, `wave cursor time -time <t>`, `delete wave

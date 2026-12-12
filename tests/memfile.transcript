@@ -1,0 +1,16 @@
+# vsim -c -do do <tests>/memfile.do <tests>
+-- Compiling entity loc
+-- Compiling architecture a
+-- Compiling module locals_v
+# Loading loc
+# 11 11 00 DE EF CA 0D
+# ** Note: 36
+#    Time: 2 ns  Iteration: 0  Process: /loc/main File: <tests>/locals.vhd(39)
+# 11 A5 DE 0D 3C
+# 11 00 FF FF 00
+# 11 DE 0D 00
+# Loading locals_v
+# 12
+# ** Warning: mem load: 1 words of v.hex are outside 1 to 3 of /locals_v/up; ignored.
+# {13 12 11 10} {0011 0012 0013}
+# ** Error: mem load: nothing.hex: No such file or directory (os error 2)

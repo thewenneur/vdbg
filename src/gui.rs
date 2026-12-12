@@ -210,6 +210,7 @@ struct App {
     memories: Vec<String>,
     chosen: Option<String>,
     mem_from: String,
+    mem_file: String,
     mem_radix: &'static str,
     /// The elements read, each with its index.
     cells: Vec<[String; 2]>,
@@ -1626,6 +1627,47 @@ impl App {
             self.mem_stale |=
                 before != (self.chosen.clone(), self.mem_from.clone(), self.mem_radix);
         });
+        // A file fills the memory or keeps it: `mem load` and `mem save`, shown in the shell.
+        let mut command = None;
+        ui.horizontal(|ui| {
+            ui.label("File");
+            let file = egui::TextEdit::singleline(&mut self.mem_file);
+            ui.add(file.hint_text("rom.hex, rom.mif...").desired_width(260.0));
+            let named = !self.mem_file.trim().is_empty() && !self.busy;
+            let (file, memory) = (self.mem_file.trim(), self.chosen.as_deref().unwrap_or(""));
+            let load = ui.add_enabled(named, egui::Button::new("Load"));
+            if load
+                .on_hover_text("Hex or binary words, Intel HEX or MIF: told apart by the content")
+                .clicked()
+            {
+                command = Some(format!("mem load -infile {{{file}}} {{{memory}}}"));
+            }
+            // Saved in the format that the name of the file asks for.
+            let format = match file
+                .rsplit('.')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "mif" => "mif",
+                "hex" | "ihex" | "ihx" => "intelhex",
+                "bin" => "bin",
+                _ => "mti",
+            };
+            let save = ui.add_enabled(named, egui::Button::new("Save"));
+            if save
+                .on_hover_text(format!("Written as {format}, by the end of the name"))
+                .clicked()
+            {
+                command = Some(format!(
+                    "mem save -outfile {{{file}}} -format {format} {{{memory}}}"
+                ));
+            }
+        });
+        if let Some(command) = command {
+            self.send(&command);
+        }
         if let (true, false, Some(name)) = (self.mem_stale, self.busy, &self.chosen) {
             // An index that is not a number yet: from the first element.
             let from = self.mem_from.trim().parse::<i64>().ok();
@@ -2550,6 +2592,7 @@ pub fn run(
             memories: vec![],
             chosen: None,
             mem_from: String::new(),
+            mem_file: String::new(),
             mem_radix: "hex",
             cells: vec![],
             mem_stale: false,

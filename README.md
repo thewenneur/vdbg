@@ -85,6 +85,21 @@ written for ModelSim still runs.
   The signals of the wave view stay through `restart` and a design loaded
   again, and come back in the next session: they are kept per top in
   `.vdbg/<top>.wave.do`, a script of `add wave` commands, with their radix.
+  `add wave -divider <title>` puts a title between signals, as **Divider
+  above** in the menu of a name does; its menu renames it. `-group <name>`
+  gives such a title too, and its signals go under it. A click on a title
+  folds its signals away. Dragging a name or a title moves the row. A double
+  click on a vector shows a row for each of its bits. The menu of a name
+  copies its value or its path, and **Radix** in the toolbar sets the radix
+  of the selected signals, or of all those without one when none is selected.
+  Ctrl and a click selects one more signal, Shift and a click all those in
+  between, Ctrl+A all; Delete, the radix and **Remove** then hold for all of
+  them, and Ctrl+C copies their names and values at the cursor.
+  `vsim -wlf <file> <top>` saves the waveforms of every signal when the
+  design is left, and `dataset save sim <file>` at once; `vsim -view <file>`
+  opens them later in the window, without the design. The file is in a
+  format of vdbg's own, not ModelSim's WLF. A file that is cut short is
+  refused, and one that is damaged inside reads as far as it goes.
   A `wave.do` saved by ModelSim loads with `do`: its `WaveRestoreZoom` and
   `WaveRestoreCursors` set the view and the cursor. `wave zoom full | in |
   out | range <from> <to>`, `wave cursor time -time <t>`, `delete wave

@@ -7,7 +7,7 @@
 //! it shows and no more: the window stays as fast on a long run as on a short one, also
 //! while the run is going on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -191,6 +191,14 @@ struct App {
     jump: Option<usize>,
     /// The signals of the wave view, and those that `add wave` named before they were known.
     rows: Vec<usize>,
+    /// The titles of the dividers among the rows.
+    dividers: Vec<String>,
+    /// The dividers whose signals, down to the next divider, are folded away.
+    folded: HashSet<usize>,
+    /// The vectors whose bits have rows of their own under them.
+    expanded: HashSet<usize>,
+    /// The row that is being dragged to another place.
+    drag: Option<usize>,
     /// Each as after `add wave`: the signal, after `-radix <radix>` if it has one.
     wanted: Vec<String>,
     /// The radix of the signals that were given one.
@@ -222,6 +230,8 @@ struct App {
     range: Option<(f32, f32)>,
     /// The signal of the wave view that the keys work on.
     selected: Option<usize>,
+    /// All the selected signals: with Ctrl or Shift and a click, there are several.
+    selection: HashSet<usize>,
     now: u64,
     busy: bool,
     /// The width of the traces, once they were shown.
@@ -241,6 +251,8 @@ fn cell(ui: &mut egui::Ui, width: f32, widget: impl egui::Widget) -> egui::Respo
 }
 
 const ROW: f32 = 20.0;
+/// A row of the wave view from this number on is a divider: its place in `App::dividers`.
+const DIVIDER: usize = 1 << 40;
 const NAMES: f32 = 220.0;
 const VALUES: f32 = 110.0;
 
@@ -279,6 +291,10 @@ impl App {
                     (self.sources, self.source, self.breaks) = (sources, None, vec![]);
                     let shown = self.row_paths();
                     (self.rows, self.radix, self.selected) = (vec![], HashMap::new(), None);
+                    self.dividers.clear();
+                    self.folded.clear();
+                    self.selection.clear();
+                    self.expanded.clear();
                     (self.scopes, self.listed_for) = (scopes(&store), None);
                     let top = store.sigs.first();
                     let top = top.map_or("", |s| s.name.split('/').nth(1).unwrap_or(""));
@@ -298,6 +314,15 @@ impl App {
                         self.wanted.splice(0..0, shown);
                     }
                     self.store = Some(store);
+                    self.forget();
+                }
+                Note::Ended => {
+                    self.busy = false;
+                    // What was recorded until then stays to look at.
+                    if let Some(store) = &self.store {
+                        store.sync();
+                        self.now = store.now();
+                    }
                     self.forget();
                 }
                 Note::Idle(now) => {
@@ -328,10 +353,22 @@ impl App {
                 }
                 continue;
             }
-            let radix = entry
+            if let Some(title) = entry.strip_prefix("-divider ") {
+                let title = title.trim_matches(['{', '}']).to_string();
+                // A group is named once, however many `add wave -group` fill it.
+                if !self.dividers.contains(&title) {
+                    self.rows.push(DIVIDER + self.dividers.len());
+                    self.dividers.push(title);
+                }
+                continue;
+            }
+            // `-in {group}`: after the last signal of that group, not at the end.
+            let placed = entry.strip_prefix("-in {").and_then(|e| e.split_once("} "));
+            let (group, signal) = placed.map_or((None, &*entry), |(g, s)| (Some(g), s));
+            let radix = signal
                 .strip_prefix("-radix ")
                 .and_then(|e| e.split_once(' '));
-            let (radix, name) = radix.unwrap_or(("", &entry));
+            let (radix, name) = radix.unwrap_or(("", signal));
             let found = self.store.as_ref().map(|s| find(s, name));
             match found.unwrap_or_default() {
                 found if found.is_empty() && self.store.is_none() && self.busy => {
@@ -344,7 +381,16 @@ impl App {
                 found => {
                     for v in found {
                         if !self.rows.contains(&v) {
-                            self.rows.push(v);
+                            let title = group.and_then(|g| {
+                                let row =
+                                    |r: &usize| *r >= DIVIDER && self.dividers[r - DIVIDER] == g;
+                                self.rows.iter().position(row)
+                            });
+                            let end = title.map_or(self.rows.len(), |title| {
+                                let rest = self.rows[title + 1..].iter();
+                                title + 1 + rest.take_while(|r| **r < DIVIDER).count()
+                            });
+                            self.rows.insert(end, v);
                         }
                         if !radix.is_empty() {
                             self.radix.insert(v, radix.to_string());
@@ -406,6 +452,7 @@ impl App {
         let sigs = self.store.iter().flat_map(|s| &s.sigs);
         let sigs: Vec<&crate::wave::Sig> = sigs.collect();
         let entry = |v: &usize| match self.radix.get(v) {
+            _ if *v >= DIVIDER => format!("-divider {{{}}}", self.dividers[v - DIVIDER]),
             Some(radix) => format!("-radix {radix} {}", sigs[*v].name),
             None => sigs[*v].name.clone(),
         };
@@ -597,6 +644,26 @@ impl App {
             {
                 self.edge(true);
             }
+            // The radix of the selected signal, of all those without one when none is.
+            let chosen = self.selected.and_then(|v| self.radix.get(&v));
+            let chosen = chosen.or(self.all.as_ref()).cloned();
+            let mut picked = None;
+            egui::ComboBox::from_id_salt("radix")
+                .selected_text(format!("Radix: {}", chosen.as_deref().unwrap_or("default")))
+                .show_ui(ui, |ui| {
+                    let radixes = ["hex", "binary", "octal", "decimal", "unsigned", "symbolic"];
+                    for radix in radixes {
+                        let is = chosen.as_deref() == Some(radix);
+                        if ui.selectable_label(is, radix).clicked() {
+                            picked = Some(radix.to_string());
+                        }
+                    }
+                });
+            match picked {
+                Some(radix) if self.selection.is_empty() => self.all = Some(radix),
+                Some(radix) => self.set_radix(None, Some(&radix)),
+                None => {}
+            }
             ui.separator();
             ui.label(format!("Now: {}", time_text(self.now)));
             ui.label(format!("Cursor: {}", time_text(self.cursor)))
@@ -641,7 +708,8 @@ impl App {
     /// Moves the cursor to the next or the last change of the selected signal, the first
     /// of the wave view when none is, and brings it into view.
     fn edge(&mut self, after: bool) {
-        let sig = self.selected.or(self.rows.first().copied());
+        let first = self.rows.iter().find(|v| **v < DIVIDER);
+        let sig = self.selected.or(first.copied());
         let (Some(store), Some(sig)) = (&self.store, sig) else {
             return;
         };
@@ -673,11 +741,57 @@ impl App {
         if pressed(egui::Key::F) {
             self.fit(ctx);
         }
-        let selected = self.selected.filter(|_| pressed(egui::Key::Delete));
-        if let Some(row) = selected.and_then(|v| self.rows.iter().position(|r| *r == v)) {
-            self.radix.remove(&self.rows.remove(row));
-            self.selected = None;
+        if pressed(egui::Key::Delete) {
+            self.remove(None);
         }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
+            self.selection = self.rows.iter().copied().filter(|v| *v < DIVIDER).collect();
+        }
+        // Ctrl+C: the selected signals, each with its value at the cursor.
+        if ctx.input(|i| i.events.contains(&egui::Event::Copy)) && !self.selection.is_empty() {
+            let mut lines = vec![];
+            for v in self.rows.clone() {
+                if self.selection.contains(&v) {
+                    let radix = self.radix.get(&v).or(self.all.as_ref()).cloned();
+                    let value = self.value(v, radix.as_deref());
+                    let name = self.store.as_ref().map(|s| s.sigs[v].name.clone());
+                    lines.push(format!("{} {value}", name.unwrap_or_default()));
+                }
+            }
+            ctx.copy_text(lines.join("\n"));
+        }
+    }
+
+    /// The signals that a command on one of them is for: all the selected ones when it is
+    /// one of them, or when none is given.
+    fn targets(&self, of: Option<usize>) -> Vec<usize> {
+        match of {
+            Some(v) if !self.selection.contains(&v) => vec![v],
+            _ => self.selection.iter().copied().collect(),
+        }
+    }
+
+    fn set_radix(&mut self, of: Option<usize>, radix: Option<&str>) {
+        for v in self.targets(of) {
+            match radix {
+                Some(radix) => self.radix.insert(v, radix.to_string()),
+                None => self.radix.remove(&v),
+            };
+        }
+    }
+
+    /// Removes rows from the wave view: a divider, or signals as `targets` has them.
+    fn remove(&mut self, of: Option<usize>) {
+        let gone = match of {
+            Some(divider) if divider >= DIVIDER => vec![divider],
+            of => self.targets(of),
+        };
+        self.rows.retain(|row| !gone.contains(row));
+        for v in gone {
+            self.radix.remove(&v);
+            self.selection.remove(&v);
+        }
+        self.selected = self.selected.filter(|v| self.selection.contains(v));
     }
 
     /// Selects the scope of a signal in the design tree, which opens down to it.
@@ -927,7 +1041,9 @@ impl App {
     }
 
     fn wave_view(&mut self, ui: &mut egui::Ui) {
-        let (mut remove, mut moved, mut locate) = (None, None, None);
+        let (mut remove, mut moved, mut locate, mut divide) = (None, None, None, None);
+        let mut drop = None;
+        let line = (2.0, egui::Color32::from_rgb(240, 200, 60));
         ui.horizontal(|ui| {
             cell(ui, NAMES, egui::Label::new("Signal"));
             cell(ui, VALUES, egui::Label::new("Value"));
@@ -964,22 +1080,112 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
+                let mut hidden = false;
+                // Where a row that is dragged would land: before the row under the pointer.
+                let pointer = ui.input(|i| i.pointer.interact_pos());
+                let pointer = pointer.filter(|_| self.drag.is_some());
+                let under =
+                    |rect: egui::Rect| pointer.is_some_and(|p| rect.y_range().contains(p.y));
                 for (n, &v) in self.rows.clone().iter().enumerate() {
                     let Some(store) = self.store.clone() else {
                         break;
                     };
-                    ui.horizontal(|ui| {
+                    if v < DIVIDER && hidden {
+                        continue;
+                    }
+                    if v >= DIVIDER {
+                        hidden = self.folded.contains(&v);
+                        let sign = if hidden { '+' } else { '-' };
+                        let title = format!("{sign} {}", self.dividers[v - DIVIDER]);
+                        let title = egui::RichText::new(title).strong();
+                        let title = ui.horizontal(|ui| {
+                            let sense = egui::Sense::click_and_drag();
+                            let title = ui.add(egui::Label::new(title).sense(sense));
+                            ui.add(egui::Separator::default().horizontal());
+                            title
+                        });
+                        if under(title.response.rect) {
+                            drop = Some(n);
+                            ui.painter().hline(
+                                title.response.rect.x_range(),
+                                title.response.rect.top(),
+                                line,
+                            );
+                        }
+                        let title = title
+                            .inner
+                            .on_hover_text("Click folds or shows its signals; drag moves it");
+                        if title.drag_started() {
+                            self.drag = Some(n);
+                        }
+                        if title.clicked() && !self.folded.remove(&v) {
+                            self.folded.insert(v);
+                        }
+                        title.context_menu(|ui| {
+                            ui.text_edit_singleline(&mut self.dividers[v - DIVIDER]);
+                            if ui.button("Move up").clicked() && n > 0 {
+                                moved = Some((n, n - 1));
+                            }
+                            if ui.button("Move down").clicked() && n + 1 < self.rows.len() {
+                                moved = Some((n, n + 1));
+                            }
+                            if ui.button("Remove").clicked() {
+                                remove = Some(v);
+                            }
+                        });
+                        continue;
+                    }
+                    let sig = &store.sigs[v];
+                    // shortcut: no rows for the bits of memories; a list that scrolls on its
+                    // own when someone needs them.
+                    let vector = sig.kind == Kind::Logic && (2..=256).contains(&sig.len);
+                    let bits = if vector && self.expanded.contains(&v) {
+                        sig.len
+                    } else {
+                        0
+                    };
+                    let row = ui.horizontal(|ui| {
                         let path = &store.sigs[v].name;
-                        let mut text = egui::RichText::new(path);
-                        if self.selected == Some(v) {
+                        let sign = match (vector, bits) {
+                            (false, _) => "",
+                            (true, 0) => "+ ",
+                            (true, _) => "- ",
+                        };
+                        let mut text = egui::RichText::new(format!("{sign}{path}"));
+                        if self.selection.contains(&v) {
                             text = text.background_color(ui.visuals().selection.bg_fill);
                         }
                         let name = egui::Label::new(text)
                             .truncate()
-                            .sense(egui::Sense::click());
+                            .sense(egui::Sense::click_and_drag());
                         let name = cell(ui, NAMES, name).on_hover_text(path);
                         if name.clicked() {
-                            self.selected = Some(v);
+                            let (more, range) =
+                                ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+                            let from = self.selected.filter(|_| range);
+                            let from = from.and_then(|s| self.rows.iter().position(|r| *r == s));
+                            match from {
+                                // Shift: all the signals from the last one clicked to this one.
+                                Some(from) => {
+                                    let between = &self.rows[from.min(n)..=from.max(n)];
+                                    self.selection
+                                        .extend(between.iter().filter(|v| **v < DIVIDER));
+                                }
+                                None if more && self.selection.contains(&v) => {
+                                    self.selection.remove(&v);
+                                }
+                                None if more => _ = self.selection.insert(v),
+                                None => self.selection = [v].into(),
+                            }
+                            if from.is_none() {
+                                self.selected = Some(v).filter(|v| self.selection.contains(v));
+                            }
+                        }
+                        if name.drag_started() {
+                            self.drag = Some(n);
+                        }
+                        if name.double_clicked() && vector && !self.expanded.remove(&v) {
+                            self.expanded.insert(v);
                         }
                         name.context_menu(|ui| {
                             ui.menu_button("Radix", |ui| {
@@ -988,11 +1194,11 @@ impl App {
                                 for radix in radixes {
                                     let chosen = self.radix.get(&v).is_some_and(|r| r == radix);
                                     if ui.radio(chosen, radix).clicked() {
-                                        self.radix.insert(v, radix.to_string());
+                                        self.set_radix(Some(v), Some(radix));
                                     }
                                 }
                                 if ui.button("Default").clicked() {
-                                    self.radix.remove(&v);
+                                    self.set_radix(Some(v), None);
                                 }
                             });
                             if ui.button("Move up").clicked() && n > 0 {
@@ -1001,11 +1207,24 @@ impl App {
                             if ui.button("Move down").clicked() && n + 1 < self.rows.len() {
                                 moved = Some((n, n + 1));
                             }
+                            if vector && ui.button("Show or hide its bits").clicked() {
+                                let _ = !self.expanded.remove(&v) && self.expanded.insert(v);
+                            }
+                            if ui.button("Copy value").clicked() {
+                                let radix = self.radix.get(&v).or(self.all.as_ref()).cloned();
+                                ui.ctx().copy_text(self.value(v, radix.as_deref()));
+                            }
+                            if ui.button("Copy path").clicked() {
+                                ui.ctx().copy_text(path.clone());
+                            }
+                            if ui.button("Divider above").clicked() {
+                                divide = Some(n);
+                            }
                             if ui.button("Show in Design").clicked() {
                                 locate = Some(v);
                             }
                             if ui.button("Remove").clicked() {
-                                remove = Some(n);
+                                remove = Some(v);
                             }
                         });
                         let radix = self.radix.get(&v).or(self.all.as_ref()).cloned();
@@ -1015,7 +1234,7 @@ impl App {
                         let (trace, painter) =
                             ui.allocate_painter(size, egui::Sense::click_and_drag());
                         if ui.is_rect_visible(trace.rect) {
-                            self.trace(&painter, trace.rect, &store, v);
+                            self.trace(&painter, trace.rect, &store, v, None);
                         }
                         self.pointer(ui, &trace);
                         if let Some(at) = trace.hover_pos() {
@@ -1028,13 +1247,51 @@ impl App {
                             trace.on_hover_text_at_pointer(format!("{value}\n{}", time_text(time)));
                         }
                     });
+                    if under(row.response.rect) {
+                        drop = Some(n);
+                        ui.painter().hline(
+                            row.response.rect.x_range(),
+                            row.response.rect.top(),
+                            line,
+                        );
+                    }
+                    // shortcut: bits are numbered as of `(n-1 downto 0)`, since the store
+                    // has no bounds; take them from the probe once the kernel gives them.
+                    let values = self.value(v, Some("binary"));
+                    for bit in 0..bits {
+                        ui.horizontal(|ui| {
+                            let name = format!("      ({})", bits - 1 - bit);
+                            cell(ui, NAMES, egui::Label::new(name));
+                            let value = values.chars().nth(bit).map(String::from);
+                            cell(ui, VALUES, egui::Label::new(value.unwrap_or_default()));
+                            let size = egui::vec2(ui.available_width(), ROW);
+                            let (trace, painter) =
+                                ui.allocate_painter(size, egui::Sense::click_and_drag());
+                            if ui.is_rect_visible(trace.rect) {
+                                self.trace(&painter, trace.rect, &store, v, Some(bit));
+                            }
+                            self.pointer(ui, &trace);
+                        });
+                    }
+                }
+                if ui.input(|i| i.pointer.any_released())
+                    && let Some(from) = self.drag.take()
+                    && let Some(to) = drop.filter(|to| *to != from)
+                {
+                    let row = self.rows.remove(from);
+                    self.rows.insert(to, row);
                 }
                 if self.rows.is_empty() {
                     ui.label("No signal yet: double click one in Objects, or `add wave <signal>`.");
                 }
             });
-        if let Some(n) = remove {
-            self.radix.remove(&self.rows.remove(n));
+        if let Some(row) = remove {
+            self.remove(Some(row));
+        }
+        if let Some(n) = divide {
+            self.rows.insert(n, DIVIDER + self.dividers.len());
+            self.dividers
+                .push(format!("Divider {}", self.dividers.len() + 1));
         }
         if let Some((from, to)) = moved {
             self.rows.swap(from, to);
@@ -1112,7 +1369,14 @@ impl App {
         }
     }
 
-    fn trace(&mut self, painter: &egui::Painter, rect: egui::Rect, store: &Store, v: usize) {
+    fn trace(
+        &mut self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        store: &Store,
+        v: usize,
+        part: Option<usize>,
+    ) {
         let (green, red, blue) = (
             egui::Color32::from_rgb(90, 220, 110),
             egui::Color32::from_rgb(230, 80, 80),
@@ -1137,7 +1401,8 @@ impl App {
             }
         };
         let sig = &store.sigs[v];
-        let bit = sig.kind == Kind::Logic && sig.len == 1;
+        let bit = part.is_some() || sig.kind == Kind::Logic && sig.len == 1;
+        let mut last = None;
         for (i, seg) in segs.iter().enumerate() {
             let from = self.x(rect, seg.time).max(rect.left());
             let to = segs.get(i + 1);
@@ -1148,13 +1413,20 @@ impl App {
                 painter.rect_filled(band, 0.0, green.gamma_multiply(0.6));
                 continue;
             };
+            // One bit of the vector: an edge only where that bit changes.
+            let value = match part {
+                Some(part) => &value[part.min(value.len() - 1)..][..1],
+                None => value,
+            };
+            let same = part.is_some() && last == Some(value[0]);
+            last = Some(value[0]);
             let logic = sig.kind == Kind::Logic;
             let color = match value {
                 v if logic && v.iter().all(|b| *b == 4) => blue,
                 v if logic && !v.iter().all(|b| matches!(b, 2 | 3 | 6 | 7)) => red,
                 _ => green,
             };
-            if seg.many || seg.time > first {
+            if !same && (seg.many || seg.time > first) {
                 painter.vline(from, top..=bottom, (1.0, color));
             }
             if bit {
@@ -1247,8 +1519,22 @@ pub fn run(
         let session = session.take().expect("the window is created once");
         let thread = std::thread::Builder::new().stack_size(64 << 20);
         thread.spawn(move || {
-            let code = session(received);
-            ended.lock().unwrap().code = Some(code);
+            // A panic of the session is a bug of vdbg: the window says so and stays, with
+            // the waveforms so far, where it would show a run that never ends.
+            let run = std::panic::AssertUnwindSafe(|| session(received));
+            match std::panic::catch_unwind(run) {
+                Ok(code) => ended.lock().unwrap().code = Some(code),
+                Err(panic) => {
+                    let text = panic.downcast_ref::<String>().map(String::as_str);
+                    let text = text.or(panic.downcast_ref::<&str>().copied());
+                    let line = format!(
+                        "# ** Fatal: internal error of vdbg, the simulation is over: {}",
+                        text.unwrap_or("no message")
+                    );
+                    let mut ended = ended.lock().unwrap();
+                    ended.notes.extend([Note::Line(line), Note::Ended]);
+                }
+            }
             ctx.request_repaint();
         })?;
         let app = App {
@@ -1272,6 +1558,10 @@ pub fn run(
             stopped: None,
             jump: None,
             rows: vec![],
+            dividers: vec![],
+            folded: HashSet::new(),
+            expanded: HashSet::new(),
+            drag: None,
             wanted: vec![],
             radix: HashMap::new(),
             all: None,
@@ -1291,6 +1581,7 @@ pub fn run(
             marker: None,
             range: None,
             selected: None,
+            selection: HashSet::new(),
             now: 0,
             busy: true,
             traces: None,
@@ -1300,6 +1591,13 @@ pub fn run(
     };
     let done = eframe::run_native("vdbg", options, Box::new(creator));
     *rt::SINK.lock().unwrap() = None;
+    // The window is gone, and the commands with it: the session stops its run, saves what
+    // it has to and ends. It holds `shared` until then; a minute is for a session that hangs.
+    rt::STOP.store(true, Ordering::Relaxed);
+    let closed = std::time::Instant::now();
+    while Arc::strong_count(&shared) > 1 && closed.elapsed().as_secs() < 60 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     match done {
         Err(e) if shared.lock().unwrap().code.is_none() && Arc::strong_count(&shared) == 1 => {
             Err(e.to_string())
@@ -1314,6 +1612,8 @@ mod tests {
 
     #[test]
     fn names_values_and_times() {
+        let setup = ["-divider {Test bench}", "-radix hex /tb/a"].map(String::from);
+        assert_eq!(setup_paths(&setup_text(&setup)), setup);
         let path = std::env::temp_dir().join(format!("vdbg-gui-test-{}.waves", std::process::id()));
         let sig = |name: &str, len, kind| crate::wave::Sig {
             name: name.into(),

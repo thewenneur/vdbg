@@ -74,6 +74,13 @@ fn subprograms() {
     check("subprograms", "subprograms_tb");
 }
 
+/// Slices that move with a loop variable, constants of a function that size its variables:
+/// the same messages as GHDL 4.1.
+#[test]
+fn static_sizes() {
+    check("sizes", "sizes");
+}
+
 #[test]
 fn records() {
     check("records", "records");

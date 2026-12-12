@@ -1137,7 +1137,15 @@ impl<'a> Fx<'_, 'a, '_> {
             {
                 self.mark(d)
             }
-            _ => Ok(self.place(n)?.ty),
+            _ => {
+                // The type of an object is known whatever its value is.
+                let tainted = self.cx.probe.as_ref().map(|p| p.1);
+                let ty = self.place(n)?.ty;
+                if let (Some(probe), Some(tainted)) = (&mut self.cx.probe, tainted) {
+                    probe.1 = tainted;
+                }
+                Ok(ty)
+            }
         }
     }
 
@@ -1353,7 +1361,8 @@ impl<'a> Fx<'_, 'a, '_> {
                 };
                 let (left, down, len, esize) = (a.left, a.down, a.len as i64, a.elem.size() as i64);
                 // A slice that moves with a value the code computes; a static one keeps its exact bounds below.
-                let moving = match sliding(arg).zip(arg.children().next()) {
+                let slide = sliding(arg).or_else(|| self.slide(arg));
+                let moving = match slide.zip(arg.children().next()) {
                     Some((diff, first)) => Some((diff, self.expr(&first, None)?.1))
                         .filter(|(_, l)| matches!(l, V::S(_))),
                     None => None,
@@ -1418,6 +1427,57 @@ impl<'a> Fx<'_, 'a, '_> {
                 Ok(p)
             }
             _ => self.err(n, "expected a name"),
+        }
+    }
+
+    /// `left - right` of a range whose bounds move together, as in
+    /// `(i+1)*W-1 downto i*W`: the length is static though the position is not.
+    fn slide(&mut self, range: &SyntaxNode) -> Option<i64> {
+        let mut bounds = range.children();
+        let (l, r) = (bounds.next()?, bounds.next()?);
+        if range.kind() != K::RANGE_EXPR {
+            return None;
+        }
+        let ((mut terms, kl), (right, kr)) = (self.linear(&l)?, self.linear(&r)?);
+        for (term, factor) in right {
+            *terms.entry(term).or_default() -= factor;
+        }
+        // Static bounds keep their exact values on the other path.
+        let moves = terms.values().all(|f| *f == 0) && !terms.is_empty();
+        moves.then_some(kl - kr)
+    }
+
+    /// An integer expression as a sum: a factor for each part that the code computes (by its
+    /// text, so the same text counts as the same value), and what is known at elaboration.
+    fn linear(&mut self, n: &SyntaxNode) -> Option<(HashMap<String, i64>, i64)> {
+        let kids: Vec<SyntaxNode> = n.children().collect();
+        match (n.kind(), kids.as_slice()) {
+            (K::PAREN_EXPR, [inner]) => self.linear(inner),
+            (K::BINARY_EXPR, [a, b]) if has(n, K::PLUS) || has(n, K::MINUS) => {
+                let sign = if has(n, K::PLUS) { 1 } else { -1 };
+                let ((mut terms, ka), (right, kb)) = (self.linear(a)?, self.linear(b)?);
+                for (term, factor) in right {
+                    *terms.entry(term).or_default() += sign * factor;
+                }
+                Some((terms, ka + sign * kb))
+            }
+            (K::BINARY_EXPR, [a, b]) if has(n, K::STAR) => {
+                let (a, b) = (self.linear(a)?, self.linear(b)?);
+                let (by, (terms, k)) = match (a.0.is_empty(), b.0.is_empty()) {
+                    (true, _) => (a.1, b),
+                    (_, true) => (b.1, a),
+                    _ => return None,
+                };
+                let terms = terms.into_iter().map(|(t, f)| (t, f.wrapping_mul(by)));
+                Some((terms.collect(), k.wrapping_mul(by)))
+            }
+            _ => match self.kint(n) {
+                Ok(k) => Some((HashMap::new(), k)),
+                Err(_) => {
+                    let text: String = n.text().to_string().split_whitespace().collect();
+                    Some((HashMap::from([(text.to_ascii_lowercase(), 1)]), 0))
+                }
+            },
         }
     }
 
@@ -3137,14 +3197,25 @@ impl<'a> Fx<'_, 'a, '_> {
         }
     }
 
-    /// A constant computed now, so that what is elaborated next can use it.
-    fn eager(&mut self, ty: Option<&Ty>, init: &SyntaxNode) -> R<Obj> {
+    /// A constant of a subprogram that depends on nothing the simulation computes, as
+    /// `log2(x'length)`: known now, so it can size what is declared after it.
+    fn fixed(&mut self, ty: Option<&Ty>, init: &SyntaxNode) -> Option<Obj> {
+        let outer = self.cx.probe.replace((HashSet::new(), false));
         let obj = scratch(self.cx, |fx| {
             let obj = fx.constant_inline(ty, init)?;
+            if fx.cx.probe.as_ref().is_some_and(|p| p.1) {
+                return Err("not known at elaboration".into());
+            }
             let run = matches!(obj, Obj::Mem(..));
             Ok((obj, run))
-        })?;
-        Ok(match obj {
+        });
+        self.cx.probe = outer;
+        Some(Self::folded(obj.ok()?))
+    }
+
+    /// A scalar that elaboration computed in memory, as a constant of the code.
+    fn folded(obj: Obj) -> Obj {
+        match obj {
             // SAFETY: the code that just ran stored the scalar at `addr`.
             Obj::Mem(addr, Ty::Enum(d)) => {
                 Obj::Const(unsafe { *(addr as *const u8) } as i64, Ty::Enum(d))
@@ -3153,7 +3224,17 @@ impl<'a> Fx<'_, 'a, '_> {
                 Obj::Const(unsafe { *(addr as *const i64) }, ty)
             }
             obj => obj,
-        })
+        }
+    }
+
+    /// A constant computed now, so that what is elaborated next can use it.
+    fn eager(&mut self, ty: Option<&Ty>, init: &SyntaxNode) -> R<Obj> {
+        let obj = scratch(self.cx, |fx| {
+            let obj = fx.constant_inline(ty, init)?;
+            let run = matches!(obj, Obj::Mem(..));
+            Ok((obj, run))
+        })?;
+        Ok(Self::folded(obj))
     }
 
     /// A constant: folded when a static scalar, else stored by the code being compiled.
@@ -3214,7 +3295,13 @@ impl<'a> Fx<'_, 'a, '_> {
         let init = after(n, K::COLON_EQ);
         for id in child(n, K::IDENT_LIST).iter().flat_map(idents) {
             let d = self.decl_at(&id)?;
+            let fixed = match (kind, &init, self.frames.is_empty()) {
+                (K::CONSTANT_DECL, Some(init), false) => self.fixed(Some(&ty), init),
+                _ => None,
+            };
+            let is_fixed = fixed.is_some();
             let obj = match (kind, &init) {
+                _ if is_fixed => fixed.unwrap(),
                 (K::CONSTANT_DECL, Some(init)) => self.constant(Some(&ty), init)?,
                 (K::CONSTANT_DECL, None) => return self.unsupported(n, "a deferred constant"),
                 _ if !ty.constrained() => return self.err(n, "an object needs a constrained type"),
@@ -3264,8 +3351,8 @@ impl<'a> Fx<'_, 'a, '_> {
                     Obj::Mem(addr as usize, ty.clone())
                 }
             };
-            let variable =
-                kind == K::VARIABLE_DECL || matches!(obj, Obj::Mem(..)) && !self.frames.is_empty();
+            let variable = kind == K::VARIABLE_DECL
+                || matches!(obj, Obj::Mem(..)) && !self.frames.is_empty() && !is_fixed;
             self.cx.define(d, obj, variable);
         }
         Ok(())

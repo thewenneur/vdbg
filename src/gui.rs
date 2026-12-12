@@ -145,6 +145,32 @@ fn setup_paths(text: &str) -> Vec<String> {
 /// The times at the left and at the right of a view, and the time of a point.
 type View = (u64, u64, u64);
 
+/// The times, from and to, where a signal differs from the run it is compared with.
+type Differ = Rc<Vec<(u64, u64)>>;
+
+/// Where two recordings of a signal differ, as times from and to: `ours` and `theirs` are
+/// all the changes of each, in order, and `end` is where the shorter recording stops.
+fn differences(ours: &[Seg], theirs: &[Seg], end: u64) -> Vec<(u64, u64)> {
+    let mut times: Vec<u64> = ours.iter().chain(theirs).map(|seg| seg.time).collect();
+    times.sort_unstable();
+    times.dedup();
+    fn at(segs: &[Seg], time: u64) -> Option<&[u8]> {
+        let before = segs.partition_point(|seg| seg.time <= time);
+        segs[before.checked_sub(1)?].value.as_deref()
+    }
+    let mut out: Vec<(u64, u64)> = vec![];
+    for (i, &time) in times.iter().enumerate().filter(|(_, time)| **time < end) {
+        let until = times.get(i + 1).copied().unwrap_or(end).min(end);
+        if at(ours, time) != at(theirs, time) {
+            match out.last_mut() {
+                Some(last) if last.1 == time => last.1 = until,
+                _ => out.push((time, until)),
+            }
+        }
+    }
+    out
+}
+
 /// What the session thread leaves for the window.
 #[derive(Default)]
 struct Shared {
@@ -210,6 +236,10 @@ struct App {
     list_lines: usize,
     listing: Option<Listing>,
     visits: Option<Visits>,
+    /// `dataset open <file>`: the waveforms of another run to compare with, and for each
+    /// signal that was looked at where it differs there (none when it is not in that run).
+    reference: Option<Arc<Store>>,
+    differ: HashMap<usize, Option<Differ>>,
     /// The value that is looked for in the selected signal.
     find: String,
     /// The vectors whose bits have rows of their own under them.
@@ -454,6 +484,21 @@ impl App {
                 found.iter().for_each(|sig| _ = self.radix.remove(sig));
             }
             ["radix", radix] => self.all = Some(radix.to_string()).filter(|r| !r.is_empty()),
+            ["compare"] => (self.reference, self.differ) = (None, HashMap::new()),
+            ["compare", file @ ..] => {
+                let file = file.join(" ");
+                match Store::open(std::path::Path::new(&file)) {
+                    Ok(reference) => {
+                        (self.reference, self.differ) = (Some(reference), HashMap::new());
+                        self.lines.push(format!(
+                            "# Comparing with {file}: differences show in red in the waves."
+                        ));
+                    }
+                    Err(e) => self
+                        .lines
+                        .push(format!("# ** Error: dataset open: {file}: {e}")),
+                }
+            }
             ["list", file @ ..] => {
                 let file = file.join(" ");
                 if let Err(e) = self.write_list(&file) {
@@ -485,6 +530,7 @@ impl App {
 
     /// The store has more than what was read of it.
     fn forget(&mut self) {
+        self.differ.clear();
         self.traces_read.clear();
         self.values.clear();
         self.looked = std::time::Instant::now();
@@ -652,6 +698,14 @@ impl App {
             }
             if ui.button("Zoom full").on_hover_text("F").clicked() {
                 self.fit(ui.ctx());
+            }
+            if self.reference.is_some() {
+                if ui.button("< Diff").clicked() {
+                    self.difference(false);
+                }
+                if ui.button("Diff >").clicked() {
+                    self.difference(true);
+                }
             }
             let edge = "of the selected signal (left and right arrows)";
             if ui
@@ -1707,6 +1761,58 @@ impl App {
         self.cursor_line(painter, rect);
     }
 
+    /// Where a signal differs from the run that is compared with, if there is one and it
+    /// has the signal.
+    fn differs(&mut self, sig: usize) -> Option<Differ> {
+        let (store, reference) = (self.store.clone()?, self.reference.clone()?);
+        if let Some(known) = self.differ.get(&sig) {
+            return known.clone();
+        }
+        let name = &store.sigs[sig].name;
+        let theirs = reference.sigs.iter().position(|s| s.name == *name);
+        let theirs = theirs.filter(|t| reference.sigs[*t].len == store.sigs[sig].len);
+        // shortcut: all the changes of both are read, once for each signal that is shown;
+        // compare block by block when that is slow on long runs.
+        let found = theirs.map(|theirs| {
+            let end = self.now.min(reference.now());
+            let ours = store.window(sig, 0, end, 1);
+            Rc::new(differences(
+                &ours,
+                &reference.window(theirs, 0, end, 1),
+                end,
+            ))
+        });
+        self.differ.insert(sig, found.clone());
+        found
+    }
+
+    /// Moves the cursor to the next or the last difference of the signals of the wave view.
+    fn difference(&mut self, after: bool) {
+        let rows: Vec<usize> = (self.rows.iter().copied().filter(|v| *v < DIVIDER)).collect();
+        let all = rows.into_iter().filter_map(|v| self.differs(v));
+        let starts: Vec<u64> = all
+            .flat_map(|d| d.iter().map(|d| d.0).collect::<Vec<_>>())
+            .collect();
+        let found = match after {
+            true => starts.iter().filter(|t| **t > self.cursor).min(),
+            false => starts.iter().filter(|t| **t < self.cursor).max(),
+        };
+        match found {
+            Some(&time) => {
+                self.cursor = time;
+                let width = self.traces.unwrap_or(600.0) as f64 * self.scale;
+                if (time as f64) < self.start || time as f64 > self.start + width {
+                    self.start = (time as f64 - width / 2.0).max(0.0);
+                }
+            }
+            None => self.lines.push(format!(
+                "# No difference {} the cursor in the signals of the wave view ({} in all).",
+                if after { "after" } else { "before" },
+                starts.len()
+            )),
+        }
+    }
+
     fn cursor_line(&self, painter: &egui::Painter, rect: egui::Rect) {
         let marker = (self.marker).map(|at| (at, egui::Color32::from_rgb(90, 170, 255)));
         for (time, color) in marker
@@ -1820,6 +1926,21 @@ impl App {
                 }
             }
         }
+        if let Some(differ) = self.differs(v) {
+            let red = egui::Color32::from_rgba_unmultiplied(255, 60, 60, 90);
+            let (from, to) = (view.0, view.1);
+            let shown = differ.partition_point(|d| d.1 <= from);
+            for (start, end) in differ[shown..].iter().take_while(|d| d.0 < to) {
+                let left = self.x(rect, *start).max(rect.left());
+                // A point wide at least: a difference of a moment shows zoomed out too.
+                let right = self.x(rect, *end).min(rect.right()).max(left + 1.5);
+                let band = egui::Rect::from_min_max(
+                    egui::pos2(left, rect.top()),
+                    egui::pos2(right, rect.bottom()),
+                );
+                painter.rect_filled(band, 0.0, red);
+            }
+        }
         self.cursor_line(painter, rect);
     }
 }
@@ -1915,6 +2036,8 @@ pub fn run(
             list_lines: 200,
             listing: None,
             visits: None,
+            reference: None,
+            differ: HashMap::new(),
             find: String::new(),
             expanded: HashSet::new(),
             drag: None,
@@ -1968,6 +2091,17 @@ mod tests {
 
     #[test]
     fn names_values_and_times() {
+        let seg = |time, value: u8| Seg {
+            time,
+            value: Some(vec![value]),
+            many: false,
+        };
+        // The same until 10, then apart until ours follows at 25; apart again from 40 on.
+        let ours = [seg(0, 2), seg(25, 3), seg(40, 2)];
+        let theirs = [seg(0, 2), seg(10, 3)];
+        assert_eq!(differences(&ours, &theirs, 50), [(10, 25), (40, 50)]);
+        assert_eq!(differences(&ours, &ours, 50), []);
+
         let setup = ["-divider {Test bench}", "-radix hex /tb/a"].map(String::from);
         assert_eq!(setup_paths(&setup_text(&setup)), setup);
         let path = std::env::temp_dir().join(format!("vdbg-gui-test-{}.waves", std::process::id()));

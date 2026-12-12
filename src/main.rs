@@ -1323,6 +1323,10 @@ impl tcl::Host for Session {
                     return fail(format!("dataset save: {file}: {e}"));
                 }
             }
+            // `dataset open <file> [name]`: another run, saved, to compare this one with in the
+            // window; `dataset close [name]` ends that.
+            ("dataset", ["open", file, ..]) => window(format!("compare {file}")),
+            ("dataset", ["close", ..]) => window("compare".into()),
             ("batch_mode", []) => return Some(Ok(u8::from(!self.window).to_string())),
             // The wave view: `wave zoom full | in [f] | out [f] | range <from> <to>`,
             // `wave cursor time -time <t>`, `wave seetime <t>`, and what a saved `wave.do` has.

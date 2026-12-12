@@ -311,6 +311,18 @@ fn texts() {
     transcript("texts", 0);
 }
 
+/// The operators of VHDL on vectors of every kind and size: the messages of GHDL 4.1.
+#[test]
+fn operators() {
+    transcript("operators", 0);
+}
+
+/// Arithmetic on 140 to 400 bits in Verilog: the same `$display` lines as Icarus Verilog 12.
+#[test]
+fn verilog_wide() {
+    check_verilog("verilog_wide", "widev", false);
+}
+
 /// Runs `tests/<name>.do` with the tests directory as `$1` and compares the transcript.
 fn transcript(name: &str, code: i32) {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");

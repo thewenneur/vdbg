@@ -2,6 +2,7 @@
 //! compiled code calls. Values are bytes: one per enumeration element
 //! (std_logic is its position in "UX01ZWLH-"), eight per integer or time.
 
+use num_bigint::BigInt;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::io::Write;
@@ -353,11 +354,8 @@ pub fn value_text(kind: &Kind, bytes: &[u8], radix: &str, enums: &[Vec<String>])
                 "hex" => digits(4),
                 "octal" => digits(3),
                 "decimal" | "unsigned" if !known => "X".to_string(),
-                // Wider than `decode` takes.
-                "decimal" | "unsigned" if bytes.len() > 127 => digits(4),
                 "decimal" | "unsigned" => {
-                    let v = decode(bytes, radix == "decimal").unwrap_or(0);
-                    v.to_string()
+                    decode_big(bytes, radix == "decimal").map_or("X".into(), |v| v.to_string())
                 }
                 _ => (bytes.iter())
                     .map(|&b| b"UX01ZWLH-"[b as usize % 9] as char)
@@ -1301,6 +1299,31 @@ pub static NAND: [u8; 81] = negate(AND);
 pub static NOR: [u8; 81] = negate(OR);
 pub static XNOR: [u8; 81] = negate(XOR);
 
+/// A table for `bit` and `boolean` (0 and 1), laid out as the std_ulogic ones are.
+const fn bits(of: [u8; 4]) -> [u8; 81] {
+    let mut out = [0u8; 81];
+    out[0] = of[0];
+    out[1] = of[1];
+    out[9] = of[2];
+    out[10] = of[3];
+    out
+}
+
+/// `and`, `or`, `xor`, `nand`, `nor`, `xnor` of two bits.
+pub static BIT_LOGIC: [[u8; 81]; 6] = [
+    bits([0, 0, 0, 1]),
+    bits([0, 1, 1, 1]),
+    bits([0, 1, 1, 0]),
+    bits([1, 1, 1, 0]),
+    bits([1, 0, 0, 0]),
+    bits([1, 0, 0, 1]),
+];
+
+/// `?=` of two std_ulogic values, as std_logic_1164 gives it.
+static MATCH: [u8; 81] = table(
+    b"UUUUUUUU1 UXXXXXXX1 UX10XX101 UX01XX011 UXXXXXXX1 UXXXXXXX1 UX10XX101 UX01XX011 111111111",
+);
+
 // Helpers called by compiled code. Every argument and result is an i64.
 
 /// Schedules `len` bytes at `src` on a driver. `flags`: 1 transport, 2 keep
@@ -1666,6 +1689,175 @@ pub extern "C" fn rt_vec_logic(table: i64, dst: i64, a: i64, b: i64, len: i64) -
     0
 }
 
+/// A vector and one element: `v and '1'`.
+pub extern "C" fn rt_vec_logic_one(table: i64, dst: i64, a: i64, b: i64, len: i64) -> i64 {
+    // SAFETY: compiled code passes an 81 byte table and two buffers of `len` bytes.
+    unsafe {
+        let (t, a) = (bytes(table, 81), bytes(a, len));
+        for (i, d) in bytes_mut(dst, len).iter_mut().enumerate() {
+            *d = t[a[i] as usize * 9 + b as usize];
+        }
+    }
+    0
+}
+
+/// `not` of a vector of `bit` or `boolean`.
+pub extern "C" fn rt_bits_not(dst: i64, a: i64, len: i64) -> i64 {
+    // SAFETY: compiled code passes two buffers of `len` bytes.
+    unsafe {
+        let a = bytes(a, len);
+        for (i, d) in bytes_mut(dst, len).iter_mut().enumerate() {
+            *d = a[i] ^ 1;
+        }
+    }
+    0
+}
+
+/// The shift operators on a vector of one-byte elements. `op`: 0 sll, 1 srl, 2 sla, 3 sra,
+/// 4 rol, 5 ror; a negative count shifts the other way. `zero` fills the logical shifts.
+/// `mode`: 0 a plain array (`sla` repeats the rightmost element, `sra` the leftmost),
+/// 1 unsigned (the arithmetic shifts are the logical ones), 2 signed (`sra` repeats the sign,
+/// `sla` fills with zeros).
+pub extern "C" fn rt_arr_shift(
+    op: i64,
+    dst: i64,
+    a: i64,
+    len: i64,
+    n: i64,
+    zero: i64,
+    mode: i64,
+) -> i64 {
+    // SAFETY: compiled code passes two buffers of `len` bytes.
+    let (dst, a) = unsafe { (bytes_mut(dst, len), bytes(a, len)) };
+    if a.is_empty() {
+        return 0;
+    }
+    let len = a.len();
+    if op >= 4 {
+        // The leftmost element is first: a rotation to the left by `n` reads `n` further.
+        let n = (if op == 4 { n } else { -n }).rem_euclid(len as i64) as usize;
+        for (i, d) in dst.iter_mut().enumerate() {
+            *d = a[(i + n) % len];
+        }
+        return 0;
+    }
+    let left = (op % 2 == 0) == (n >= 0);
+    let arithmetic = op >= 2 && mode != 1;
+    let fill = match (arithmetic, left, mode) {
+        (true, true, 0) => a[len - 1],
+        (true, false, _) => a[0],
+        _ => zero as u8,
+    };
+    let n = (n.unsigned_abs() as usize).min(len);
+    dst.fill(fill);
+    if left {
+        dst[..len - n].copy_from_slice(&a[n..]);
+    } else {
+        dst[n..].copy_from_slice(&a[..len - n]);
+    }
+    0
+}
+
+/// The order of two arrays of one-byte elements: element by element from the left, and a
+/// prefix comes before what it starts. `op`: 2 < 3 <= 4 > 5 >=.
+pub extern "C" fn rt_arr_cmp(op: i64, a: i64, alen: i64, b: i64, blen: i64) -> i64 {
+    // SAFETY: compiled code passes buffers of the given lengths.
+    let (a, b) = unsafe { (bytes(a, alen), bytes(b, blen)) };
+    [a < b, a <= b, a > b, a >= b][(op - 2).clamp(0, 3) as usize] as i64
+}
+
+/// `?=` of two std_ulogic vectors of the same length (`negate` for `?/=`).
+pub extern "C" fn rt_match(a: i64, b: i64, len: i64, negate: i64) -> i64 {
+    // SAFETY: compiled code passes two buffers of `len` bytes.
+    let (a, b) = unsafe { (bytes(a, len), bytes(b, len)) };
+    let mut all = 3u8;
+    for (x, y) in a.iter().zip(b) {
+        all = AND[all as usize * 9 + MATCH[*x as usize * 9 + *y as usize] as usize];
+    }
+    (if negate != 0 { NOT[all as usize] } else { all }) as i64
+}
+
+/// The larger of two lengths.
+pub extern "C" fn rt_max(a: i64, b: i64) -> i64 {
+    a.max(b)
+}
+
+/// `?<`, `?<=`, `?>`, `?>=` (`op` 2 to 5) of two std_ulogic values: 'U' if one is, 'X' if one
+/// is not a level.
+pub extern "C" fn rt_logic_order(op: i64, a: i64, b: i64) -> i64 {
+    let level = |v: i64| match v {
+        2 | 6 => Some(false),
+        3 | 7 => Some(true),
+        _ => None,
+    };
+    match (level(a), level(b)) {
+        _ if a == 8 || b == 8 => 1,
+        _ if a == 0 || b == 0 => 0,
+        (Some(a), Some(b)) => {
+            let (a, b) = (a as u8, b as u8);
+            2 + [a < b, a <= b, a > b, a >= b][(op - 2) as usize % 4] as i64
+        }
+        _ => 1,
+    }
+}
+
+/// The matching operators of numeric_std, on operands as `rt_num_cmp` takes them.
+/// `op`: 0 ?= 1 ?/= 2 ?< 3 ?<= 4 ?> 5 ?>=. The result is a std_ulogic.
+pub extern "C" fn rt_num_match(
+    op: i64,
+    a: i64,
+    alen: i64,
+    akind: i64,
+    b: i64,
+    blen: i64,
+    bkind: i64,
+) -> i64 {
+    if op >= 2 {
+        // An operand that is not a number makes the answer unknown.
+        // SAFETY: compiled code passes buffers of the given lengths.
+        let (x, y) = unsafe { (operand_big(a, alen, akind), operand_big(b, blen, bkind)) };
+        return match (x, y) {
+            (Some(x), Some(y)) => 2 + [x < y, x <= y, x > y, x >= y][(op - 2) as usize % 4] as i64,
+            _ => 1,
+        };
+    }
+    // Both at the longer length, then element by element: 'U' wins, then 'X'.
+    let size = match (akind, bkind) {
+        (2, _) => blen,
+        (_, 2) => alen,
+        _ => alen.max(blen),
+    } as usize;
+    let widen = |p: i64, len: i64, kind: i64| -> Vec<u8> {
+        let mut out = vec![2u8; size];
+        if kind == 2 {
+            encode(&mut out, p as i128);
+            return out;
+        }
+        // SAFETY: compiled code passes a buffer of `len` bytes for a vector.
+        let v = unsafe { bytes(p, len) };
+        if kind == 1 && !v.is_empty() {
+            out.fill(v[0]);
+        }
+        let keep = v.len().min(size);
+        out[size - keep..].copy_from_slice(&v[v.len() - keep..]);
+        out
+    };
+    let (x, y) = (widen(a, alen, akind), widen(b, blen, bkind));
+    let mut all = 3u8;
+    for (x, y) in x.iter().zip(&y) {
+        match MATCH[*x as usize * 9 + *y as usize] {
+            0 => {
+                all = 0;
+                break;
+            }
+            1 => all = 1,
+            m if all != 1 => all = AND[all as usize * 9 + m as usize],
+            _ => {}
+        }
+    }
+    (if op == 1 { NOT[all as usize] } else { all }) as i64
+}
+
 pub extern "C" fn rt_vec_not(dst: i64, a: i64, len: i64) -> i64 {
     // SAFETY: compiled code passes two buffers of `len` bytes.
     unsafe {
@@ -1677,13 +1869,29 @@ pub extern "C" fn rt_vec_not(dst: i64, a: i64, len: i64) -> i64 {
     0
 }
 
-// numeric_std. The leftmost element is the most significant bit.
-// shortcut: arithmetic goes through i128, so operands are limited to 127 bits; upgrade to
-// limb arithmetic when a design needs wider vectors.
+// numeric_std. The leftmost element is the most significant bit. Up to `NARROW` bits the
+// arithmetic is done on an i128; wider vectors go through big integers.
 
+/// The widest vector an i128 holds with room for the sign.
+const NARROW: i64 = 126;
+
+/// The number a vector holds, or none if a bit is not a level. A number that does not fit
+/// (a vector wider than 127 bits with high bits in use) is given as the largest that does.
 fn decode(v: &[u8], signed: bool) -> Option<i128> {
     if v.len() > 127 {
-        k().fatal("numeric_std operand wider than 127 bits is not supported yet");
+        // The bits beyond 127 must repeat the sign, or be zeros.
+        let (high, low) = v.split_at(v.len() - 127);
+        let fill = if signed { high[0] } else { 2 };
+        let level = |b: &u8| matches!(*b, 2 | 3 | 6 | 7);
+        if !v.iter().all(level) {
+            return None;
+        }
+        let one = |b: &u8| matches!(*b, 3 | 7);
+        let negative = signed && one(&high[0]);
+        if high.iter().any(|b| one(b) != one(&fill)) || (signed && one(&low[0]) != negative) {
+            return Some(if negative { i128::MIN } else { i128::MAX });
+        }
+        return decode(low, signed);
     }
     let mut n: i128 = 0;
     for (i, &b) in v.iter().enumerate() {
@@ -1705,12 +1913,78 @@ fn encode(dst: &mut [u8], n: i128) {
     let len = dst.len();
     for (i, d) in dst.iter_mut().enumerate() {
         let shift = len - 1 - i;
-        *d = if shift < 128 && (n >> shift) & 1 == 1 {
-            3
+        // Beyond the 128 bits of the number, its sign.
+        *d = if (n >> shift.min(127)) & 1 == 1 { 3 } else { 2 };
+    }
+}
+
+/// `decode` for a vector of any width.
+fn decode_big(v: &[u8], signed: bool) -> Option<BigInt> {
+    let mut n = BigInt::from(0);
+    for (i, &b) in v.iter().enumerate() {
+        let bit = match b {
+            2 | 6 => 0,
+            3 | 7 => 1,
+            _ => return None,
+        };
+        n = if i == 0 && signed {
+            BigInt::from(-bit)
         } else {
-            2
+            (n << 1) + bit
         };
     }
+    Some(n)
+}
+
+/// `encode` for a number of any size: its rightmost bits, in two's complement.
+fn encode_big(dst: &mut [u8], n: &BigInt) {
+    let bytes = n.to_signed_bytes_le();
+    let fill = if n.sign() == num_bigint::Sign::Minus {
+        0xff
+    } else {
+        0
+    };
+    let len = dst.len();
+    for (i, d) in dst.iter_mut().enumerate() {
+        let at = len - 1 - i;
+        let byte = bytes.get(at / 8).copied().unwrap_or(fill);
+        *d = 2 + ((byte >> (at % 8)) & 1);
+    }
+}
+
+/// `operand` for a vector of any width.
+unsafe fn operand_big(p: i64, len: i64, kind: i64) -> Option<BigInt> {
+    match kind {
+        2 => Some(BigInt::from(p)),
+        // SAFETY: the caller passes a buffer of `len` bytes for a vector.
+        _ => decode_big(unsafe { bytes(p, len) }, kind == 1),
+    }
+}
+
+/// `+ - * / rem mod` and (6) `abs` of the second: none on a division by zero.
+fn arith_big(op: i64, a: BigInt, b: BigInt) -> Option<BigInt> {
+    let zero = BigInt::from(0);
+    Some(match op {
+        0 => a + b,
+        1 => a - b,
+        2 => a * b,
+        6 => {
+            if b < zero {
+                -b
+            } else {
+                b
+            }
+        }
+        _ if b == zero => return None,
+        3 => a / b,
+        4 => a % b,
+        _ => ((a % &b) + &b) % &b,
+    })
+}
+
+/// Whether an operand is a vector too wide for an i128.
+fn wide(len: i64, kind: i64) -> bool {
+    kind != 2 && len > NARROW
 }
 
 /// An operand: `kind` 0 unsigned vector, 1 signed vector, 2 integer (in `p`).
@@ -1735,6 +2009,25 @@ pub extern "C" fn rt_num_bin(
     blen: i64,
     bkind: i64,
 ) -> i64 {
+    if dlen > NARROW || wide(alen, akind) || wide(blen, bkind) {
+        // SAFETY: compiled code passes buffers of the given lengths.
+        let (dst, a, b) = unsafe {
+            (
+                bytes_mut(dst, dlen),
+                operand_big(a, alen, akind),
+                operand_big(b, blen, bkind),
+            )
+        };
+        let (Some(a), Some(b)) = (a, b) else {
+            dst.fill(1);
+            return 0;
+        };
+        match arith_big(op, a, b) {
+            Some(r) => encode_big(dst, &r),
+            None => k().fatal("numeric_std: division by zero"),
+        }
+        return 0;
+    }
     // SAFETY: compiled code passes buffers of the given lengths.
     let (dst, a, b) = unsafe {
         (
@@ -1747,12 +2040,13 @@ pub extern "C" fn rt_num_bin(
         dst.fill(1);
         return 0;
     };
-    if op >= 3 && b == 0 {
+    if (3..=5).contains(&op) && b == 0 {
         k().fatal("numeric_std: division by zero");
     }
     let r = match op {
         0 => a + b,
         1 => a - b,
+        6 => b.abs(),
         2 => a.wrapping_mul(b),
         3 => a / b,
         4 => a % b,
@@ -1772,6 +2066,14 @@ pub extern "C" fn rt_num_cmp(
     blen: i64,
     bkind: i64,
 ) -> i64 {
+    if wide(alen, akind) || wide(blen, bkind) {
+        // SAFETY: compiled code passes buffers of the given lengths.
+        let (a, b) = unsafe { (operand_big(a, alen, akind), operand_big(b, blen, bkind)) };
+        let (Some(a), Some(b)) = (a, b) else {
+            return (op == 1) as i64;
+        };
+        return [a == b, a != b, a < b, a <= b, a > b, a >= b][op as usize] as i64;
+    }
     // SAFETY: compiled code passes buffers of the given lengths.
     let (a, b) = unsafe { (operand(a, alen, akind), operand(b, blen, bkind)) };
     let (Some(a), Some(b)) = (a, b) else {
@@ -2393,6 +2695,21 @@ pub extern "C" fn rt_vl_sel(dst: i64, base: i64, pos: i64, len: i64, lo: i64, hi
 
 /// `op`: 0 + 1 - 2 * 3 / 4 %. An unknown bit, or a division by zero, makes the result X.
 pub extern "C" fn rt_vl_arith(op: i64, dst: i64, a: i64, b: i64, len: i64, signed: i64) -> i64 {
+    if len > NARROW {
+        // SAFETY: compiled code passes three buffers of `len` bytes.
+        let (dst, a, b) = unsafe {
+            (
+                bytes_mut(dst, len),
+                decode_big(bytes(a, len), signed != 0),
+                decode_big(bytes(b, len), signed != 0),
+            )
+        };
+        match a.zip(b).and_then(|(a, b)| arith_big(op, a, b)) {
+            Some(r) => encode_big(dst, &r),
+            None => dst.fill(1),
+        }
+        return 0;
+    }
     // SAFETY: compiled code passes three buffers of `len` bytes.
     let (dst, a, b) = unsafe {
         (
@@ -2498,10 +2815,23 @@ pub extern "C" fn rt_vl_cmp(
 ) -> i64 {
     // SAFETY: compiled code passes buffers of the given lengths.
     let (dst, a, b) = unsafe { (bytes_mut(dst, dlen), bytes(a, len), bytes(b, len)) };
-    let bit = match (op, decode(a, signed != 0), decode(b, signed != 0)) {
-        (6 | 7, _, _) => Some((a == b) == (op == 6)),
-        (_, Some(x), Some(y)) => Some([x == y, x != y, x < y, x <= y, x > y, x >= y][op as usize]),
-        _ => None,
+    let order = |x: std::cmp::Ordering| {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        [
+            x == Equal,
+            x != Equal,
+            x == Less,
+            x != Greater,
+            x == Greater,
+            x != Less,
+        ][op as usize]
+    };
+    let bit = if op >= 6 {
+        Some((a == b) == (op == 6))
+    } else if len > NARROW {
+        (decode_big(a, signed != 0).zip(decode_big(b, signed != 0))).map(|(x, y)| order(x.cmp(&y)))
+    } else {
+        (decode(a, signed != 0).zip(decode(b, signed != 0))).map(|(x, y)| order(x.cmp(&y)))
     };
     dst.fill(2);
     if let Some(last) = dst.last_mut() {
@@ -2564,7 +2894,7 @@ pub extern "C" fn rt_vl_msg(kind: i64, p: i64, len: i64, signed: i64, plain: i64
             if plain != 0 { t } else { format!("{t:>20}") }
         }
         _ => {
-            let t = decode(v, signed != 0).map_or(
+            let t = decode_big(v, signed != 0).map_or(
                 if v.iter().all(|&b| b == 4) {
                     "z".into()
                 } else {
@@ -2573,9 +2903,9 @@ pub extern "C" fn rt_vl_msg(kind: i64, p: i64, len: i64, signed: i64, plain: i64
                 |n| n.to_string(),
             );
             // As wide as the widest value of this many bits.
-            let bits = (len.clamp(1, 127) - (signed != 0) as i64) as u32;
-            let width = ((1u128 << bits) - (signed == 0) as u128).to_string().len()
-                + (signed != 0) as usize;
+            let bits = (len.max(1) - (signed != 0) as i64) as usize;
+            let widest = (BigInt::from(1) << bits) - (signed == 0) as i32;
+            let width = widest.to_string().len() + (signed != 0) as usize;
             if plain != 0 {
                 t
             } else {

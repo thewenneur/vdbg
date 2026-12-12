@@ -195,6 +195,8 @@ struct App {
     wanted: Vec<String>,
     /// The radix of the signals that were given one.
     radix: HashMap<usize, String>,
+    /// The radix of the others, when `radix` gave one.
+    all: Option<String>,
     /// The top of the design, the file that keeps its wave setup between sessions, and the
     /// signals that the file holds.
     top: String,
@@ -318,6 +320,14 @@ impl App {
             }
         }
         for entry in std::mem::take(&mut self.wanted) {
+            if let Some(command) = entry.strip_prefix('!') {
+                // Signals that are still looked for come first, as in the script.
+                match self.store.is_none() && self.busy {
+                    true => self.wanted.push(entry),
+                    false => self.window_command(ctx, command),
+                }
+                continue;
+            }
             let radix = entry
                 .strip_prefix("-radix ")
                 .and_then(|e| e.split_once(' '));
@@ -352,6 +362,43 @@ impl App {
         }
         if code.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// What a script asks of the wave view: `zoom`, `cursor`, `delete`, `radix`, `write`.
+    fn window_command(&mut self, ctx: &egui::Context, command: &str) {
+        let words: Vec<&str> = command.split(' ').collect();
+        let width = self
+            .traces
+            .unwrap_or(ctx.content_rect().width() - 620.0)
+            .max(100.0) as f64;
+        // The view that was asked for is not replaced by the whole of the first run.
+        self.fitted = true;
+        match words.as_slice() {
+            ["zoom", "full"] => self.fit(ctx),
+            ["zoom", "in", factor] => self.zoom(1.0 / factor.parse().unwrap_or(2.0)),
+            ["zoom", "out", factor] => self.zoom(factor.parse().unwrap_or(2.0)),
+            ["zoom", "range", from, to] => {
+                let (from, to): (f64, f64) =
+                    (from.parse().unwrap_or(0.0), to.parse().unwrap_or(1.0));
+                (self.start, self.scale) = (from, ((to - from) / width).max(1e-3));
+            }
+            ["cursor", time] => self.cursor = time.parse().unwrap_or(0),
+            ["delete", name] => {
+                let found = self.store.as_ref().map(|s| find(s, name));
+                let found = found.unwrap_or_default();
+                self.rows.retain(|row| !found.contains(row));
+                found.iter().for_each(|sig| _ = self.radix.remove(sig));
+            }
+            ["radix", radix] => self.all = Some(radix.to_string()).filter(|r| !r.is_empty()),
+            ["write", file @ ..] => {
+                let file = file.join(" ");
+                if let Err(e) = std::fs::write(&file, setup_text(&self.row_paths())) {
+                    self.lines
+                        .push(format!("# ** Error: write format wave: {file}: {e}"));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -961,7 +1008,7 @@ impl App {
                                 remove = Some(n);
                             }
                         });
-                        let radix = self.radix.get(&v).cloned();
+                        let radix = self.radix.get(&v).or(self.all.as_ref()).cloned();
                         let value = self.value(v, radix.as_deref());
                         cell(ui, VALUES, egui::Label::new(value).truncate());
                         let size = egui::vec2(ui.available_width(), ROW);
@@ -1138,7 +1185,12 @@ impl App {
                     (painter.with_clip_rect(clip)).text(
                         at,
                         egui::Align2::LEFT_CENTER,
-                        shown(store, v, value, self.radix.get(&v).map(String::as_str)),
+                        shown(
+                            store,
+                            v,
+                            value,
+                            self.radix.get(&v).or(self.all.as_ref()).map(String::as_str),
+                        ),
                         font,
                         white,
                     );
@@ -1222,6 +1274,7 @@ pub fn run(
             rows: vec![],
             wanted: vec![],
             radix: HashMap::new(),
+            all: None,
             top: String::new(),
             setup: PathBuf::new(),
             saved: vec![],

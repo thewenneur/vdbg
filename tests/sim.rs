@@ -384,3 +384,10 @@ fn vhdl_in_verilog() {
 fn mixed_language() {
     check_verilog("mixed_lang", "mix_tb", true);
 }
+
+/// The commands of a `wave.do` saved by ModelSim, `radix`, `describe`, `find`, `change`,
+/// `onbreak` and `onfinish exit`.
+#[test]
+fn parity() {
+    transcript("parity", 0);
+}

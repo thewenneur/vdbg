@@ -450,32 +450,41 @@ fn say(text: &str) {
 
 /// The commands of ModelSim that are accepted and do nothing: every signal is logged and in
 /// the waveform file already, and there is no window yet.
-const IGNORED: [&str; 14] = [
+const IGNORED: [&str; 18] = [
     "vcd",
     "log",
     "nolog",
     "add",
-    "onbreak",
-    "onfinish",
     "transcript",
     "view",
     "noview",
-    "radix",
     "configure",
     "update",
     "wave",
     "delete",
+    // The script goes on after a break or an error as it is.
+    "resume",
+    "abort",
+    // What a `wave.do` saved by ModelSim has around its `add wave` lines.
+    "TreeUpdate",
+    "SetDefaultTree",
+    "WaveActivateNextPane",
+    "WaveCollapseAll",
+    "WaveExpandAll",
 ];
 
 /// The commands of ModelSim that are known and not there yet: a warning, and the script goes on.
-const MISSING: [&str; 6] = [
-    "change",
-    "checkpoint",
-    "restore",
-    "coverage",
-    "property",
-    "describe",
-];
+const MISSING: [&str; 4] = ["checkpoint", "restore", "coverage", "property"];
+
+/// A command for the wave view of the window; nothing without a window.
+fn window(command: String) {
+    rt::note(rt::Note::Wave(format!("!{command}")));
+}
+
+/// The time that a word of a script is, `100ns` or `100 ns` in braces, in fs.
+fn script_time(word: &str) -> Option<u64> {
+    parse_time(&word.split_whitespace().collect::<Vec<_>>())
+}
 
 /// A session of the simulator: the design that is loaded, if any, and the Tcl commands
 /// that drive it.
@@ -484,6 +493,12 @@ struct Session {
     design: Option<cg::Design>,
     /// What `onerror` gave: what to do when a command of a script fails.
     on_error: String,
+    /// What `onbreak` gave: what to do when a run stops at a breakpoint.
+    on_break: String,
+    /// `onfinish exit`: the session ends when the simulation does.
+    exit_at_end: bool,
+    /// What `radix` gave: how `examine` and the window show values without a radix of their own.
+    radix: String,
     /// A script was given up after an error: the process ends with 1.
     failed: bool,
     /// "End time" was printed.
@@ -817,6 +832,7 @@ impl tcl::Host for Session {
                     },
                 };
                 (self.running, self.stop) = (true, false);
+                let mut broke = false;
                 // The run pauses each time a signal of a `when` changes.
                 while self.design.is_some() {
                     match self.simulate(until) {
@@ -827,6 +843,7 @@ impl tcl::Host for Session {
                             let (file, line) = at.rsplit_once('(').unwrap_or((at, ""));
                             let line = line.trim_end_matches(')');
                             say(&format!("Break in Process {process} at {file} line {line}"));
+                            broke = true;
                             break;
                         }
                         rt::Stop::Done(false) => break,
@@ -863,9 +880,16 @@ impl tcl::Host for Session {
                     if k.finished && !self.ended {
                         self.ended = true;
                         out!("# End time: {}  Errors: {}", rt::fmt_time(k.now), k.errors);
+                        if self.exit_at_end {
+                            return Some(Err(tcl::Flow::Exit(0)));
+                        }
                     }
                 }
                 self.now(tcl);
+                if broke && !self.on_break.is_empty() {
+                    let handler = self.on_break.clone();
+                    return Some(tcl.eval(self, &handler).map(|_| String::new()));
+                }
             }
             ("stop", _) => self.stop = true,
             // `restart [-f]`: the design again from time 0, with its breakpoints and `when`s.
@@ -1010,7 +1034,11 @@ impl tcl::Host for Session {
                 let Some(design) = &mut self.design else {
                     return no_design();
                 };
-                let (mut radix, mut values) = ("symbolic", vec![]);
+                let default = match self.radix.as_str() {
+                    "" => "symbolic",
+                    radix => radix,
+                };
+                let (mut radix, mut values) = (default, vec![]);
                 let mut words = words.iter();
                 while let Some(word) = words.next() {
                     match word.trim_start_matches('-') {
@@ -1159,6 +1187,108 @@ impl tcl::Host for Session {
                 // Its commands have shown their results already.
                 return Some(tcl.eval_top(self, &text).map(|_| String::new()));
             }
+            ("onbreak", [handler]) => self.on_break = handler.to_string(),
+            ("onbreak", []) => return Some(Ok(self.on_break.clone())),
+            // What `$finish` or the end of the events does: only `exit` differs from staying.
+            ("onfinish", mode) => self.exit_at_end = mode == ["exit"],
+            // `radix [-hex | hex ...]`: the radix of values that were given none.
+            ("radix", []) => {
+                let radix = if self.radix.is_empty() {
+                    "symbolic"
+                } else {
+                    &self.radix
+                };
+                return Some(Ok(radix.to_string()));
+            }
+            ("radix", [radix, ..]) => {
+                self.radix = match radix.trim_start_matches('-') {
+                    "hex" | "hexadecimal" => "hex",
+                    "bin" | "binary" => "binary",
+                    "oct" | "octal" => "octal",
+                    "dec" | "decimal" => "decimal",
+                    "unsigned" => "unsigned",
+                    "symbolic" | "default" | "ascii" => "",
+                    _ => return fail(format!("radix: unknown radix `{radix}`")),
+                }
+                .to_string();
+                window(format!("radix {}", self.radix));
+            }
+            // `change <signal> <value>`: the value until the design drives the signal again.
+            ("change", [signal, value]) => {
+                let deposit = ["-deposit", signal, value].map(String::from);
+                return self.command(tcl, "force", &deposit);
+            }
+            ("describe", signals) => {
+                let Some(design) = &self.design else {
+                    return no_design();
+                };
+                for signal in signals {
+                    let Some(probe) = design.k.probe(signal) else {
+                        return fail(format!("describe: no signal `{signal}`"));
+                    };
+                    let what = match (&probe.kind, probe.len) {
+                        (rt::Kind::Logic, 1) => "a bit of logic".to_string(),
+                        (rt::Kind::Logic, bits) => format!("a vector of {bits} bits of logic"),
+                        (rt::Kind::Int, _) => "an integer".to_string(),
+                        (rt::Kind::Enum(of), _) => {
+                            format!("an enumeration: {}", design.k.enums[*of as usize].join(" "))
+                        }
+                    };
+                    say(&format!("{}: {what}", probe.name));
+                }
+            }
+            // `find signals|nets|ports... <pattern>...`: the names, `*` for any text.
+            ("find", [_, patterns @ ..]) => {
+                let Some(design) = &self.design else {
+                    return no_design();
+                };
+                let names = design.k.probes.iter().map(|p| &p.name);
+                let wanted = |name: &&String| {
+                    let pattern = |p: &&str| match p.starts_with('/') {
+                        true => tcl::glob(p, name, true),
+                        // Without a scope: the signals of the top.
+                        false => name.get(1..).and_then(|n| n.split_once('/')).is_some_and(
+                            |(_, rest)| !rest.contains('/') && tcl::glob(p, rest, true),
+                        ),
+                    };
+                    patterns.iter().filter(|p| !p.starts_with('-')).any(pattern)
+                };
+                let found: Vec<String> = names.filter(wanted).cloned().collect();
+                return Some(Ok(tcl::join(&found)));
+            }
+            ("batch_mode", []) => return Some(Ok(u8::from(!self.window).to_string())),
+            // The wave view: `wave zoom full | in [f] | out [f] | range <from> <to>`,
+            // `wave cursor time -time <t>`, `wave seetime <t>`, and what a saved `wave.do` has.
+            ("wave", ["zoom", "full"] | ["zoomfull"]) => window("zoom full".into()),
+            ("wave", ["zoom", way @ ("in" | "out"), factor @ ..]) => {
+                let factor = factor.first().and_then(|f| f.parse().ok()).unwrap_or(2.0);
+                window(format!("zoom {way} {factor}"));
+            }
+            ("wave", ["zoom", "range", from, to] | ["zoomrange", from, to])
+            | ("WaveRestoreZoom", [from, to]) => match (script_time(from), script_time(to)) {
+                (Some(from), Some(to)) if from < to => window(format!("zoom range {from} {to}")),
+                _ => return fail(format!("{name}: invalid range `{from}` to `{to}`")),
+            },
+            ("wave", ["seetime", time] | ["cursor", _, .., "-time", time]) => {
+                match script_time(time) {
+                    Some(time) => window(format!("cursor {time}")),
+                    None => return fail(format!("wave: invalid time `{time}`")),
+                }
+            }
+            // `WaveRestoreCursors {{Cursor 1} {50 ns} 0} ...`: the first one is the cursor.
+            ("WaveRestoreCursors", [first, ..]) => {
+                let time = tcl::list(first).ok().and_then(|c| script_time(c.get(1)?));
+                if let Some(time) = time {
+                    window(format!("cursor {time}"));
+                }
+            }
+            ("WaveRestoreCursors", []) => {}
+            ("delete", ["wave", signals @ ..]) => {
+                let signals = signals.iter().filter(|s| !s.starts_with('-'));
+                signals.for_each(|signal| window(format!("delete {signal}")));
+            }
+            // `write format wave [-window <w>] <file>`: the wave setup as a script for `do`.
+            ("write", ["format", "wave", .., file]) => window(format!("write {file}")),
             ("onerror", [handler]) => self.on_error = handler.to_string(),
             ("quietly", [_, ..]) => {
                 // The command loop turns it back on after this command.

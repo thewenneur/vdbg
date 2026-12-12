@@ -223,7 +223,10 @@ the design.
   `std_logic_1164` (resolution with several drivers, logical operators,
   `rising_edge`, `falling_edge`), `numeric_std` (`+ - * / rem mod`,
   comparisons, `to_integer`, `to_unsigned`, `to_signed`, `resize`,
-  `shift_left`, `shift_right`, `rotate_left`, `rotate_right`), `math_real`
+  `shift_left`, `shift_right`, `rotate_left`, `rotate_right`, on any width),
+  the operators on every kind of vector (`and` to `xnor` and `not`, also with
+  one bit and as reductions; `sll srl sla sra rol ror`; `< <= > >=`; the
+  matching `?= ?/= ?< ?<= ?> ?>=`; `minimum`, `maximum`), `math_real`
   (all of it, `uniform` with the arithmetic of the package), conversions between
   `bit` and `std_ulogic`, constants in packages.
 - `std.textio`: text files (`file_open`, `file_close`, `endfile`, `readline`,
@@ -330,8 +333,7 @@ of structs or of several dimensions, variables in a package, `inside` with
 unknown bits (gives 0 where the standard gives `x`),
 recursive tasks and functions, names into a generate block or into VHDL
 (`block.name`, a signal of an entity), string parameters (the file name of
-`$readmemh` is a literal), strengths, delays on assignments, vectors wider
-than 127 bits in arithmetic. One `` `timescale `` serves the whole design.
+`$readmemh` is a literal), strengths, delays on assignments. One `` `timescale `` serves the whole design.
 
 ## A real design: NEORV32
 
@@ -350,9 +352,9 @@ machine. No comparison with ModelSim/Questa has been made yet.
 Anything else is refused with an error that names the construct and its line;
 nothing is silently ignored. The main gaps, in the order planned:
 
-1. Arithmetic and logic operators, aggregates other than `(others => x)`,
-   and signals, on arrays whose length is only known when the simulation runs
-   (slices, variables, parameters, results, compares and `&` work, inside
+1. Aggregates other than `(others => x)`, and signals, on arrays whose
+   length is only known when the simulation runs
+   (slices, variables, parameters, results, every operator and `&` work, inside
    subprograms); `l.all` outside of a message,
    access types other than `line`, binary files, multi-dimensional arrays,
    record elements of an unconstrained type.
@@ -362,15 +364,13 @@ nothing is silently ignored. The main gaps, in the order planned:
 3. Generics, ports and guards of a `block`, configurations, aliases, deferred constants,
    shared variables.
 4. The rest of the IEEE packages (`math_complex`, `numeric_std_unsigned`,
-   `numeric_bit`, `std_logic_arith`, fixed and floating point), logic and
-   shift operators on `bit_vector`, `numeric_std` operands wider than 127 bits.
+   `numeric_bit`, `std_logic_arith`, fixed and floating point).
 5. The rest of Verilog and SystemVerilog (see "Verilog").
 6. The window: waveform files to open later, a tree of scopes.
 
 Known shortcuts are marked `shortcut:` in the code, each with the condition
 under which it must be replaced. The ones a user can meet:
 
-- `numeric_std` operands are limited to 127 bits.
 - A subprogram's body is compiled at each call, which is fast to run. Only
   one that calls itself to a depth decided by the running code is compiled
   apart and called; the depth is limited by 4 MB of stack.

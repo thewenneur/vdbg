@@ -1,0 +1,44 @@
+# vsim -c -do do <tests>/operators.do <tests>
+-- Compiling entity ops
+-- Compiling architecture a
+-- Compiling entity dyn
+-- Compiling architecture a
+-- Compiling entity wide
+-- Compiling architecture a
+# Loading ops
+# ** Note: 01101001 10000010 11011110 01011100 01111101 00100001 10100011
+#    Time: 1 ns  Iteration: 0  Process: /ops/line__18 File: <tests>/operators.vhd(28)
+# ** Note: 10110000 00010010 10110000 11110010 10110100 11010010 00010010 01011000 10110100 00000000
+#    Time: 1 ns  Iteration: 0  Process: /ops/line__18 File: <tests>/operators.vhd(30)
+# ** Note: truetruefalsefalsetruetrue
+#    Time: 1 ns  Iteration: 0  Process: /ops/line__18 File: <tests>/operators.vhd(32)
+# ** Note: 1011Z000 00010010 1011Z100 11Z10010 01001011 1001011X 1100X010 0110100X
+#    Time: 1 ns  Iteration: 0  Process: /ops/line__18 File: <tests>/operators.vhd(35)
+# ** Note: '1''0''1''1''X'truefalse
+#    Time: 1 ns  Iteration: 0  Process: /ops/line__18 File: <tests>/operators.vhd(37)
+# ** Note: 10110000 00010010 10110100 11010010 10110000 00010010 10110000 11110010 00010010 00101100 00010010
+#    Time: 1 ns  Iteration: 0  Process: /ops/line__18 File: <tests>/operators.vhd(41)
+# ** Note: 10110000 11110010 10110100 10100101 01101010 01101010 00000110 11111111 11011101 11001000 10001000 8 2 -1
+#    Time: 1 ns  Iteration: 0  Process: /ops/line__18 File: <tests>/operators.vhd(44)
+# ** Note: '1''0''1' 00000000 01101001true
+#    Time: 1 ns  Iteration: 0  Process: /ops/line__18 File: <tests>/operators.vhd(49)
+# Loading dyn
+# ** Note: 0010011111110111101011011111001011100101
+#    Time: 1 ns  Iteration: 0  Process: /dyn/line__86 File: <tests>/operators.vhd(91)
+# ** Note: 00011001110010010110010100000000110110110010100001
+#    Time: 1 ns  Iteration: 0  Process: /dyn/line__86 File: <tests>/operators.vhd(92)
+# ** Note: 10001011100111010001001110100111010100111011110011000101 101101000000000000110011011001
+#    Time: 1 ns  Iteration: 0  Process: /dyn/line__86 File: <tests>/operators.vhd(93)
+# ** Note: 00000101101100011011 00000000101100111100111111010100 false '1'
+#    Time: 1 ns  Iteration: 0  Process: /dyn/line__86 File: <tests>/operators.vhd(94)
+# Loading wide
+# ** Note: EF0123456789ABCDF0FEDCBA98765432100F1E2D3C4C5A6979 EF0123456789ABCDEEFEDCBA98765432100F1E2D3C4A5A6977 EF0123456789ABCDEFFEDCBA98765432100F1E2D3C4B5A6979 00000000000000000100000000000000000000000000FFFFFF
+#    Time: 1 ns  Iteration: 0  Process: /wide/line__107 File: <tests>/operators.vhd(117)
+# ** Note: 000000000000000000EF0123456789ABCDEFFEDCBA996555564477CB1E71C505142297530ECA8663503D4B6987A5C35A6978 00000000000000000000000000000000EF0123456789ABCDEF 000000000000000000FEDCBA9787530DDBA6713C06D2AE9B89 00000000000000000000000000000000000000000000000270
+#    Time: 1 ns  Iteration: 0  Process: /wide/line__107 File: <tests>/operators.vhd(119)
+# ** Note: truefalsetruefalse DB97530ECA864201E3C5A7896B4D2F00000000000000000000 0000000000000000000000000778091A2B3C4D5E6F7FF6E5D4 3FEDCBA98765432100F1E2D3C4B5A6978
+#    Time: 1 ns  Iteration: 0  Process: /wide/line__107 File: <tests>/operators.vhd(120)
+# ** Note: FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF1 7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFA E6666666666666666666666666666666667 FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFD 00000000000000000000000000000000002 80000000000000000000000000000000001 00000000000000000000000000000000005true -5 7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
+#    Time: 1 ns  Iteration: 0  Process: /wide/line__107 File: <tests>/operators.vhd(123)
+# ** Note: 00000000000000000000000000000000 FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFE00000000000000000000000000000001 00000000000000000000000000000000 2147483647 0000000000000000000000000000000000004D '1'
+#    Time: 1 ns  Iteration: 0  Process: /wide/line__107 File: <tests>/operators.vhd(127)

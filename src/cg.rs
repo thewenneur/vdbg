@@ -2140,18 +2140,19 @@ impl<'a> Fx<'_, 'a, '_> {
         };
         let (ty, v) = self.expr(&operand, want)?;
         let cls = self.cx.cls(&ty);
-        let size = V::K(ty.size() as i64);
+        let size = self.size_v(&ty);
+        let bits = self.bits(&ty);
         let v = match (op.kind(), cls) {
             (K::PLUS, Cls::Int | Cls::Time | Cls::Real) => v,
             (K::MINUS, Cls::Real) => self.real(rt::R_SUB, V::K(0), v),
             (K::ABS_KW, Cls::Real) => self.real(rt::R_ABS, v, V::K(0)),
             (K::MINUS, Cls::Int | Cls::Time) => self.ibin(Op::Sub, V::K(0), v),
-            (K::MINUS, Cls::Sgn) => {
-                let out = self.temp(ty.size());
+            (K::MINUS | K::ABS_KW, Cls::Sgn) => {
+                let out = self.temp_v(size);
                 self.call(
                     rt::rt_num_bin as *const () as usize,
                     &[
-                        V::K(1),
+                        V::K(if op.kind() == K::MINUS { 1 } else { 6 }),
                         out,
                         size,
                         V::K(0),
@@ -2174,9 +2175,27 @@ impl<'a> Fx<'_, 'a, '_> {
                 self.load_at(at, &ty)
             }
             (K::NOT_KW, Cls::LVec | Cls::Uns | Cls::Sgn) => {
-                let out = self.temp(ty.size());
+                let out = self.temp_v(size);
                 self.call(rt::rt_vec_not as *const () as usize, &[out, v, size]);
                 out
+            }
+            (K::NOT_KW, _) if bits => {
+                let out = self.temp_v(size);
+                self.call(rt::rt_bits_not as *const () as usize, &[out, v, size]);
+                out
+            }
+            // VHDL-2008: an operator before a vector of bits combines them.
+            (K::AND_KW | K::OR_KW | K::XOR_KW | K::NAND_KW | K::NOR_KW | K::XNOR_KW, _) if bits => {
+                let elem = ty.arr().ok_or("internal: not an array")?.elem.clone();
+                let (table, start) = match op.kind() {
+                    K::AND_KW | K::NAND_KW => (&rt::BIT_LOGIC[0], 1),
+                    K::OR_KW | K::NOR_KW => (&rt::BIT_LOGIC[1], 0),
+                    _ => (&rt::BIT_LOGIC[2], 0),
+                };
+                let args = [V::K(table.as_ptr() as i64), v, size, V::K(start)];
+                let v = self.call(rt::rt_vec_reduce as *const () as usize, &args);
+                let negate = matches!(op.kind(), K::NAND_KW | K::NOR_KW | K::XNOR_KW) as i64;
+                return Ok((elem, self.ibin(Op::Xor, v, V::K(negate))));
             }
             (K::QQ, Cls::Logic) => return Ok((self.bool_ty(), self.is_one(v))),
             // VHDL-2008: an operator before a vector combines its elements.
@@ -2286,6 +2305,15 @@ impl<'a> Fx<'_, 'a, '_> {
         let scalar = !lt.composite() && !rt_.composite();
         let (ls, rs) = (lt.extent(), rt_.extent());
         let dynamic = lt.dynamic() || rt_.dynamic();
+        if matches!(
+            opk,
+            K::SLL_KW | K::SRL_KW | K::SLA_KW | K::SRA_KW | K::ROL_KW | K::ROR_KW
+        ) {
+            return self.shift(n, opk, (lt, lv), (rt_, rv));
+        }
+        if matches!(opk, K::QEQ | K::QNEQ | K::QLT | K::QLTE | K::QGT | K::QGTE) {
+            return self.matching(n, opk, (lt, lv), (rt_, rv));
+        }
         let op = match opk {
             K::PLUS => Op::Add,
             K::MINUS => Op::Sub,
@@ -2319,15 +2347,6 @@ impl<'a> Fx<'_, 'a, '_> {
                         _ => self.call(rt::rt_pow as *const () as usize, &[lv, rv]),
                     },
                 ));
-            }
-            K::SLL_KW | K::SRL_KW if numeric(lc) && rc == Cls::Int && !dynamic => {
-                let out = self.temp(ls);
-                let right = V::K((opk == K::SRL_KW) as i64);
-                self.call(
-                    rt::rt_num_shift as *const () as usize,
-                    &[right, out, lv, V::K(ls as i64), V::K(0), rv],
-                );
-                return Ok((lt, out));
             }
             _ => return self.unsupported(n, &format!("the operator `{}`", op.text())),
         };
@@ -2380,6 +2399,21 @@ impl<'a> Fx<'_, 'a, '_> {
                     V::K(0)
                 };
                 self.ibin(Op::Xor, eq, V::K((op == Op::Ne) as i64))
+            } else if lt
+                .arr()
+                .zip(rt_.arr())
+                .is_some_and(|(a, b)| a.elem == b.elem && matches!(a.elem, Ty::Enum(_)))
+            {
+                // Arrays of enumeration values: by element from the left.
+                let code = [Op::Lt, Op::Le, Op::Gt, Op::Ge]
+                    .iter()
+                    .position(|o| *o == op)
+                    .unwrap() as i64;
+                let (a, b) = (self.size_v(&lt), self.size_v(&rt_));
+                self.call(
+                    rt::rt_arr_cmp as *const () as usize,
+                    &[V::K(code + 2), lv, a, rv, b],
+                )
             } else {
                 return self.unsupported(n, &format!("`{}` on these types", n.text()));
             };
@@ -2389,14 +2423,6 @@ impl<'a> Fx<'_, 'a, '_> {
             op,
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::Mod
         );
-        if dynamic {
-            // shortcut: comparisons and `&` only; give the lengths to the kernel's vector
-            // operations as values when a design computes on such vectors.
-            return self.unsupported(
-                n,
-                "this operator on a vector whose size is only known when the simulation runs",
-            );
-        }
         let division = matches!(op, Op::Div | Op::Rem | Op::Mod);
         if division && matches!(rv, V::K(0)) && rc == Cls::Int {
             return self.err(n, "division by zero");
@@ -2437,20 +2463,32 @@ impl<'a> Fx<'_, 'a, '_> {
                 Ok((Ty::Int(i64::MIN), self.ibin(op, lv, rv)))
             }
             _ if is_num && arith => {
-                // The result lengths of numeric_std.
+                // The result lengths of numeric_std; an integer operand has none of its own.
+                let la = if numeric(lc) {
+                    self.size_v(&lt)
+                } else {
+                    V::K(0)
+                };
+                let ra = if numeric(rc) {
+                    self.size_v(&rt_)
+                } else {
+                    V::K(0)
+                };
                 let len = match (op, numeric(lc), numeric(rc)) {
-                    (Op::Add | Op::Sub, _, _) => {
-                        ls.max(rs * numeric(rc) as u32).max(ls * numeric(lc) as u32)
-                    }
-                    (Op::Mul, true, true) => ls + rs,
-                    (Op::Mul, true, false) => 2 * ls,
-                    (Op::Mul, false, _) => 2 * rs,
-                    (Op::Rem | Op::Mod, true, true) => rs,
-                    (_, true, _) => ls,
-                    _ => rs,
+                    (Op::Add | Op::Sub, _, _) => match (la, ra) {
+                        (V::K(a), V::K(b)) => V::K(a.max(b)),
+                        _ => self.call(rt::rt_max as *const () as usize, &[la, ra]),
+                    },
+                    (Op::Mul, true, true) => self.ibin(Op::Add, la, ra),
+                    (Op::Mul, true, false) => self.ibin(Op::Mul, la, V::K(2)),
+                    (Op::Mul, false, _) => self.ibin(Op::Mul, ra, V::K(2)),
+                    (Op::Rem | Op::Mod, true, true) => ra,
+                    (_, true, _) => la,
+                    _ => ra,
                 };
                 let vec = if numeric(lc) { &lt } else { &rt_ };
-                let ty = vec.arr().unwrap().with(len as i64 - 1, true, len);
+                let left = self.ibin(Op::Sub, len, V::K(1));
+                let ty = self.sized(&vec.arr().unwrap().clone(), left, true, len);
                 let (a, b) = (
                     self.num_operand(n, &lt, lv)?,
                     self.num_operand(n, &rt_, rv)?,
@@ -2459,13 +2497,13 @@ impl<'a> Fx<'_, 'a, '_> {
                     .iter()
                     .position(|o| *o == op)
                     .unwrap();
-                let out = self.temp(len);
+                let out = self.temp_v(len);
                 self.call(
                     rt::rt_num_bin as *const () as usize,
                     &[
                         V::K(code as i64),
                         out,
-                        V::K(len as i64),
+                        len,
                         a[0],
                         a[1],
                         a[2],
@@ -2497,15 +2535,158 @@ impl<'a> Fx<'_, 'a, '_> {
                     let at = self.ibin(Op::Add, table, at);
                     return Ok((lt.clone(), self.load_at(at, &lt)));
                 }
-                if ls != rs {
+                if !dynamic && ls != rs {
                     return self.err(n, "operands of different lengths");
                 }
-                let out = self.temp(ls);
+                self.same_size(n, &lt, &rt_)?;
+                let size = self.size_v(&lt);
+                let out = self.temp_v(size);
                 self.call(
                     rt::rt_vec_logic as *const () as usize,
-                    &[table, out, lv, rv, V::K(ls as i64)],
+                    &[table, out, lv, rv, size],
                 );
                 Ok((lt, out))
+            }
+            _ if !arith => {
+                // Vectors of `bit` or `boolean`, and (VHDL-2008) a vector with one element.
+                let elem = |t: &Ty| t.arr().map(|a| a.elem.clone());
+                let (vec, v, one) = match (elem(&lt), elem(&rt_)) {
+                    (Some(e), None) if e == rt_ => (&lt, lv, Some(rv)),
+                    (None, Some(e)) if e == lt => (&rt_, rv, Some(lv)),
+                    (Some(a), Some(b)) if a == b => (&lt, lv, None),
+                    _ => return self.unsupported(n, &format!("`{}` on these types", n.text())),
+                };
+                let index = [
+                    K::AND_KW,
+                    K::OR_KW,
+                    K::XOR_KW,
+                    K::NAND_KW,
+                    K::NOR_KW,
+                    K::XNOR_KW,
+                ]
+                .iter()
+                .position(|k| *k == opk)
+                .ok_or("internal: not a logical operator")?;
+                let table = if self.bits(vec) {
+                    &rt::BIT_LOGIC[index]
+                } else if matches!(self.cx.cls(vec), Cls::LVec | Cls::Uns | Cls::Sgn) {
+                    [&rt::AND, &rt::OR, &rt::XOR, &rt::NAND, &rt::NOR, &rt::XNOR][index]
+                } else {
+                    return self.unsupported(n, &format!("`{}` on these types", n.text()));
+                };
+                let table = V::K(table.as_ptr() as i64);
+                let size = self.size_v(vec);
+                let out = self.temp_v(size);
+                match one {
+                    Some(one) => self.call(
+                        rt::rt_vec_logic_one as *const () as usize,
+                        &[table, out, v, one, size],
+                    ),
+                    None => {
+                        self.same_size(n, &lt, &rt_)?;
+                        self.call(
+                            rt::rt_vec_logic as *const () as usize,
+                            &[table, out, lv, rv, size],
+                        )
+                    }
+                };
+                Ok((vec.clone(), out))
+            }
+            _ => self.unsupported(n, &format!("`{}` on these types", n.text())),
+        }
+    }
+
+    /// Whether `ty` is a vector of `bit` or of `boolean`.
+    fn bits(&self, ty: &Ty) -> bool {
+        ty.arr()
+            .is_some_and(|a| matches!(self.cx.cls(&a.elem), Cls::Bit | Cls::Bool))
+    }
+
+    /// `sll`, `srl`, `sla`, `sra`, `rol`, `ror`: on vectors of bits, of std_ulogic, and on
+    /// the numbers of numeric_std.
+    fn shift(&mut self, n: &SyntaxNode, opk: K, l: (Ty, V), r: (Ty, V)) -> R<(Ty, V)> {
+        let (zero, mode) = match self.cx.cls(&l.0) {
+            Cls::Uns => (2, 1),
+            Cls::Sgn => (2, 2),
+            Cls::LVec => (2, 0),
+            _ if self.bits(&l.0) => (0, 0),
+            _ => return self.unsupported(n, &format!("`{}` on these types", n.text())),
+        };
+        if self.cx.cls(&r.0) != Cls::Int {
+            return self.err(n, "a shift takes an integer count");
+        }
+        let op = [
+            K::SLL_KW,
+            K::SRL_KW,
+            K::SLA_KW,
+            K::SRA_KW,
+            K::ROL_KW,
+            K::ROR_KW,
+        ]
+        .iter()
+        .position(|k| *k == opk)
+        .ok_or("internal: not a shift")?;
+        let size = self.size_v(&l.0);
+        let out = self.temp_v(size);
+        self.call(
+            rt::rt_arr_shift as *const () as usize,
+            &[V::K(op as i64), out, l.1, size, r.1, V::K(zero), V::K(mode)],
+        );
+        Ok((l.0, out))
+    }
+
+    /// The matching operators of VHDL-2008 (`?=`, `?<`, ...): their result is a bit or a
+    /// std_ulogic, and '-' matches anything.
+    fn matching(&mut self, n: &SyntaxNode, opk: K, l: (Ty, V), r: (Ty, V)) -> R<(Ty, V)> {
+        let ((lt, lv), (rt_, rv)) = (l, r);
+        let (lc, rc) = (self.cx.cls(&lt), self.cx.cls(&rt_));
+        let code = [K::QEQ, K::QNEQ, K::QLT, K::QLTE, K::QGT, K::QGTE]
+            .iter()
+            .position(|k| *k == opk)
+            .ok_or("internal: not a matching operator")? as i64;
+        let numeric = |c: Cls| matches!(c, Cls::Uns | Cls::Sgn);
+        if (numeric(lc) && (numeric(rc) || rc == Cls::Int)) || (lc == Cls::Int && numeric(rc)) {
+            let vec = if numeric(lc) { &lt } else { &rt_ };
+            let elem = vec.arr().ok_or("internal: not an array")?.elem.clone();
+            let (a, b) = (
+                self.num_operand(n, &lt, lv)?,
+                self.num_operand(n, &rt_, rv)?,
+            );
+            let v = self.call(
+                rt::rt_num_match as *const () as usize,
+                &[V::K(code), a[0], a[1], a[2], b[0], b[1], b[2]],
+            );
+            return Ok((elem, v));
+        }
+        let op = [Op::Eq, Op::Ne, Op::Lt, Op::Le, Op::Gt, Op::Ge][code as usize];
+        match (lc, rc) {
+            (Cls::Bit | Cls::Bool, _) if lc == rc => Ok((lt, self.ibin(op, lv, rv))),
+            (Cls::Logic, Cls::Logic) if code >= 2 => {
+                let v = self.call(
+                    rt::rt_logic_order as *const () as usize,
+                    &[V::K(code), lv, rv],
+                );
+                Ok((lt, v))
+            }
+            (Cls::Logic, Cls::Logic) | (Cls::LVec, Cls::LVec) if code < 2 => {
+                self.same_size(n, &lt, &rt_)?;
+                let size = self.size_v(&lt);
+                let (a, b) = (self.addr_of(&lt, lv), self.addr_of(&rt_, rv));
+                let v = self.call(
+                    rt::rt_match as *const () as usize,
+                    &[a, b, size, V::K(code)],
+                );
+                let elem = lt.arr().map_or(lt.clone(), |a| a.elem.clone());
+                Ok((elem, v))
+            }
+            _ if code < 2
+                && self.bits(&lt)
+                && lt.arr().map(|a| &a.elem) == rt_.arr().map(|a| &a.elem) =>
+            {
+                let (a, b) = (self.size_v(&lt), self.size_v(&rt_));
+                let eq = self.call(rt::rt_arr_eq as *const () as usize, &[lv, a, rv, b]);
+                let elem = lt.arr().ok_or("internal: not an array")?.elem.clone();
+                Ok((elem, self.ibin(Op::Xor, eq, V::K(code))))
             }
             _ => self.unsupported(n, &format!("`{}` on these types", n.text())),
         }
@@ -2865,12 +3046,76 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             "maximum" | "minimum" => {
                 argc(self, 2)?;
-                let (ty, a) = self.expr(&args[0], None)?;
-                let (_, b) = self.expr(&args[1], Some(&ty))?;
-                if !matches!(ty, Ty::Int(_) | Ty::Time | Ty::Enum(_)) {
-                    return self.unsupported(n, &format!("`{name}` on this type"));
+                let (mut ty, mut a, tb, mut b);
+                if needs_ctx(&args[0]) && !needs_ctx(&args[1]) {
+                    (tb, b) = self.expr(&args[1], None)?;
+                    (ty, a) = self.expr(&args[0], Some(&tb))?;
+                } else {
+                    (ty, a) = self.expr(&args[0], None)?;
+                    (tb, b) = self.expr(&args[1], Some(&ty))?;
                 }
-                let first = self.ibin(if name == "maximum" { Op::Gt } else { Op::Lt }, a, b);
+                let larger = name == "maximum";
+                let (ca, cb) = (self.cx.cls(&ty), self.cx.cls(&tb));
+                let numeric = |c: Cls| matches!(c, Cls::Uns | Cls::Sgn);
+                let first = if numeric(ca) || numeric(cb) {
+                    // numeric_std: both at the longer length, an integer at that of the vector.
+                    let vec = if numeric(ca) { ty.clone() } else { tb.clone() };
+                    let signed = V::K((self.cx.cls(&vec) == Cls::Sgn) as i64);
+                    if ty.dynamic() || tb.dynamic() {
+                        return self
+                            .unsupported(n, &format!("`{name}` on vectors sized by the code"));
+                    }
+                    let len = match (numeric(ca), numeric(cb)) {
+                        (true, true) => ty.size().max(tb.size()),
+                        _ => vec.size(),
+                    };
+                    let out =
+                        vec.arr()
+                            .ok_or("internal: not an array")?
+                            .with(len as i64 - 1, true, len);
+                    for (t, v) in [(&ty, &mut a), (&tb, &mut b)] {
+                        let wide = self.temp(len);
+                        match self.cx.cls(t) {
+                            Cls::Int => self.call(
+                                rt::rt_num_from_int as *const () as usize,
+                                &[wide, V::K(len as i64), *v],
+                            ),
+                            Cls::Uns | Cls::Sgn => self.call(
+                                rt::rt_num_resize as *const () as usize,
+                                &[wide, V::K(len as i64), *v, V::K(t.size() as i64), signed],
+                            ),
+                            _ => return self.unsupported(n, &format!("`{name}` on these types")),
+                        };
+                        *v = wide;
+                    }
+                    ty = out;
+                    let len = V::K(len as i64);
+                    self.call(
+                        rt::rt_num_cmp as *const () as usize,
+                        &[
+                            V::K(if larger { 4 } else { 2 }),
+                            a,
+                            len,
+                            signed,
+                            b,
+                            len,
+                            signed,
+                        ],
+                    )
+                } else if ty == Ty::Real && tb == Ty::Real {
+                    let (x, y) = if larger { (b, a) } else { (a, b) };
+                    self.real(rt::R_LT, x, y)
+                } else if matches!(ty, Ty::Int(_) | Ty::Time | Ty::Enum(_)) {
+                    self.ibin(if larger { Op::Gt } else { Op::Lt }, a, b)
+                } else if ty == tb && ty.arr().is_some_and(|x| matches!(x.elem, Ty::Enum(_))) {
+                    let size = self.size_v(&ty);
+                    self.call(
+                        rt::rt_arr_cmp as *const () as usize,
+                        &[V::K(if larger { 4 } else { 2 }), a, size, b, size],
+                    )
+                } else {
+                    return self.unsupported(n, &format!("`{name}` on this type"));
+                };
                 Ok((
                     ty,
                     match (first, a, b) {
@@ -3665,7 +3910,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         None
                     };
                     let (ty, v) = self.expr(arg, want.as_ref())?;
-                    let len = V::K(ty.size() as i64);
+                    let len = self.size_v(&ty);
                     let mut builtin = true;
                     match (self.cx.cls(&ty), &ty) {
                         (Cls::Int, _) => self.call(rt::rt_msg_int as *const () as usize, &[v]),

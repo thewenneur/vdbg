@@ -404,10 +404,7 @@ const IGNORED: [&str; 14] = [
 ];
 
 /// The commands of ModelSim that are known and not there yet: a warning, and the script goes on.
-const MISSING: [&str; 14] = [
-    "force",
-    "noforce",
-    "examine",
+const MISSING: [&str; 11] = [
     "when",
     "bp",
     "bd",
@@ -531,8 +528,15 @@ impl Session {
         }
     }
 
+    /// Sets `$now`: the time of the simulation, in ns.
+    fn now(&self, tcl: &mut tcl::Interp) {
+        let fs = self.design.as_ref().map_or(0, |d| d.k.now);
+        tcl.set("now", &(fs as f64 / rt::FS_PER_NS as f64).to_string());
+    }
+
     /// Runs a script: the code of the process if the script ends it.
     fn script(&mut self, tcl: &mut tcl::Interp, text: &str) -> Option<u8> {
+        self.now(tcl);
         let done = match tcl.eval_top(self, text) {
             Err(tcl::Flow::Error(message)) => {
                 say(&format!("** Error: {message}"));
@@ -594,6 +598,7 @@ impl tcl::Host for Session {
                     self.ended = true;
                     println!("# End time: {}  Errors: {}", rt::fmt_time(k.now), k.errors);
                 }
+                self.now(tcl);
             }
             // `quit -sim` ends the simulation, not the session.
             ("quit" | "exit", rest) if rest.contains(&"-sim") => self.design = None,
@@ -612,6 +617,120 @@ impl tcl::Host for Session {
                 }
             }
             ("echo", text) => say(&text.join(" ")),
+            // `examine [-hex | -radix hex ...] <signal>...`: the values now.
+            ("examine" | "exa", _) => {
+                let Some(design) = &mut self.design else {
+                    return no_design();
+                };
+                let (mut radix, mut values) = ("symbolic", vec![]);
+                let mut words = words.iter();
+                while let Some(word) = words.next() {
+                    match word.trim_start_matches('-') {
+                        _ if !word.starts_with('-') => {
+                            let Some(probe) = design.k.probe(word).cloned() else {
+                                return fail(format!("examine: no signal `{word}`"));
+                            };
+                            values.push(design.k.examine(&probe, radix));
+                        }
+                        "radix" => radix = words.next().copied().unwrap_or("symbolic"),
+                        "time" | "delta" | "name" | "expr" => _ = words.next(),
+                        "hex" | "hexadecimal" => radix = "hex",
+                        "bin" | "binary" => radix = "binary",
+                        "oct" | "octal" => radix = "octal",
+                        "dec" | "decimal" => radix = "decimal",
+                        "unsigned" => radix = "unsigned",
+                        _ => radix = "symbolic",
+                    }
+                    if radix == "hexadecimal" {
+                        radix = "hex";
+                    }
+                }
+                return Some(Ok(values.join(" ")));
+            }
+            // `force [-freeze | -deposit] <signal> <value> [<time>] [, <value> <time>]...
+            // [-repeat <time>] [-cancel <time>]`.
+            ("force", _) => {
+                let Some(design) = &mut self.design else {
+                    return no_design();
+                };
+                let k = &mut design.k;
+                let (mut deposit, mut period, mut cancel) = (false, 0, None);
+                let (mut signal, mut steps) = (None, Vec::<(&str, u64)>::new());
+                let mut step: Vec<&str> = vec![];
+                // A comma ends a value and its time, with or without spaces around it.
+                let spaced = words.join(" ").replace(',', " , ");
+                let mut words = spaced.split_whitespace().chain([","]).peekable();
+                // The time after an option, with its unit when it is a word of its own.
+                let after = |words: &mut std::iter::Peekable<_>| -> Result<u64, String> {
+                    let number: Option<&str> = words.next();
+                    let unit = words.next_if(|w: &&str| parse_time(&["1", w]).is_some());
+                    let words: Vec<&str> = number.into_iter().chain(unit).collect();
+                    parse_time(&words).ok_or(format!("force: invalid time `{}`", words.join(" ")))
+                };
+                let time = |text: Option<&str>, unit: &str| {
+                    let words: Vec<&str> = text.into_iter().chain([unit]).collect();
+                    parse_time(&words).ok_or(format!("force: invalid time `{}`", words.concat()))
+                };
+                while let Some(word) = words.next() {
+                    let done = match word {
+                        "-freeze" | "-drive" => Ok(()),
+                        "-deposit" => {
+                            deposit = true;
+                            Ok(())
+                        }
+                        "-repeat" | "-r" => after(&mut words).map(|t| period = t),
+                        "-cancel" => after(&mut words).map(|t| cancel = Some(t)),
+                        "," => match std::mem::take(&mut step).as_slice() {
+                            [] => Ok(()),
+                            [value] => {
+                                steps.push((*value, 0));
+                                Ok(())
+                            }
+                            [value, at] => time(Some(*at), "").map(|t| steps.push((*value, t))),
+                            [value, at, unit] => {
+                                time(Some(*at), unit).map(|t| steps.push((*value, t)))
+                            }
+                            more => Err(format!("force: too many words in `{}`", more.join(" "))),
+                        },
+                        _ if signal.is_none() => {
+                            signal = Some(word);
+                            Ok(())
+                        }
+                        _ => {
+                            step.push(word);
+                            Ok(())
+                        }
+                    };
+                    if let Err(e) = done {
+                        return fail(e);
+                    }
+                }
+                let Some(probe) = signal.and_then(|s| k.probe(s)).cloned() else {
+                    return fail(format!("force: no signal `{}`", signal.unwrap_or_default()));
+                };
+                let mut values = vec![];
+                for (value, at) in steps {
+                    match k.parse(&probe, value) {
+                        Ok(bytes) => values.push((at, bytes)),
+                        Err(e) => return fail(format!("force: {e}")),
+                    }
+                }
+                if values.is_empty() {
+                    return fail("force: a value is missing".into());
+                }
+                k.force((probe.net, probe.off), values, period, cancel, deposit);
+            }
+            ("noforce", signals) => {
+                let Some(design) = &mut self.design else {
+                    return no_design();
+                };
+                for signal in signals {
+                    let Some(probe) = design.k.probe(signal).cloned() else {
+                        return fail(format!("noforce: no signal `{signal}`"));
+                    };
+                    design.k.noforce(probe.net, probe.off, probe.len);
+                }
+            }
             ("vlib" | "vmap" | "vcom" | "vlog" | "vdel", _) => {
                 let done = match name {
                     "vlib" => vlib(args),
@@ -628,6 +747,7 @@ impl tcl::Host for Session {
             }
             ("vsim", _) => match self.vsim(args) {
                 Ok(scripts) => {
+                    self.now(tcl);
                     for script in scripts {
                         if let Err(e) = tcl.eval(self, &script) {
                             return Some(Err(e));

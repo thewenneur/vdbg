@@ -1,0 +1,18 @@
+# vsim -c -do do <tests>/force.do <tests>
+-- Compiling entity counter
+-- Compiling architecture rtl
+-- Compiling entity counter_tb
+-- Compiling architecture sim
+# Loading counter
+# before: clk=U count=UUUUUUUU now=0
+# t=30 count=00000010 hex=02 dec=2 uns=2 rst=0
+# t=70 count=00000110 06 1
+# forced: 11110000 240
+# t=90 still forced: 11110000
+# t=110 released: 00001010
+# t=140 en=0: 00001010
+# deposit: 00000011
+# t=240 11
+# 1 force: `12` is not a value for `/counter/count`
+# 1 force: no signal `nosuch`
+# 1 examine: no signal `nosuch`

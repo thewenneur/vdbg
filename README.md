@@ -65,8 +65,17 @@ whole command line:
   `run [-all | <time> [unit]]`, `vcd file <path>`, `echo`, `do <file>
   [arguments]` (`$1`, `$2`... and `$argc` in the file), `onerror {commands}`
   (`resume` goes on with the next command), `quietly`, `quit [-sim] [-code
-  <n>]`. `log`, `add wave` and the like are accepted and do nothing; `force`,
-  `examine`, `when`, `bp` are not there yet and give a warning.
+  <n>]`. `log`, `add wave` and the like are accepted and do nothing; `when`,
+  `bp`, `step` are not there yet and give a warning.
+- Debugging: `examine [-binary | -hex | -octal | -decimal | -unsigned | -radix
+  <r>] <signal>...` returns the values, `force [-freeze | -deposit] <signal>
+  <value> [<time>] [, <value> <time>]... [-repeat <time>] [-cancel <time>]`
+  and `noforce <signal>...` as in ModelSim, so `force clk 0 0, 1 5 ns -repeat
+  10 ns` makes a clock and a design runs with no testbench. Values are `1010`,
+  `16#A5`, `8'hA5`, a number or an enumeration literal; signals are named
+  `/top/u1/sig`, `sim:/top/sig`, or from the top, `sig`. `$now` is the time in
+  ns. The text `examine` returns was not compared with ModelSim's; `-drive` is
+  taken as `-freeze`.
 - Tcl: variables and arrays, `$env(NAME)`, `proc`, `if`, `for`, `foreach`,
   `while`, `switch`, `expr`, `catch`, `error`, `return`, `eval`, `uplevel`,
   `upvar`, `global`, `source`, lists (`list`, `lindex`, `lappend`, `lsort`,
@@ -246,7 +255,7 @@ nothing is silently ignored. The main gaps, in the order planned:
 4. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,
    `std_logic_arith`, fixed and floating point).
 5. The rest of Verilog and SystemVerilog (see "Verilog").
-6. `force`, `examine`, breakpoints, and the GUI.
+6. `when`, breakpoints, and the GUI.
 
 Known shortcuts are marked `shortcut:` in the code, each with the condition
 under which it must be replaced. The ones a user can meet:

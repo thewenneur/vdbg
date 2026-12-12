@@ -20,6 +20,7 @@ pub enum Kind {
 
 /// A named part of a net that is written to the waveform file: a signal, a
 /// port, or one element of a record or of a small array.
+#[derive(Clone)]
 pub struct Probe {
     pub name: String,
     pub net: u32,
@@ -40,6 +41,8 @@ pub struct Net {
     pub waits: Vec<u32>,
     pub resolved: bool,
     dirty: bool,
+    /// What `force` holds: the offset and the bytes of each part that is forced.
+    forced: Vec<(usize, Vec<u8>)>,
     /// The bytes that the current batch of transactions touches.
     touched: (usize, usize),
     /// The bytes where `prev` still differs from `cur` since the last event.
@@ -95,6 +98,20 @@ pub struct Wait {
 enum Ev {
     Drv(u32),
     Proc(u32, u64),
+    /// A step of a `force`: the force, and which of its values.
+    Force(u32, u32),
+}
+
+/// A `force` of the user on part of a net: its values in turn, again every `period` if not 0.
+struct Force {
+    net: u32,
+    off: usize,
+    /// An empty value ends the force.
+    values: Vec<Vec<u8>>,
+    period: u64,
+    /// `-deposit`: until the next transaction of a driver.
+    deposit: bool,
+    live: bool,
 }
 
 #[derive(Default)]
@@ -116,6 +133,7 @@ pub struct Kernel {
     /// Transactions for the next delta cycle: driver, offset, length. The bytes are in the driver's `next`.
     delta_q: Vec<(u32, u32, u32)>,
     timed: BinaryHeap<Reverse<(u64, u64, Ev)>>,
+    forces: Vec<Force>,
     seq: u64,
     runnable: Vec<u32>,
     cur_proc: u32,
@@ -206,6 +224,7 @@ impl Kernel {
             waits: vec![],
             resolved,
             dirty: false,
+            forced: vec![],
             touched: (0, 0),
             stale: (0, 0),
         });
@@ -424,6 +443,7 @@ impl Kernel {
             }
             self.cycle += 1;
             let mut updates = std::mem::take(&mut self.delta_q);
+            let mut forced = vec![];
             while self
                 .timed
                 .peek()
@@ -451,9 +471,13 @@ impl Kernel {
                             self.runnable.push(p);
                         }
                     }
+                    Ev::Force(force, step) => forced.push((force, step)),
                 }
             }
             self.update(updates, self.cycle);
+            for (force, step) in forced {
+                self.force_step(force, step, self.cycle);
+            }
             self.run_procs();
         }
         if let Some(u) = until.filter(|_| !self.finished) {
@@ -464,6 +488,260 @@ impl Kernel {
             let _ = w.flush();
         }
         self.transcript("");
+    }
+
+    /// `force`: part of a net takes `values` in turn, each after its delay from now, again
+    /// every `period` if it is not 0, until `cancel` from now if given or `noforce`.
+    pub fn force(
+        &mut self,
+        (net, off): (u32, usize),
+        values: Vec<(u64, Vec<u8>)>,
+        period: u64,
+        cancel: Option<u64>,
+        deposit: bool,
+    ) {
+        self.init();
+        // It replaces a force on the same part; the value stays until its first step.
+        for f in self
+            .forces
+            .iter_mut()
+            .filter(|f| f.net == net && f.off == off)
+        {
+            f.live = false;
+        }
+        let id = self.forces.len() as u32;
+        let mut steps: Vec<(u64, Vec<u8>)> = values;
+        steps.extend(cancel.map(|after| (after, vec![])));
+        self.forces.push(Force {
+            net,
+            off,
+            values: steps.iter().map(|s| s.1.clone()).collect(),
+            period,
+            deposit,
+            live: true,
+        });
+        for (step, (delay, value)) in steps.iter().enumerate() {
+            // The end of a force does not come again with the period.
+            if *delay == 0 && !value.is_empty() {
+                // What it wakes runs in the next cycle, and sees the event there.
+                self.force_step(id, step as u32, self.cycle + 1);
+            } else {
+                self.seq += 1;
+                let event = Ev::Force(id, step as u32);
+                self.timed
+                    .push(Reverse((self.now + delay, self.seq, event)));
+            }
+        }
+    }
+
+    /// `noforce`: the drivers of this part of a net have it again.
+    pub fn noforce(&mut self, net: u32, off: usize, len: usize) {
+        self.init();
+        for f in self
+            .forces
+            .iter_mut()
+            .filter(|f| f.net == net && f.off == off)
+        {
+            f.live = false;
+        }
+        let n = &mut self.nets[net as usize];
+        let before = n.forced.len();
+        n.forced
+            .retain(|(at, bytes)| *at != off || bytes.len() != len);
+        if n.forced.len() != before {
+            n.touched = (off, off + len);
+            self.settle(net as usize, self.cycle + 1);
+        }
+    }
+
+    fn force_step(&mut self, id: u32, step: u32, stamp: u64) {
+        let f = &self.forces[id as usize];
+        if !f.live {
+            return;
+        }
+        let (net, off, period, deposit) = (f.net, f.off, f.period, f.deposit);
+        let value = f.values[step as usize].clone();
+        if value.is_empty() {
+            let len = f.values[0].len();
+            return self.noforce(net, off, len);
+        }
+        if period > 0 {
+            self.seq += 1;
+            let event = Ev::Force(id, step);
+            self.timed
+                .push(Reverse((self.now + period, self.seq, event)));
+        }
+        let n = &mut self.nets[net as usize];
+        n.forced
+            .retain(|(at, bytes)| *at != off || bytes.len() != value.len());
+        n.touched = (off, off + value.len());
+        n.forced.push((off, value));
+        self.settle(net as usize, stamp);
+        if deposit {
+            self.nets[net as usize].forced.pop();
+        }
+    }
+
+    /// The probe of this name: `/top/dut/signal`, also written `sim:/top/dut/signal`,
+    /// `top.dut.signal`, or without the top.
+    pub fn probe(&self, name: &str) -> Option<&Probe> {
+        let name = name.strip_prefix("sim:").unwrap_or(name);
+        // The dots of a hierarchical name of Verilog; those of a record element stay.
+        let slashes = name.replace('.', "/");
+        let top = self.probes.first()?.name.trim_start_matches('/');
+        let top = top.split('/').next().unwrap_or_default();
+        [name.to_string(), slashes]
+            .iter()
+            .flat_map(|n| {
+                let n = n.trim_start_matches('/');
+                [format!("/{n}"), format!("/{top}/{n}")]
+            })
+            .find_map(|wanted| {
+                let same = |p: &&Probe| {
+                    let have = p.name.trim_start_matches('/');
+                    format!("/{have}").eq_ignore_ascii_case(&wanted)
+                };
+                self.probes.iter().find(same)
+            })
+    }
+
+    /// `examine`: the value of a probe now, in a radix: `symbolic`, `binary`, `hex`, `octal`,
+    /// `decimal` or `unsigned`.
+    /// shortcut: plain digits for VHDL and Verilog alike; not compared with ModelSim.
+    pub fn examine(&mut self, probe: &Probe, radix: &str) -> String {
+        self.init();
+        let (cur, _) = self.net_bytes(probe.net as usize);
+        let bytes = &cur[probe.off..probe.off + probe.len];
+        let number = |v: i64, bits: u32| match radix {
+            "hex" => format!("{:X}", v as u64 & (u64::MAX >> (64 - bits))),
+            "octal" => format!("{:o}", v as u64 & (u64::MAX >> (64 - bits))),
+            "binary" => format!("{:b}", v as u64 & (u64::MAX >> (64 - bits))),
+            "unsigned" => (v as u64 & (u64::MAX >> (64 - bits))).to_string(),
+            _ => v.to_string(),
+        };
+        match &probe.kind {
+            Kind::Int => number(i64::from_le_bytes(bytes[..8].try_into().unwrap()), 32),
+            Kind::Enum(e) => match (radix, self.enums[*e as usize].get(bytes[0] as usize)) {
+                ("symbolic", Some(literal)) => literal.trim_matches('\'').to_string(),
+                _ => number(bytes[0] as i64, 8),
+            },
+            Kind::Logic => {
+                let known = bytes.iter().all(|b| matches!(b, 2 | 3 | 6 | 7));
+                let digits = |per: usize| -> String {
+                    let pad = (per - bytes.len() % per) % per;
+                    let padded: Vec<u8> = [vec![2; pad], bytes.to_vec()].concat();
+                    let digit = |group: &[u8]| {
+                        if group.iter().all(|b| *b == 4) {
+                            return 'Z';
+                        }
+                        if !group.iter().all(|b| matches!(b, 2 | 3 | 6 | 7)) {
+                            return 'X';
+                        }
+                        let v = group
+                            .iter()
+                            .fold(0, |acc, b| acc << 1 | (b % 4 == 3) as u32);
+                        char::from_digit(v, 16).unwrap_or('X').to_ascii_uppercase()
+                    };
+                    padded.chunks(per).map(digit).collect()
+                };
+                match radix {
+                    "hex" => digits(4),
+                    "octal" => digits(3),
+                    "decimal" | "unsigned" if !known => "X".to_string(),
+                    "decimal" | "unsigned" => {
+                        let v = decode(bytes, radix == "decimal").unwrap_or(0);
+                        v.to_string()
+                    }
+                    _ => (bytes.iter())
+                        .map(|&b| b"UX01ZWLH-"[b as usize % 9] as char)
+                        .collect(),
+                }
+            }
+        }
+    }
+
+    /// The bytes that a text is as a value of a probe, for `force`: `1`, `1010`, `16#A5`,
+    /// `8'hA5`, `10#12`, a number for an integer, a literal for an enumeration.
+    pub fn parse(&self, probe: &Probe, text: &str) -> Result<Vec<u8>, String> {
+        let bad = || format!("`{text}` is not a value for `{}`", probe.name);
+        // `16#A5#` or `16#A5` of VHDL, `8'hA5` of Verilog.
+        let based = match (text.split_once('#'), text.split_once('\'')) {
+            (Some((radix, digits)), _) => Some((
+                radix.parse::<u32>().map_err(|_| bad())?,
+                digits.trim_end_matches('#'),
+            )),
+            (_, Some((_, digits))) if !digits.is_empty() => {
+                let radix = match digits.as_bytes()[0].to_ascii_lowercase() {
+                    b'h' => 16,
+                    b'd' => 10,
+                    b'o' => 8,
+                    b'b' => 2,
+                    _ => return Err(bad()),
+                };
+                Some((radix, &digits[1..]))
+            }
+            _ => None,
+        };
+        match &probe.kind {
+            Kind::Int => {
+                let v = match based {
+                    Some((radix, digits)) => i64::from_str_radix(digits, radix),
+                    None => text.parse::<i64>(),
+                };
+                Ok(v.map_err(|_| bad())?.to_le_bytes().to_vec())
+            }
+            Kind::Enum(e) => {
+                let same = |l: &String| l.trim_matches('\'').eq_ignore_ascii_case(text);
+                let at = self.enums[*e as usize].iter().position(same);
+                Ok(vec![at.ok_or_else(bad)? as u8])
+            }
+            Kind::Logic => {
+                let mut bits = vec![];
+                match based {
+                    Some((10, digits)) => {
+                        let v = digits.parse::<i128>().map_err(|_| bad())?;
+                        bits = vec![0; probe.len];
+                        encode(&mut bits, v);
+                    }
+                    Some((radix @ (2 | 8 | 16), digits)) => {
+                        let per = radix.trailing_zeros() as usize;
+                        for c in digits.chars().filter(|c| *c != '_') {
+                            match (c.to_digit(radix), c.to_ascii_lowercase()) {
+                                (Some(v), _) => {
+                                    bits.extend((0..per).rev().map(|i| 2 + (v >> i & 1) as u8))
+                                }
+                                (None, 'x') => bits.extend(vec![1; per]),
+                                (None, 'z') => bits.extend(vec![4; per]),
+                                _ => return Err(bad()),
+                            }
+                        }
+                        // The leftmost digit may hold more bits than the value has.
+                        let extra = bits.len().saturating_sub(probe.len);
+                        if bits[..extra].iter().any(|b| *b != 2) {
+                            return Err(bad());
+                        }
+                        bits.drain(..extra);
+                        bits = [vec![2; probe.len - bits.len()], bits].concat();
+                    }
+                    Some(_) => return Err(bad()),
+                    None => {
+                        for c in text.chars() {
+                            let at = "UX01ZWLH-".find(c.to_ascii_uppercase());
+                            bits.push(at.ok_or_else(bad)? as u8);
+                        }
+                    }
+                }
+                match bits.len() == probe.len {
+                    true => Ok(bits),
+                    false => Err(format!(
+                        "`{text}` has {} bits, `{}` has {}",
+                        bits.len(),
+                        probe.name,
+                        probe.len
+                    )),
+                }
+            }
+        }
     }
 
     /// Applies a batch of transactions, then wakes the processes that wait
@@ -484,8 +762,16 @@ impl Kernel {
                 net.touched = (net.touched.0.min(r.start), net.touched.1.max(r.end));
             }
         }
-        let mut new = vec![];
         for i in dirty {
+            self.settle(i, stamp);
+        }
+    }
+
+    /// Gives a net the value of its drivers, and of what is forced, over the bytes that are
+    /// `touched`; then wakes the processes that wait on what changed.
+    fn settle(&mut self, i: usize, stamp: u64) {
+        let mut new = vec![];
+        {
             let (cur, prev) = self.net_bytes(i);
             let net = &self.nets[i];
             let (lo, hi) = net.touched;
@@ -512,9 +798,15 @@ impl Kernel {
                     }
                 }
             }
+            for (off, bytes) in &net.forced {
+                let (from, to) = (lo.max(*off), hi.min(off + bytes.len()));
+                if from < to {
+                    new[from - lo..to - lo].copy_from_slice(&bytes[from - off..to - off]);
+                }
+            }
             self.nets[i].dirty = false;
             if new[..] == cur[lo..hi] {
-                continue;
+                return;
             }
             // `prev` equals `cur` except where the last event changed it: bring that part up to date first.
             let (slo, shi) = self.nets[i].stale;

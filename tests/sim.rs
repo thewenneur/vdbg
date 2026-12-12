@@ -233,23 +233,31 @@ fn tcl_language() {
 /// `do` with arguments, a command that is not there yet, `quit -sim` and `quit -code`.
 #[test]
 fn do_script() {
+    transcript("do_script", 3); // the last `onerror` ends the script
+}
+
+/// `examine`, `force` (clock by `-repeat`, `-deposit`, `-cancel`), `noforce` and `$now` on the
+/// counter with no testbench.
+#[test]
+fn force_examine() {
+    transcript("force", 0);
+}
+
+/// Runs `tests/<name>.do` with the tests directory as `$1` and compares the transcript.
+fn transcript(name: &str, code: i32) {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let dir = std::env::temp_dir().join(format!("vdbg-test-do-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vdbg-test-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let script = format!("do {0}/do_script.do {0}", tests.display());
+    let script = format!("do {0}/{name}.do {0}", tests.display());
     let out = Command::new(env!("CARGO_BIN_EXE_vdbg"))
         .args(["vsim", "-c", "-do", &script])
         .current_dir(&dir)
         .output()
         .unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(3),
-        "the last `onerror` ends the script"
-    );
+    assert_eq!(out.status.code(), Some(code));
     let out = String::from_utf8(out.stdout).unwrap();
     let out = out.replace(tests.to_str().unwrap(), "<tests>");
-    let golden = tests.join("do_script.transcript");
+    let golden = tests.join(format!("{name}.transcript"));
     if std::env::var_os("VDBG_BLESS").is_some() {
         std::fs::write(&golden, &out).unwrap();
     }

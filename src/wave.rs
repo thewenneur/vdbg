@@ -313,6 +313,48 @@ impl Store {
         out
     }
 
+    /// The time of the change of a signal that comes next after `time`, or last before it.
+    pub fn edge(&self, sig: usize, time: u64, after: bool) -> Option<u64> {
+        // The block that has it, or the one that is filling.
+        let (first, block, tail) = {
+            let w = self.written.lock().unwrap();
+            let track = &w.tracks[sig];
+            let filling = !track.tail.is_empty();
+            let block = match after {
+                true => track
+                    .blocks
+                    .get(track.blocks.partition_point(|b| b.last <= time)),
+                false if filling && track.first < time => None,
+                false => {
+                    let before = track.blocks.partition_point(|b| b.first < time);
+                    Some(track.blocks.get(before.checked_sub(1)?)?)
+                }
+            };
+            match block {
+                Some(block) => (block.first, Some(*block), vec![]),
+                None if filling => (track.first, None, track.tail.clone()),
+                None => return None,
+            }
+        };
+        let bytes = match block {
+            Some(block) => {
+                let mut bytes = vec![0; block.len as usize];
+                let mut file = self.reader.lock().unwrap();
+                file.seek(SeekFrom::Start(block.at)).ok()?;
+                file.read_exact(&mut bytes).ok()?;
+                bytes
+            }
+            None => tail,
+        };
+        let mut found = None;
+        decode(&self.sigs[sig], first, &bytes, |at, _| match after {
+            true if at > time && found.is_none() => found = Some(at),
+            false if at < time => found = Some(at),
+            _ => {}
+        });
+        found
+    }
+
     /// The value of a signal at a time.
     pub fn at(&self, sig: usize, time: u64) -> Option<Vec<u8>> {
         self.window(sig, time, time, 1).pop()?.value
@@ -429,6 +471,18 @@ mod tests {
         assert!(far.iter().all(|s| s.many));
         assert!(far[..far.len() - 1].iter().all(|s| s.value.is_none()));
         assert_eq!(store.at(0, u64::MAX), Some(vec![3]));
+        // From an edge to the next and back, in a block and from one to the other.
+        let mut time = 0;
+        for i in 1..5000u64 {
+            time = store.edge(0, time, true).unwrap();
+            assert_eq!(time, i * 5);
+        }
+        assert_eq!(store.edge(0, time, false), Some(time - 5));
+        assert_eq!(store.edge(0, 12, false), Some(10));
+        assert_eq!(store.edge(0, 0, false), None);
+        assert_eq!(store.edge(0, 4_999_995, true), None);
+        assert_eq!(store.edge(0, u64::MAX, false), Some(4_999_995));
+        assert_eq!(store.edge(2, 100, true), None, "a signal with no change");
         assert_eq!(store.at(0, 4_999_994), Some(vec![2]));
     }
 }

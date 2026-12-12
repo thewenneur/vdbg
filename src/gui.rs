@@ -201,6 +201,10 @@ struct App {
     start: f64,
     scale: f64,
     cursor: u64,
+    /// A second cursor, to measure from.
+    marker: Option<u64>,
+    /// The signal of the wave view that the keys work on.
+    selected: Option<usize>,
     now: u64,
     busy: bool,
     /// The width of the traces, once they were shown.
@@ -257,7 +261,7 @@ impl App {
                 Note::Loaded(store, sources) => {
                     (self.sources, self.source, self.breaks) = (sources, None, vec![]);
                     let shown = self.row_paths();
-                    (self.rows, self.radix) = (vec![], HashMap::new());
+                    (self.rows, self.radix, self.selected) = (vec![], HashMap::new(), None);
                     (self.scopes, self.listed_for) = (scopes(&store), None);
                     let top = store.sigs.first();
                     let top = top.map_or("", |s| s.name.split('/').nth(1).unwrap_or(""));
@@ -272,6 +276,7 @@ impl App {
                         self.saved = setup_paths(&text);
                         self.wanted.splice(0..0, self.saved.clone());
                         (self.start, self.scale, self.fitted, self.cursor) = (0.0, 1e6, false, 0);
+                        self.marker = None;
                     } else {
                         self.wanted.splice(0..0, shown);
                     }
@@ -470,7 +475,7 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Run").on_hover_text("run <time>").clicked() {
                 self.send(&format!("run {}", self.run_for));
             }
@@ -495,18 +500,47 @@ impl App {
                 rt::STOP.store(true, Ordering::Relaxed);
             }
             ui.separator();
-            if ui.button("Zoom in").clicked() {
-                self.scale /= 2.0;
+            if ui.button("Zoom in").on_hover_text("+").clicked() {
+                self.zoom(0.5);
             }
-            if ui.button("Zoom out").clicked() {
-                self.scale *= 2.0;
+            if ui.button("Zoom out").on_hover_text("-").clicked() {
+                self.zoom(2.0);
             }
-            if ui.button("Zoom full").clicked() {
+            if ui.button("Zoom full").on_hover_text("F").clicked() {
                 self.fit(ui.ctx());
+            }
+            let edge = "of the selected signal (left and right arrows)";
+            if ui
+                .button("< Edge")
+                .on_hover_text(format!("The change before the cursor {edge}"))
+                .clicked()
+            {
+                self.edge(false);
+            }
+            if ui
+                .button("Edge >")
+                .on_hover_text(format!("The next change {edge}"))
+                .clicked()
+            {
+                self.edge(true);
             }
             ui.separator();
             ui.label(format!("Now: {}", time_text(self.now)));
             ui.label(format!("Cursor: {}", time_text(self.cursor)));
+            match self.marker {
+                Some(marker) => {
+                    let between = time_text(self.cursor.abs_diff(marker));
+                    ui.label(format!("Marker: {}  Between: {between}", time_text(marker)));
+                    if ui
+                        .small_button("x")
+                        .on_hover_text("Removes the marker")
+                        .clicked()
+                    {
+                        self.marker = None;
+                    }
+                }
+                None => _ = ui.weak("Shift and click: a marker to measure from"),
+            }
             if self.busy {
                 ui.spinner();
             }
@@ -523,6 +557,71 @@ impl App {
             0.0,
             (self.end().max(1) as f64 / width as f64 * 1.05).max(1e-3),
         );
+    }
+
+    /// Zooms around the middle of the view.
+    fn zoom(&mut self, factor: f64) {
+        let half = self.traces.unwrap_or(600.0) as f64 / 2.0;
+        let middle = self.start + half * self.scale;
+        self.scale = (self.scale * factor).max(1e-3);
+        self.start = (middle - half * self.scale).max(0.0);
+    }
+
+    /// Moves the cursor to the next or the last change of the selected signal, the first
+    /// of the wave view when none is, and brings it into view.
+    fn edge(&mut self, after: bool) {
+        let sig = self.selected.or(self.rows.first().copied());
+        let (Some(store), Some(sig)) = (&self.store, sig) else {
+            return;
+        };
+        let Some(time) = store.edge(sig, self.cursor, after) else {
+            return;
+        };
+        self.cursor = time;
+        let width = self.traces.unwrap_or(600.0) as f64 * self.scale;
+        if (time as f64) < self.start || time as f64 > self.start + width {
+            self.start = (time as f64 - width / 2.0).max(0.0);
+        }
+    }
+
+    /// The keys of the wave view, when no text is being typed.
+    fn keys(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let pressed = |key| ctx.input(|i| i.key_pressed(key));
+        if pressed(egui::Key::ArrowRight) || pressed(egui::Key::ArrowLeft) {
+            self.edge(pressed(egui::Key::ArrowRight));
+        }
+        if pressed(egui::Key::Plus) || pressed(egui::Key::Equals) {
+            self.zoom(0.5);
+        }
+        if pressed(egui::Key::Minus) {
+            self.zoom(2.0);
+        }
+        if pressed(egui::Key::F) {
+            self.fit(ctx);
+        }
+        let selected = self.selected.filter(|_| pressed(egui::Key::Delete));
+        if let Some(row) = selected.and_then(|v| self.rows.iter().position(|r| *r == v)) {
+            self.radix.remove(&self.rows.remove(row));
+            self.selected = None;
+        }
+    }
+
+    /// Selects the scope of a signal in the design tree, which opens down to it.
+    fn show_in_design(&mut self, sig: usize) {
+        let Some(scope) = self.scopes.iter().position(|s| s.sigs.contains(&sig)) else {
+            return;
+        };
+        (self.scope, self.filter) = (scope, String::new());
+        let mut depth = self.scopes[scope].depth;
+        for outer in (0..scope).rev() {
+            if self.scopes[outer].depth < depth {
+                depth = self.scopes[outer].depth;
+                self.open.insert(outer);
+            }
+        }
     }
 
     /// The end of what there is to show.
@@ -728,13 +827,23 @@ impl App {
             .stick_to_bottom(true);
         transcript.show_rows(ui, row, self.lines.len(), |ui, rows| {
             for line in &self.lines[rows] {
-                ui.monospace(line);
+                let text = egui::RichText::new(line).monospace();
+                // What went wrong is not to be missed among the notes.
+                ui.label(match line.strip_prefix("# ** ") {
+                    Some(l) if l.starts_with("Error") || l.starts_with("Fatal") => {
+                        text.color(egui::Color32::from_rgb(240, 100, 100))
+                    }
+                    Some(l) if l.starts_with("Warning") => {
+                        text.color(egui::Color32::from_rgb(230, 190, 80))
+                    }
+                    _ => text,
+                });
             }
         });
     }
 
     fn wave_view(&mut self, ui: &mut egui::Ui) {
-        let mut remove = None;
+        let (mut remove, mut moved, mut locate) = (None, None, None);
         ui.horizontal(|ui| {
             cell(ui, NAMES, egui::Label::new("Signal"));
             cell(ui, VALUES, egui::Label::new("Value"));
@@ -754,10 +863,17 @@ impl App {
                     };
                     ui.horizontal(|ui| {
                         let path = &store.sigs[v].name;
-                        let name = egui::Label::new(path)
+                        let mut text = egui::RichText::new(path);
+                        if self.selected == Some(v) {
+                            text = text.background_color(ui.visuals().selection.bg_fill);
+                        }
+                        let name = egui::Label::new(text)
                             .truncate()
                             .sense(egui::Sense::click());
                         let name = cell(ui, NAMES, name).on_hover_text(path);
+                        if name.clicked() {
+                            self.selected = Some(v);
+                        }
                         name.context_menu(|ui| {
                             ui.menu_button("Radix", |ui| {
                                 let radixes =
@@ -772,6 +888,15 @@ impl App {
                                     self.radix.remove(&v);
                                 }
                             });
+                            if ui.button("Move up").clicked() && n > 0 {
+                                moved = Some((n, n - 1));
+                            }
+                            if ui.button("Move down").clicked() && n + 1 < self.rows.len() {
+                                moved = Some((n, n + 1));
+                            }
+                            if ui.button("Show in Design").clicked() {
+                                locate = Some(v);
+                            }
                             if ui.button("Remove").clicked() {
                                 remove = Some(n);
                             }
@@ -795,13 +920,23 @@ impl App {
         if let Some(n) = remove {
             self.radix.remove(&self.rows.remove(n));
         }
+        if let Some((from, to)) = moved {
+            self.rows.swap(from, to);
+        }
+        if let Some(sig) = locate {
+            self.show_in_design(sig);
+        }
     }
 
     /// A click sets the cursor; the wheel moves in time, and zooms with Ctrl.
     fn pointer(&mut self, ui: &egui::Ui, area: &egui::Response) {
         let time = |x: f32, app: &Self| app.start + (x - area.rect.left()) as f64 * app.scale;
         if let Some(at) = area.interact_pointer_pos() {
-            self.cursor = time(at.x, self).max(0.0) as u64;
+            let at = time(at.x, self).max(0.0) as u64;
+            match ui.input(|i| i.modifiers.shift) {
+                true => self.marker = Some(at),
+                false => self.cursor = at,
+            }
         }
         if let Some(at) = area.hover_pos() {
             let (zoom, scroll) = ui.input(|i| (i.zoom_delta() as f64, i.smooth_scroll_delta.x));
@@ -849,9 +984,15 @@ impl App {
     }
 
     fn cursor_line(&self, painter: &egui::Painter, rect: egui::Rect) {
-        let x = self.x(rect, self.cursor);
-        if rect.x_range().contains(x) {
-            painter.vline(x, rect.y_range(), (1.0, egui::Color32::YELLOW));
+        let marker = (self.marker).map(|at| (at, egui::Color32::from_rgb(90, 170, 255)));
+        for (time, color) in marker
+            .into_iter()
+            .chain([(self.cursor, egui::Color32::YELLOW)])
+        {
+            let x = self.x(rect, time);
+            if rect.x_range().contains(x) {
+                painter.vline(x, rect.y_range(), (1.0, color));
+            }
         }
     }
 
@@ -942,6 +1083,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.take_notes(ui.ctx());
+        self.keys(ui.ctx());
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         let shell = egui::Panel::bottom("shell")
             .resizable(true)
@@ -1024,6 +1166,8 @@ pub fn run(
             start: 0.0,
             scale: 1e6,
             cursor: 0,
+            marker: None,
+            selected: None,
             now: 0,
             busy: true,
             traces: None,

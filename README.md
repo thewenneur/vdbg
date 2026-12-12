@@ -50,7 +50,7 @@ so existing scripts work unchanged.
 
 ![The window of vdbg: signals, waveforms and the Tcl shell](docs/window.png)
 
-- **Tcl shell** tab: the transcript and a command line that takes every
+- **Tcl shell** tab: the transcript, errors in red and warnings in yellow, and a command line that takes every
   command of "Scripts" below (`run 100 ns`, `examine`, `force`, `bp`, `do
   file.do`...), with the up and down arrows for the commands typed before.
   **Script** tab: an editor to write or open a script and run it.
@@ -61,7 +61,12 @@ so existing scripts work unchanged.
   has it. Double click adds one to the waves, as `add wave <signal>` or
   `add wave *` does.
 - **Waves**: click sets the cursor, the wheel moves in time, Ctrl and the
-  wheel zooms. Right click on a name removes the signal or sets its radix
+  wheel zooms, as `+`, `-` and `F` (the whole run) do. A click on a name
+  selects the signal: the left and right arrows, or **< Edge** and **Edge
+  >**, move the cursor to its change before or after, and Delete removes it.
+  Shift and click sets a marker, and the time between it and the cursor
+  shows. The menu of a name also moves the signal up or down and shows it in
+  the design tree. Right click on a name removes the signal or sets its radix
   (hex, binary, octal, decimal, unsigned, symbolic), as `add wave -radix
   <radix> <signal>` or `add wave -hex <signal>` does; the other options of
   `add wave` in a `wave.do` written by ModelSim are skipped.

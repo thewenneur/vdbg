@@ -24,6 +24,10 @@ echo "at $now: cnt=[examine -decimal /counter_tb/dut/cnt]"
 echo [catch {bp counter.vhd 2} msg] $msg
 echo [catch {bp nosuch.vhd 24} msg] $msg
 bp counter.vhd 62
+run 30 ns
+restart -f
+echo "restarted: now $now, cnt=[examine /counter_tb/dut/cnt]"
+bp
 run -all
 quit -sim
 echo "unloaded at a breakpoint"

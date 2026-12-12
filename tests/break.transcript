@@ -19,5 +19,7 @@
 # at 60: cnt=4
 # 1 bp: no statement at line 2 of `counter.vhd`
 # 1 bp: no statement at line 24 of `nosuch.vhd`
+# restarted: now 0, cnt=0000
+# bp <tests>/counter.vhd 62
 # Break in Process /counter_tb/stim at <tests>/counter.vhd line 62
 # unloaded at a breakpoint

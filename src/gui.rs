@@ -150,6 +150,18 @@ impl Waves {
     }
 }
 
+/// The wave setup as a script, which `do` also reads: an `add wave` for each signal.
+fn setup_text(paths: &[String]) -> String {
+    paths.iter().map(|p| format!("add wave {p}\n")).collect()
+}
+
+fn setup_paths(text: &str) -> Vec<String> {
+    let lines = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("add wave "));
+    lines.map(|path| path.trim().to_string()).collect()
+}
+
 /// What the session thread leaves for the window.
 #[derive(Default)]
 struct Shared {
@@ -190,6 +202,11 @@ struct App {
     /// The signals of the wave view, and those that `add wave` named before they were known.
     rows: Vec<usize>,
     wanted: Vec<String>,
+    /// The top of the design, the file that keeps its wave setup between sessions, and the
+    /// signals that the file holds.
+    top: String,
+    setup: PathBuf,
+    saved: Vec<String>,
     /// The scopes and their signals, for the list.
     scopes: Vec<(String, Vec<usize>)>,
     filter: String,
@@ -253,11 +270,26 @@ impl App {
                 Note::Breaks(breaks) => self.breaks = breaks,
                 Note::Loaded(file, sources) => {
                     (self.sources, self.source, self.breaks) = (sources, None, vec![]);
+                    let shown = self.row_paths();
                     self.waves = Waves::default();
                     self.waves.read(&file);
                     self.file = Some(file);
-                    (self.rows, self.scopes, self.cursor) = (vec![], vec![], 0);
-                    (self.start, self.scale, self.fitted) = (0.0, 1e6, false);
+                    (self.rows, self.scopes) = (vec![], vec![]);
+                    let top = self.waves.vars.first();
+                    let top = top.map_or("", |v| v.path.split('/').nth(1).unwrap_or(""));
+                    // The same design again keeps its signals and the view; another one
+                    // gets the signals it had in the last session.
+                    if top != self.top {
+                        self.top = top.to_string();
+                        self.setup = std::env::current_dir().unwrap_or_default();
+                        self.setup.push(format!(".vdbg/{top}.wave.do"));
+                        let text = std::fs::read_to_string(&self.setup).unwrap_or_default();
+                        self.saved = setup_paths(&text);
+                        self.wanted.splice(0..0, self.saved.clone());
+                        (self.start, self.scale, self.fitted, self.cursor) = (0.0, 1e6, false, 0);
+                    } else {
+                        self.wanted.splice(0..0, shown);
+                    }
                 }
                 Note::Idle(now) => {
                     (self.busy, self.now) = (false, now);
@@ -301,6 +333,29 @@ impl App {
         }
         if code.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn row_paths(&self) -> Vec<String> {
+        let rows = self.rows.iter();
+        rows.map(|&v| self.waves.vars[v].path.clone()).collect()
+    }
+
+    /// Writes the wave setup when it changed, for the next session.
+    fn save_setup(&mut self) {
+        let rows = self.rows.iter().map(|&v| &self.waves.vars[v].path);
+        // Not while signals are still looked for, which is a setup half restored.
+        if self.busy || !self.wanted.is_empty() || rows.eq(&self.saved) {
+            return;
+        }
+        self.saved = self.row_paths();
+        let written = (self.setup.parent().map(std::fs::create_dir_all))
+            .unwrap_or(Ok(()))
+            .and_then(|()| std::fs::write(&self.setup, setup_text(&self.saved)));
+        if let Err(e) = written {
+            let file = self.setup.display();
+            self.lines
+                .push(format!("# ** Warning: wave setup not saved: {file}: {e}"));
         }
     }
 
@@ -767,6 +822,7 @@ impl eframe::App for App {
             .default_size(260.0);
         objects.show(ui, |ui| self.objects(ui));
         egui::CentralPanel::default().show(ui, |ui| self.wave_view(ui));
+        self.save_setup();
     }
 }
 
@@ -817,6 +873,9 @@ pub fn run(
             jump: None,
             rows: vec![],
             wanted: vec![],
+            top: String::new(),
+            setup: PathBuf::new(),
+            saved: vec![],
             scopes: vec![],
             filter: String::new(),
             run_for: "100 ns".into(),
@@ -870,6 +929,12 @@ mod tests {
         assert_eq!(waves.find("*"), [0]);
         assert_eq!(waves.find("/tb/dut/*"), [1]);
         assert!(waves.find("nosuch").is_empty());
+        let setup = ["/tb/clk".to_string(), "/tb/dut/count".to_string()];
+        assert_eq!(
+            setup_text(&setup),
+            "add wave /tb/clk\nadd wave /tb/dut/count\n"
+        );
+        assert_eq!(setup_paths(&setup_text(&setup)), setup);
         assert_eq!(time_text(0), "0 fs");
         assert_eq!(time_text(216_000_000), "216 ns");
         assert_eq!(time_text(7_546_985_000_000), "7.547 ms");

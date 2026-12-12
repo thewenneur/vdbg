@@ -47,13 +47,14 @@ enum Slot {
 }
 
 /// The commands of Tcl that this interpreter has.
-pub const COMMANDS: [&str; 54] = [
-    "regexp", "regsub", "after", "append", "array", "break", "catch", "cd", "clock", "concat",
-    "continue", "error", "eval", "exec", "exit", "expr", "file", "for", "foreach", "format",
-    "global", "if", "incr", "info", "join", "lappend", "lassign", "lindex", "linsert", "list",
-    "llength", "lrange", "lreverse", "lsearch", "lsort", "package", "proc", "puts", "pwd",
-    "rename", "return", "set", "source", "split", "string", "subst", "switch", "unset", "uplevel",
-    "upvar", "variable", "while", "lrepeat", "lreplace",
+pub const COMMANDS: [&str; 60] = [
+    "open", "close", "gets", "read", "eof", "flush", "regexp", "regsub", "after", "append",
+    "array", "break", "catch", "cd", "clock", "concat", "continue", "error", "eval", "exec",
+    "exit", "expr", "file", "for", "foreach", "format", "global", "if", "incr", "info", "join",
+    "lappend", "lassign", "lindex", "linsert", "list", "llength", "lrange", "lreverse", "lsearch",
+    "lsort", "package", "proc", "puts", "pwd", "rename", "return", "set", "source", "split",
+    "string", "subst", "switch", "unset", "uplevel", "upvar", "variable", "while", "lrepeat",
+    "lreplace",
 ];
 
 pub struct Interp {
@@ -68,6 +69,8 @@ pub struct Interp {
     /// Whether a top-level command shows what it returns, as ModelSim's transcript does;
     /// `quietly` turns it off for one command.
     pub echo: bool,
+    /// The files that `open` returned, by channel name, and whether a read met their end.
+    files: HashMap<String, (std::io::BufReader<std::fs::File>, bool)>,
 }
 
 impl Default for Interp {
@@ -79,6 +82,7 @@ impl Default for Interp {
             skip: 0,
             depth: 0,
             echo: true,
+            files: HashMap::new(),
         }
     }
 }
@@ -653,6 +657,15 @@ fn index(text: &str, len: usize) -> Result<i64, Flow> {
 }
 
 impl Interp {
+    /// An open file by its channel name.
+    // shortcut: a file both read and written (`r+`) is written where the read buffer ends, not
+    // where `gets` stopped; add `seek` and a real position when a script needs it.
+    fn file(&mut self, name: &str) -> Result<&mut (std::io::BufReader<std::fs::File>, bool), Flow> {
+        self.files
+            .get_mut(name)
+            .ok_or_else(|| Flow::Error(format!("can not find channel named \"{name}\"")))
+    }
+
     /// The level and the name there of a variable of the current level.
     fn resolve(&self, name: &str) -> (usize, String) {
         let (base, element) = match name.find('(') {
@@ -1256,10 +1269,88 @@ impl Interp {
             }
             ("puts", 1..=3) => {
                 let newline = arg(0) != "-nonewline";
-                // The channel, `stdout` or `stderr`, changes nothing: all goes to the transcript.
                 let text = args.last().cloned().unwrap_or_default();
-                host.put(&if newline { text + "\n" } else { text });
-                none
+                let text = if newline { text + "\n" } else { text };
+                // `stdout` and `stderr` both go to the transcript.
+                let channel = match args.len() - !newline as usize {
+                    2 => arg(args.len() - 2),
+                    _ => "stdout",
+                };
+                if matches!(channel, "stdout" | "stderr") {
+                    host.put(&text);
+                    return none;
+                }
+                use std::io::Write;
+                let (file, _) = self.file(channel)?;
+                match file.get_mut().write_all(text.as_bytes()) {
+                    Ok(()) => none,
+                    Err(e) => Err(Flow::Error(format!("puts: {e}"))),
+                }
+            }
+            // `open <file> ?r|r+|w|w+|a|a+?`: a channel for `gets`, `read` and `puts`.
+            ("open", 1..=2) => {
+                let mut options = std::fs::OpenOptions::new();
+                match if args.len() == 2 { arg(1) } else { "r" } {
+                    "r" => options.read(true),
+                    "r+" => options.read(true).write(true),
+                    "w" => options.write(true).create(true).truncate(true),
+                    "w+" => options.read(true).write(true).create(true).truncate(true),
+                    "a" => options.append(true).create(true),
+                    "a+" => options.read(true).append(true).create(true),
+                    other => {
+                        return Err(Flow::Error(format!("illegal access mode \"{other}\"")));
+                    }
+                };
+                let file = options
+                    .open(arg(0))
+                    .map_err(|e| Flow::Error(format!("couldn't open \"{}\": {e}", arg(0))))?;
+                // As Tcl does, the lowest number that is free, after the three standard ones.
+                let free = (3..).find(|n| !self.files.contains_key(&format!("file{n}")));
+                let name = format!("file{}", free.unwrap());
+                self.files
+                    .insert(name.clone(), (std::io::BufReader::new(file), false));
+                Ok(name)
+            }
+            ("close", 1) => match self.files.remove(arg(0)) {
+                Some(_) => none,
+                None => self.file(arg(0)).map(|_| String::new()),
+            },
+            ("flush", 1) => none,
+            ("eof", 1) => Ok((self.file(arg(0))?.1 as u8).to_string()),
+            // `gets <channel> ?variable?`: a line, or with a variable its length, -1 at the end.
+            ("gets", 1..=2) => {
+                use std::io::BufRead;
+                let (file, eof) = self.file(arg(0))?;
+                let mut line = String::new();
+                let read = file
+                    .read_line(&mut line)
+                    .map_err(|e| Flow::Error(format!("gets: {e}")))?;
+                *eof = !line.ends_with('\n');
+                let line = line.trim_end_matches('\n').trim_end_matches('\r');
+                if args.len() == 1 {
+                    return Ok(line.to_string());
+                }
+                let count = if read == 0 {
+                    -1
+                } else {
+                    line.chars().count() as i64
+                };
+                let line = line.to_string();
+                self.set(arg(1), &line);
+                Ok(count.to_string())
+            }
+            // `read ?-nonewline? <channel>`: the rest of the file.
+            ("read", 1..=2) => {
+                use std::io::Read;
+                let (file, eof) = self.file(args.last().unwrap())?;
+                let mut text = String::new();
+                file.read_to_string(&mut text)
+                    .map_err(|e| Flow::Error(format!("read: {e}")))?;
+                *eof = true;
+                if arg(0) == "-nonewline" && text.ends_with('\n') {
+                    text.pop();
+                }
+                Ok(text)
             }
             ("expr", 1..) => self.expr(host, &args.join(" ")),
             ("if", _) => {

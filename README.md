@@ -217,7 +217,7 @@ whole command line:
   `while`, `switch`, `expr`, `catch`, `error`, `return`, `eval`, `uplevel`,
   `upvar`, `global`, `source`, lists (`list`, `lindex`, `lappend`, `lsort`,
   `lsearch`...), `string`, `format`, `regexp`, `regsub`, `split`, `join`,
-  `array`, `info`, `file`, `exec`, `pwd`, `cd`, `clock seconds`, `puts`.
+  `array`, `info`, `file`, files (`open`, `gets`, `read`, `eof`, `puts`, `close`), `exec`, `pwd`, `cd`, `clock seconds`, `puts`.
   `tests/tcl_basic.tcl` and `tests/tcl_more.tcl` print what tclsh 8.6 prints.
   Not there: namespaces, `dict`, `open` and file channels, `scan`; regular
   expressions have the syntax of Rust's `regex`, close to Tcl's.

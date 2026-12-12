@@ -421,8 +421,7 @@ fn vsim(args: &[String]) -> Result<u8, String> {
                 vec![]
             });
             let code = session.interact(&scripts, |_| commands.recv().ok());
-            // shortcut: when the window is closed the process may end before this is done;
-            // `dataset save` or `quit` in the shell are sure. Wait for it when that bites.
+            // The window waits for this when it is closed.
             session.save_waves();
             code
         };

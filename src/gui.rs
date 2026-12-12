@@ -285,6 +285,9 @@ struct App {
     /// What Objects lists, and the filter and the scope it was made for.
     listed: Vec<usize>,
     listed_for: Option<(String, usize)>,
+    /// The signals selected in Objects, and the one a Shift click counts from.
+    picked: HashSet<usize>,
+    pick_from: Option<usize>,
     filter: String,
     run_for: String,
     /// The time at the left of the wave view, in fs, and how many fs a point is.
@@ -1056,6 +1059,23 @@ impl App {
         let (listed, whole) = (std::mem::take(&mut self.listed), !self.filter.is_empty());
         let row = ui.spacing().interact_size.y;
         let mut add = vec![];
+        // Ctrl and Shift pick several, as in the wave view: a bank of signals goes in at once.
+        let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+        self.picked.retain(|v| listed.contains(v));
+        ui.horizontal(|ui| {
+            let some = !self.picked.is_empty();
+            let button = egui::Button::new(format!("Add {} to the waves", self.picked.len()));
+            if ui.add_enabled(some, button).clicked() {
+                add.extend(listed.iter().filter(|v| self.picked.contains(v)));
+            }
+            if ui
+                .button("All")
+                .on_hover_text("Selects all those listed")
+                .clicked()
+            {
+                self.picked = listed.iter().copied().collect();
+            }
+        });
         // Names can be long: they scroll, the panel keeps its width.
         let list = egui::ScrollArea::both()
             .id_salt("objects")
@@ -1068,18 +1088,46 @@ impl App {
                     false => path.rsplit('/').next().unwrap_or_default(),
                 };
                 let label = format!("{name}  {}", self.value(v, None));
-                let label = ui.selectable_label(false, label);
-                if label
-                    .on_hover_text("Double click to add to the waves")
-                    .double_clicked()
-                {
+                let label = ui.selectable_label(self.picked.contains(&v), label);
+                let label = label.on_hover_text(
+                    "Double click to add to the waves; Ctrl or Shift and a click selects several",
+                );
+                if label.clicked() {
+                    let place = |v: usize| listed.iter().position(|l| *l == v);
+                    match (ctrl, shift, self.pick_from.and_then(place), place(v)) {
+                        (_, true, Some(from), Some(to)) => {
+                            let range = from.min(to)..=from.max(to);
+                            self.picked.extend(&listed[range]);
+                        }
+                        (true, ..) => {
+                            if !self.picked.remove(&v) {
+                                self.picked.insert(v);
+                            }
+                        }
+                        _ => self.picked = HashSet::from([v]),
+                    }
+                    if !shift {
+                        self.pick_from = Some(v);
+                    }
+                }
+                if label.double_clicked() {
                     add.push(v);
                 }
+                label.context_menu(|ui| {
+                    if ui.button("Add the selected to the waves").clicked() {
+                        add.push(v);
+                        add.extend(listed.iter().filter(|l| self.picked.contains(l)));
+                    }
+                });
             }
         });
         self.listed = listed;
-        add.retain(|v| !self.rows.contains(v));
-        self.rows.extend(add);
+        // In the order of the list, each once.
+        for v in add {
+            if !self.rows.contains(&v) {
+                self.rows.push(v);
+            }
+        }
     }
 
     /// Lines of the List: from a time on, each time one of the signals changes, with the
@@ -1469,8 +1517,8 @@ impl App {
     /// The Library tab: the design units of each library; a double click on an entity or
     /// a module simulates it.
     fn library(&mut self, ui: &mut egui::Ui) {
-        // shortcut: listed when the tab is first shown and on Refresh, not after each
-        // compilation (the list costs an analysis of every source); upgrade with stored units.
+        // Listed when the tab is shown after a compilation in the session, not at each one:
+        // the list costs an analysis of every source.
         let refresh = ui.button("Refresh").clicked() || self.stale;
         if (refresh || self.units.is_none()) && !self.busy {
             (self.stale, self.busy) = (false, true);
@@ -1658,6 +1706,8 @@ impl App {
     fn wave_view(&mut self, ui: &mut egui::Ui) {
         let (mut remove, mut moved, mut locate, mut divide) = (None, None, None, None);
         let mut drop = None;
+        // Names are dragged and double clicked: selecting their text would get in the way.
+        ui.style_mut().interaction.selectable_labels = false;
         let line = (2.0, egui::Color32::from_rgb(240, 200, 60));
         ui.horizontal(|ui| {
             cell(ui, NAMES, egui::Label::new("Signal"));
@@ -1736,26 +1786,26 @@ impl App {
                         if title.clicked() && !self.folded.remove(&v) {
                             self.folded.insert(v);
                         }
-                        title.context_menu(|ui| {
-                            ui.text_edit_singleline(&mut self.dividers[v - DIVIDER]);
-                            // As `-format analog`: the numbers as a curve.
-                            let mut curve = self.analog.contains(&v);
-                            if ui.checkbox(&mut curve, "Curve (analog)").clicked() {
-                                for v in self.targets(Some(v)) {
-                                    match curve {
-                                        true => self.analog.insert(v),
-                                        false => self.analog.remove(&v),
-                                    };
-                                }
+                        // A click in the text field must not close the menu: it closes on
+                        // Enter, on its buttons and on a click elsewhere.
+                        let menu = egui::Popup::context_menu(&title)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                        menu.show(|ui| {
+                            let name = ui.text_edit_singleline(&mut self.dividers[v - DIVIDER]);
+                            if name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                ui.close();
                             }
                             if ui.button("Move up").clicked() && n > 0 {
                                 moved = Some((n, n - 1));
+                                ui.close();
                             }
                             if ui.button("Move down").clicked() && n + 1 < self.rows.len() {
                                 moved = Some((n, n + 1));
+                                ui.close();
                             }
                             if ui.button("Remove").clicked() {
                                 remove = Some(v);
+                                ui.close();
                             }
                         });
                         continue;
@@ -1826,6 +1876,16 @@ impl App {
                                     self.set_radix(Some(v), None);
                                 }
                             });
+                            // As `-format analog`: the numbers as a curve.
+                            let mut curve = self.analog.contains(&v);
+                            if ui.checkbox(&mut curve, "Curve (analog)").clicked() {
+                                for v in self.targets(Some(v)) {
+                                    match curve {
+                                        true => self.analog.insert(v),
+                                        false => self.analog.remove(&v),
+                                    };
+                                }
+                            }
                             if ui.button("Move up").clicked() && n > 0 {
                                 moved = Some((n, n - 1));
                             }
@@ -2347,6 +2407,8 @@ pub fn run(
             scope: 0,
             listed: vec![],
             listed_for: None,
+            picked: HashSet::new(),
+            pick_from: None,
             filter: String::new(),
             run_for: "100 ns".into(),
             start: 0.0,

@@ -112,6 +112,9 @@ written for ModelSim still runs.
   read again each time the run stops. `mem list` and `mem display
   [-startaddress <i>] [-endaddress <i>] [-format <radix>] <memory>` give
   the same in scripts.
+  In **Objects**, Ctrl and a click selects one more signal, Shift and a
+  click all those in between, **All** every one listed; **Add to the
+  waves** then adds them together.
   The **Library** tab lists the design units of each library, as `vdir`
   does; a double click on an entity or a module simulates it. The list
   follows `vcom`, `vlog`, `vlib` and `vdel` typed in the window; **Refresh**

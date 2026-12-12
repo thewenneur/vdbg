@@ -285,6 +285,13 @@ pub enum Note {
     Breaks(Vec<String>),
     /// The last command is done: the time of the simulation.
     Idle(u64),
+    /// The run stopped at a statement: the calls that lead there, innermost first, and
+    /// the variables of that process, each with its value.
+    Stopped(Vec<String>, Vec<[String; 2]>),
+    /// The memories of the design that was loaded.
+    Memories(Vec<String>),
+    /// Elements of a memory, each with its index, after `mem display`.
+    Memory(String, Vec<[String; 2]>),
     /// The design units of the libraries: library, kind, name.
     Units(Vec<[String; 3]>),
     /// The session is over without its window: no command runs any more.
@@ -911,6 +918,23 @@ impl Kernel {
             place(at)
         ));
         out
+    }
+
+    /// The variables of the process of the last stop, each with its value: a vector in
+    /// hexadecimal, as the window shows signals.
+    pub fn locals_now(&self) -> Vec<[String; 2]> {
+        let shown = |v: &Var| {
+            let radix = match v.kind {
+                Kind::Logic if v.len > 1 => "hex",
+                _ => "symbolic",
+            };
+            let name = match v.scope.as_str() {
+                "" => v.name.clone(),
+                scope => format!("{scope}.{}", v.name),
+            };
+            [name, self.examine_var(v, radix)]
+        };
+        self.locals(self.stopped.0).map(shown).collect()
     }
 
     /// The variables of a process.

@@ -20,6 +20,8 @@
 # Break in Process /loc/main at <tests>/locals.vhd line 39
 # 36 36 true
 # 10100101 3C 00
+# /loc/ram
+# 4: 00 A5 00
 # Loading locals_v
 # 12
 # {13 12 11 10} 12 {BEEF XXXX 1234} 1234 BEEF

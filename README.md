@@ -103,6 +103,14 @@ written for ModelSim still runs.
   <signal>`, draws the numbers of an integer or a vector as a curve between
   the lowest and the highest of the view; a vector counts as signed when
   its radix is `decimal`, as unsigned otherwise.
+  The **Locals** tab shows, while the run is stopped at a breakpoint or
+  after a step, the calls that lead to the statement (a click shows the
+  line) and the variables of that process and of its subprograms, with
+  their values. The **Memory** tab shows 256 elements of a memory (an array
+  too large for one signal per element) from an index, in a radix; it is
+  read again each time the run stops. `mem list` and `mem display
+  [-startaddress <i>] [-endaddress <i>] [-format <radix>] <memory>` give
+  the same in scripts.
   The **Library** tab lists the design units of each library, as `vdir`
   does; a double click on an entity or a module simulates it. The list
   follows `vcom`, `vlog`, `vlib` and `vdel` typed in the window; **Refresh**

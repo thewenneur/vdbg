@@ -4,6 +4,7 @@
 //! or under the command's own name through a link to the binary.
 
 mod cg;
+mod cli;
 #[cfg(feature = "gui")]
 mod gui;
 mod rt;
@@ -36,6 +37,31 @@ fn main() -> ExitCode {
         _ if !args.is_empty() => args.remove(0),
         _ => String::new(),
     };
+    const COMMANDS: [&str; 8] = [
+        "vlib", "vmap", "vcom", "vlog", "vsim", "run", "vdel", "clean",
+    ];
+    if !COMMANDS.contains(&command.as_str()) {
+        // Help, the version, or a mistake: clap answers.
+        let command = match command.as_str() {
+            "-help" | "-version" => format!("-{command}"),
+            _ => command,
+        };
+        let words = ["vdbg".to_string(), command].into_iter().chain(args);
+        let answer = <cli::Cli as clap::CommandFactory>::command()
+            .try_get_matches_from(words.filter(|w| !w.is_empty()))
+            .map(|_| ());
+        return match answer {
+            Err(e) if !e.use_stderr() => {
+                cli::show(&e.render().to_string());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{}", e.render().to_string().trim_end().replace("--", "-"));
+                ExitCode::from(2)
+            }
+            Ok(()) => ExitCode::from(2),
+        };
+    }
     let result = match command.as_str() {
         "vlib" => vlib(&args),
         "vmap" => vmap(&args),
@@ -44,8 +70,10 @@ fn main() -> ExitCode {
         "vsim" => vsim(&args),
         "run" => run_project(&args),
         "vdel" => vdel(&args),
-        "clean" => clean(libraries().into_iter().map(|(_, dir)| dir)),
-        _ => Err("usage: vdbg <run|vlib|vmap|vcom|vlog|vsim|vdel|clean> [arguments]".into()),
+        _ => cli::parse::<cli::Clean>("clean", &args).and_then(|asked| match asked {
+            Some(_) => clean(libraries().into_iter().map(|(_, dir)| dir)),
+            None => Ok(0),
+        }),
     };
     match result {
         Ok(code) => ExitCode::from(code),
@@ -127,35 +155,28 @@ const OPTION: char = '\x1f';
 /// `vlog [-work <library>] [+incdir+<dir>] [+define+<NAME>[=<value>]] <file>...`: checks Verilog
 /// files and adds them to a library, with the options to read them again with.
 fn vlog(args: &[String]) -> Result<u8, String> {
-    let (mut lib, mut files, mut options) = ("work".to_string(), vec![], vec![]);
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "-work" => {
-                lib = it
-                    .next()
-                    .ok_or("vlog: -work needs a library")?
-                    .to_ascii_lowercase()
-            }
-            a if a.starts_with("+define+") => options.push(a.to_string()),
-            a if a.starts_with("+incdir+") => {
-                // Whatever the directory `vsim` runs in.
-                for dir in a["+incdir+".len()..].split('+').filter(|d| !d.is_empty()) {
-                    let dir = std::fs::canonicalize(dir)
-                        .map_err(|e| format!("vlog: cannot open `{dir}`: {e}"))?;
-                    options.push(format!("+incdir+{}", dir.display()));
-                }
-            }
-            a if a.starts_with('-') || a.starts_with('+') => {}
-            path => files.push(
-                std::fs::canonicalize(path)
-                    .map_err(|e| format!("vlog: cannot open `{path}`: {e}"))?,
-            ),
-        }
+    let Some(asked) = cli::parse::<cli::Vlog>("vlog", args)? else {
+        return Ok(0);
+    };
+    let open = |path: &Path| {
+        std::fs::canonicalize(path)
+            .map_err(|e| format!("vlog: cannot open `{}`: {e}", path.display()))
+    };
+    let lib = asked.work.to_ascii_lowercase();
+    let mut options: Vec<String> = asked
+        .define
+        .iter()
+        .map(|d| format!("+define+{d}"))
+        .collect();
+    for dir in &asked.incdir {
+        // Whatever the directory `vsim` runs in.
+        options.push(format!("+incdir+{}", open(Path::new(dir))?.display()));
     }
-    if files.is_empty() {
-        return Err("usage: vlog [-work <library>] <file>...".into());
-    }
+    let files = asked
+        .files
+        .iter()
+        .map(|f| open(f))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut errors = 0;
     for path in &files {
         match cg::verilog_check(path, &options) {
@@ -178,17 +199,19 @@ fn vlog(args: &[String]) -> Result<u8, String> {
 }
 
 fn vlib(args: &[String]) -> Result<u8, String> {
-    let [name] = args else {
-        return Err("usage: vlib <library>".into());
+    let Some(asked) = cli::parse::<cli::Vlib>("vlib", args)? else {
+        return Ok(0);
     };
+    let name = &asked.library;
     std::fs::create_dir_all(name).map_err(|e| format!("vlib: cannot create `{name}`: {e}"))?;
     Ok(0)
 }
 
 fn vmap(args: &[String]) -> Result<u8, String> {
-    let [name, path] = args else {
-        return Err("usage: vmap <library> <directory>".into());
+    let Some(asked) = cli::parse::<cli::Vmap>("vmap", args)? else {
+        return Ok(0);
     };
+    let (name, path) = (&asked.library, &asked.directory);
     // Only the library's own line changes: the file may be ModelSim's, with other sections.
     let ini = std::fs::read_to_string("modelsim.ini").unwrap_or_default();
     let mut lines: Vec<String> = vec![];
@@ -217,12 +240,11 @@ fn vmap(args: &[String]) -> Result<u8, String> {
 
 /// `vdel -all [-lib <library>]`: deletes a library.
 fn vdel(args: &[String]) -> Result<u8, String> {
-    let lib = args
-        .iter()
-        .position(|a| a == "-lib")
-        .and_then(|i| args.get(i + 1))
-        .map_or("work", |s| s.as_str());
-    if !args.iter().any(|a| a == "-all") {
+    let Some(asked) = cli::parse::<cli::Vdel>("vdel", args)? else {
+        return Ok(0);
+    };
+    let lib = asked.lib.as_str();
+    if !asked.all {
         // shortcut: a library is a list of sources, so single units cannot be deleted; needs stored units.
         return Err("vdel: only `vdel -all [-lib <library>]` is supported yet".into());
     }
@@ -326,29 +348,25 @@ fn analyze(
 }
 
 fn vcom(args: &[String]) -> Result<u8, String> {
-    let (mut lib, mut std, mut files) = ("work".to_string(), Standard::Vhdl2008, vec![]);
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "-work" => {
-                lib = it
-                    .next()
-                    .ok_or("vcom: -work needs a library")?
-                    .to_ascii_lowercase()
-            }
-            "-87" | "-93" | "-2002" => std = Standard::Vhdl1993,
-            "-2008" => std = Standard::Vhdl2008,
-            "-2019" => std = Standard::Vhdl2019,
-            a if a.starts_with('-') => {}
-            path => files.push(
-                std::fs::canonicalize(path)
-                    .map_err(|e| format!("vcom: cannot open `{path}`: {e}"))?,
-            ),
-        }
-    }
-    if files.is_empty() {
-        return Err("usage: vcom [-work <library>] [-93|-2008|-2019] <file>...".into());
-    }
+    let Some(asked) = cli::parse::<cli::Vcom>("vcom", args)? else {
+        return Ok(0);
+    };
+    let lib = asked.work.to_ascii_lowercase();
+    let std = match &asked {
+        a if a.v2019 => Standard::Vhdl2019,
+        a if a.v2008 => Standard::Vhdl2008,
+        a if a.v87 || a.v93 || a.v2002 => Standard::Vhdl1993,
+        _ => Standard::Vhdl2008,
+    };
+    let open = |path: &PathBuf| {
+        std::fs::canonicalize(path)
+            .map_err(|e| format!("vcom: cannot open `{}`: {e}", path.display()))
+    };
+    let files = asked
+        .files
+        .iter()
+        .map(open)
+        .collect::<Result<Vec<_>, _>>()?;
     let new: Vec<_> = files
         .iter()
         .map(|p| (lib.clone(), std, p.clone()))
@@ -384,10 +402,13 @@ fn parse_time(words: &[&str]) -> Option<u64> {
 }
 
 fn vsim(args: &[String]) -> Result<u8, String> {
+    let Some(asked) = cli::parse::<cli::Vsim>("vsim", args)? else {
+        return Ok(0);
+    };
     #[cfg(feature = "gui")]
-    if !args.iter().any(|a| a == "-c" || a == "-batch") {
+    if !asked.console && !asked.batch {
         // The session has a thread of its own: the window keeps the main one.
-        let args = args.to_vec();
+        let asked = asked.clone();
         let session = move |commands: mpsc::Receiver<String>| {
             let mut session = Session {
                 // A window is for debugging: breakpoints work at any time.
@@ -395,7 +416,7 @@ fn vsim(args: &[String]) -> Result<u8, String> {
                 window: true,
                 ..Session::default()
             };
-            let scripts = session.vsim(&args).unwrap_or_else(|e| {
+            let scripts = session.vsim(asked).unwrap_or_else(|e| {
                 out!("# ** Error: {e}");
                 vec![]
             });
@@ -408,7 +429,7 @@ fn vsim(args: &[String]) -> Result<u8, String> {
     }
     out!("# vsim {}", args.join(" "));
     let mut session = Session::default();
-    let scripts = session.vsim(args)?;
+    let scripts = session.vsim(asked)?;
     Ok(session.interact(&scripts, console))
 }
 
@@ -610,32 +631,17 @@ impl Session {
     }
 
     /// `vsim [options] [top]`: loads the design of `top`. Gives the scripts of `-do`.
-    fn vsim(&mut self, args: &[String]) -> Result<Vec<String>, String> {
-        let (mut top, mut scripts, mut generics, mut console) = (None, vec![], vec![], false);
-        let mut plusargs = vec![];
-        let mut it = args.iter();
-        while let Some(arg) = it.next() {
-            match arg.as_str() {
-                "-c" | "-batch" => console = true,
-                "-do" => {
-                    let cmd = it.next().ok_or("vsim: -do needs a command or a file")?;
-                    scripts.push(std::fs::read_to_string(cmd).unwrap_or_else(|_| cmd.clone()));
-                }
-                "-t" | "-L" | "-lib" | "-l" | "-wlf" => _ = it.next(),
-                // What gives breakpoints in Questa, and a name of our own.
-                "-debug" | "-novopt" => self.debug = true,
-                a if a.starts_with("-voptargs") && a.contains("+acc") => self.debug = true,
-                a if a.starts_with("-g") || a.starts_with("-G") => {
-                    let (name, value) = a[2..]
-                        .split_once('=')
-                        .ok_or_else(|| format!("vsim: malformed generic `{a}`"))?;
-                    generics.push((name.to_string(), value.to_string()));
-                }
-                a if a.starts_with('-') => {}
-                a if a.starts_with('+') => plusargs.push(a[1..].to_string()),
-                name => top = Some(name.to_string()),
-            }
-        }
+    fn vsim(&mut self, asked: cli::Vsim) -> Result<Vec<String>, String> {
+        let console = asked.console || asked.batch;
+        let script = |cmd: &String| std::fs::read_to_string(cmd).unwrap_or_else(|_| cmd.clone());
+        let scripts: Vec<String> = asked.scripts.iter().map(script).collect();
+        // What gives breakpoints in Questa, and a name of our own.
+        self.debug |=
+            asked.debug || asked.novopt || asked.voptargs.iter().any(|o| o.contains("+acc"));
+        let generics = (asked.generics.iter().map(|g| cli::generic(g)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("vsim: {e}"))?;
+        let (top, plusargs) = (asked.top, asked.plusargs);
         if !console && !self.window && self.design.is_none() && !cfg!(feature = "gui") {
             out!("# Built without the window: running as with -c.");
         }
@@ -1127,7 +1133,9 @@ impl tcl::Host for Session {
                     Err(e) => return fail(e),
                 }
             }
-            ("vsim", _) => match self.vsim(args) {
+            ("vsim", _) => match cli::parse("vsim", args)
+                .and_then(|asked| asked.map_or(Ok(vec![]), |asked| self.vsim(asked)))
+            {
                 Ok(scripts) => {
                     self.now(tcl);
                     for script in scripts {
@@ -1172,27 +1180,15 @@ impl tcl::Host for Session {
 /// `vdbg run <top>`: simulates a top of the vfl project around the current directory. vfl finds
 /// the files, their libraries and their order, so there is nothing to compile or map first.
 fn run_project(args: &[String]) -> Result<u8, String> {
-    let usage = "usage: vdbg run [-g<name>=<value>] [+<plusarg>[=<value>]] [-do <commands>] <top>";
-    let (mut top, mut script, mut generics, mut plusargs) = (None, vec![], vec![], vec![]);
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "-do" => {
-                let cmd = it.next().ok_or("run: -do needs a command or a file")?;
-                script.push(std::fs::read_to_string(cmd).unwrap_or_else(|_| cmd.clone()));
-            }
-            a if a.starts_with("-g") => {
-                let (name, value) = a[2..]
-                    .split_once('=')
-                    .ok_or_else(|| format!("run: malformed generic `{a}`"))?;
-                generics.push((name.to_string(), value.to_string()));
-            }
-            a if a.starts_with('-') => return Err(format!("run: unknown option `{a}`\n{usage}")),
-            a if a.starts_with('+') => plusargs.push(a[1..].to_string()),
-            name => top = Some(name.to_string()),
-        }
-    }
-    let top = top.ok_or(usage)?;
+    let Some(asked) = cli::parse::<cli::Run>("run", args)? else {
+        return Ok(0);
+    };
+    let read = |cmd: &String| std::fs::read_to_string(cmd).unwrap_or_else(|_| cmd.clone());
+    let mut script: Vec<String> = asked.scripts.iter().map(read).collect();
+    let generics = (asked.generics.iter().map(|g| cli::generic(g)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("run: {e}"))?;
+    let (top, plusargs) = (asked.top, asked.plusargs);
     if script.is_empty() {
         script.push("run -all; quit".into());
     }

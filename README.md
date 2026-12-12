@@ -34,6 +34,12 @@ Without `-do` it runs `run -all; quit`. It writes no library directory.
 A link to the binary named `vlib`, `vmap`, `vcom`, `vlog`, `vsim` or `vdel` runs that command,
 so existing scripts work unchanged.
 
+`vdbg -help` lists the commands and `vdbg <command> -help` (or `vsim -help`
+through a link, or in a script) describes every option of one. Options are
+written with one dash as ModelSim does, two dashes work too. An option of
+ModelSim that vdbg does not have is ignored with a warning, so that a script
+written for ModelSim still runs.
+
 | Command | Supported |
 |---|---|
 | `vlib <lib>` | creates the library directory |

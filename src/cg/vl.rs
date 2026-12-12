@@ -2300,6 +2300,19 @@ fn new_signal(
             down: left >= right,
         });
     }
+    if elems != 0 && !name.is_empty() {
+        // A memory: read by element.
+        cx.k.arrays.push(rt::Array {
+            name: format!("{}/{name}", sc.path),
+            net,
+            off: 0,
+            elem: w as usize,
+            count: elems as usize,
+            left: aleft,
+            down: aleft >= aright,
+            kind: Kind::Logic,
+        });
+    }
     Sig {
         net,
         off: 0,

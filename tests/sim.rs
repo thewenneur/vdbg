@@ -327,6 +327,12 @@ fn verilog_wide() {
     check_verilog("verilog_wide", "widev", false);
 }
 
+/// Variables, parameters, the call stack and memories at a break.
+#[test]
+fn locals() {
+    transcript("locals", 1);
+}
+
 /// Runs `tests/<name>.do` with the tests directory as `$1` and compares the transcript.
 fn transcript(name: &str, code: i32) {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");

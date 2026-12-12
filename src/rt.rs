@@ -36,6 +36,42 @@ pub struct Probe {
     pub down: bool,
 }
 
+/// A variable of a process, or of a subprogram expanded in it: its bytes are at `addr`,
+/// encoded as those of a net.
+#[derive(Clone)]
+pub struct Var {
+    pub proc: u32,
+    /// Empty for the variables of the process, else the subprogram they are local to.
+    pub scope: String,
+    pub name: String,
+    pub addr: usize,
+    pub len: usize,
+    pub kind: Kind,
+    // The bounds are for the window, which numbers the bits of a vector.
+    #[allow(dead_code)]
+    pub left: i64,
+    #[allow(dead_code)]
+    pub down: bool,
+}
+
+/// An array too large for one probe per element (a memory): `count` elements of `elem`
+/// bytes from `off` of `net`, the first at index `left`.
+#[derive(Clone)]
+pub struct Array {
+    pub name: String,
+    pub net: u32,
+    pub off: usize,
+    pub elem: usize,
+    pub count: usize,
+    pub left: i64,
+    pub down: bool,
+    pub kind: Kind,
+}
+
+/// In a chain of calls: the body of a subprogram compiled apart, whose caller only the
+/// running code knows.
+pub const APART: u32 = u32::MAX;
+
 pub struct Net {
     /// The probes on this net.
     pub probes: Vec<u32>,
@@ -165,6 +201,18 @@ pub struct Kernel {
     over: Option<u32>,
     /// The process of the last stop, and where it counts its calls (0: it does not).
     stopped: (u32, i64),
+    /// The statement of the last stop, and its chain of expanded calls.
+    stopped_at: (u32, u32),
+    /// The variables of the processes, for `examine` and the window.
+    pub vars: Vec<Var>,
+    /// The arrays that are not split into probes.
+    pub arrays: Vec<Array>,
+    /// For each place a run can stop at: the subprograms expanded around it, innermost
+    /// first, each with the statement that called it (`APART` for one compiled apart).
+    pub chains: Vec<Vec<(String, u32)>>,
+    /// The calls of subprograms compiled apart that are under way: the statement of the
+    /// call and its chain.
+    calls: Vec<(u32, u32)>,
     /// One byte that compiled code reads before each statement: not 0 when a breakpoint
     /// is set or `step` is on.
     armed: Option<*mut u8>,
@@ -284,7 +332,7 @@ fn k() -> &'static mut Kernel {
 
 /// Before a statement, when the kernel is armed: stops here if the statement has a
 /// breakpoint or `step` is on, until the session lets `run` go on.
-pub extern "C" fn rt_break(loc: i64, depth: i64) -> i64 {
+pub extern "C" fn rt_break(loc: i64, depth: i64, chain: i64) -> i64 {
     let k = k();
     // SAFETY: when not 0, `depth` is the address of the process's depth and of its limit.
     let deeper = || depth != 0 && unsafe { *(depth as *const i64) > *(depth as *const i64).add(1) };
@@ -293,6 +341,7 @@ pub extern "C" fn rt_break(loc: i64, depth: i64) -> i64 {
         return 0;
     }
     (k.step, k.over, k.stopped) = (false, None, (k.cur_proc, depth));
+    k.stopped_at = (loc as u32, chain as u32);
     k.arm();
     k.transcript("");
     if let Some(w) = &mut k.vcd {
@@ -819,6 +868,139 @@ impl Kernel {
     pub fn step(&mut self) {
         self.step = true;
         self.arm();
+    }
+
+    /// The calls that lead to the statement of the last stop, innermost first: each entry is
+    /// `name at file(line)`, the last one the process.
+    pub fn stack(&self) -> Vec<String> {
+        let (mut at, mut chain) = self.stopped_at;
+        let mut calls = self.calls.iter().rev();
+        let mut out = vec![];
+        let place = |at: u32| self.locs.get(at as usize).cloned().unwrap_or_default();
+        'chains: loop {
+            for (name, call) in self.chains.get(chain as usize).into_iter().flatten() {
+                out.push(format!("{name} at {}", place(at)));
+                if *call != APART {
+                    at = *call;
+                } else if let Some(&(loc, outer)) = calls.next() {
+                    // Compiled apart: the running code knows who called it.
+                    (at, chain) = (loc, outer);
+                    continue 'chains;
+                } else {
+                    return out;
+                }
+            }
+            break;
+        }
+        let process = self.procs.get(self.stopped.0 as usize);
+        out.push(format!(
+            "{} at {}",
+            process.map_or("", |p| p.path.as_str()),
+            place(at)
+        ));
+        out
+    }
+
+    /// The variables of a process.
+    pub fn locals(&self, proc: u32) -> impl Iterator<Item = &Var> {
+        self.vars.iter().filter(move |v| v.proc == proc)
+    }
+
+    /// A variable by name: `/top/process/name`, or the bare name of one of the process of the
+    /// last stop (the locals of the innermost subprogram first).
+    pub fn var(&self, name: &str) -> Option<&Var> {
+        let wanted = name
+            .strip_prefix("sim:")
+            .unwrap_or(name)
+            .trim_start_matches('/');
+        let top = self
+            .procs
+            .first()
+            .map_or("", |p| p.path.trim_start_matches('/'));
+        let top = top.split('/').next().unwrap_or_default();
+        let full = |v: &&Var| {
+            let path = self
+                .procs
+                .get(v.proc as usize)
+                .map_or("", |p| p.path.as_str());
+            let have = format!("{}/{}", path.trim_start_matches('/'), v.name);
+            v.scope.is_empty()
+                && (have.eq_ignore_ascii_case(wanted)
+                    || have.eq_ignore_ascii_case(&format!("{top}/{wanted}")))
+        };
+        let inner = self
+            .chains
+            .get(self.stopped_at.1 as usize)
+            .and_then(|c| c.first());
+        let local = |scope: &str| {
+            self.locals(self.stopped.0)
+                .find(|v| v.scope == scope && v.name.eq_ignore_ascii_case(wanted))
+        };
+        (self.vars.iter().find(full))
+            .or_else(|| inner.and_then(|(scope, _)| local(scope)))
+            .or_else(|| local(""))
+    }
+
+    /// The value of a variable now, as `examine` gives it.
+    pub fn examine_var(&self, var: &Var, radix: &str) -> String {
+        // SAFETY: a variable is memory of the arena, which lives as long as the kernel.
+        let bytes = unsafe { std::slice::from_raw_parts(var.addr as *const u8, var.len) };
+        value_text(&var.kind, bytes, radix, &self.enums)
+    }
+
+    /// A memory as `examine` gives it: `{v0 v1 ...}`, or one element for `name(3)` or `name[3]`.
+    pub fn examine_array(&mut self, name: &str, radix: &str) -> Option<String> {
+        let name = name
+            .strip_prefix("sim:")
+            .unwrap_or(name)
+            .trim_start_matches('/');
+        let (base, index) = match name.strip_suffix([')', ']']) {
+            Some(open) => {
+                let (base, index) = open.rsplit_once(['(', '['])?;
+                (base, Some(index.trim().parse::<i64>().ok()?))
+            }
+            None => (name, None),
+        };
+        let slashes = base.replace('.', "/");
+        let top = self
+            .procs
+            .first()
+            .map_or("", |p| p.path.trim_start_matches('/'));
+        let top = top.split('/').next().unwrap_or_default().to_string();
+        let found = self.arrays.iter().find(|a| {
+            let have = a.name.trim_start_matches('/');
+            [base, &slashes].iter().any(|n| {
+                have.eq_ignore_ascii_case(n) || have.eq_ignore_ascii_case(&format!("{top}/{n}"))
+            })
+        });
+        let a = found?.clone();
+        let element = |k: &mut Self, i: usize| {
+            let bytes = k.peek(a.net, a.off + i * a.elem, a.elem).to_vec();
+            value_text(&a.kind, &bytes, radix, &k.enums)
+        };
+        match index {
+            Some(index) => {
+                let i = if a.down {
+                    a.left - index
+                } else {
+                    index - a.left
+                };
+                (0..a.count as i64)
+                    .contains(&i)
+                    .then(|| element(self, i as usize))
+            }
+            None => {
+                let all: Vec<String> = (0..a.count).map(|i| element(self, i)).collect();
+                Some(format!("{{{}}}", all.join(" ")))
+            }
+        }
+    }
+
+    /// `len` bytes of a net from `off`, as they are now: the elements of a memory.
+    pub fn peek(&mut self, net: u32, off: usize, len: usize) -> &[u8] {
+        self.init();
+        let (cur, _) = self.net_bytes(net as usize);
+        &cur[off.min(cur.len())..(off + len).min(cur.len())]
     }
 
     /// `step -over`: as `step`, but the subprograms that the statement calls run through.
@@ -1601,8 +1783,9 @@ pub extern "C" fn rt_nonzero(v: i64, loc: i64) -> i64 {
 }
 
 /// Before a call of a subprogram compiled apart: keeps the memory of the call under way.
-pub extern "C" fn rt_push(frame: i64, loc: i64) -> i64 {
+pub extern "C" fn rt_push(frame: i64, loc: i64, chain: i64) -> i64 {
     let k = k();
+    k.calls.push((loc as u32, chain as u32));
     let here = &frame as *const i64 as usize;
     if k.saved.is_empty() {
         k.stack_base = here;
@@ -1625,6 +1808,7 @@ pub extern "C" fn rt_push(frame: i64, loc: i64) -> i64 {
 /// After the call: the memory of the call under way is as it was.
 pub extern "C" fn rt_pop(frame: i64) -> i64 {
     let k = k();
+    k.calls.pop();
     let total: usize = k.frames[frame as usize].iter().map(|f| f.1).sum();
     let mut from = k.saved.len() - total;
     for &(at, len) in &k.frames[frame as usize] {

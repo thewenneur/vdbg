@@ -203,6 +203,12 @@ whole command line:
   breakpoint, `bp` alone lists them. `step` goes into the subprograms and
   tasks that a statement calls, `step -over` runs through them; once the
   process waits, both stop at the next statement of any process.
+  `tb` lists the calls that lead to the statement (`fact at file(16)`,
+  innermost first, the process last). `examine` also takes the variables of
+  a process (`/top/process/count`, or `count` alone for the process that
+  stopped, where the locals and parameters of the subprogram it is in come
+  first) and memories: `examine /top/ram` gives `{v0 v1 ...}`, `ram(5)` or
+  `{ram[5]}` one element.
   Code that can stop at a breakpoint is slower (15% on NEORV32), so a design
   is compiled that way only when asked: by `vsim -debug` (`-novopt` and
   `-voptargs=+acc` of Questa do the same), or by the first `bp` or `step`

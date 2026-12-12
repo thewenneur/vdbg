@@ -15,4 +15,4 @@
 # t=240 11
 # 1 force: `12` is not a value for `/counter/count`
 # 1 force: no signal `nosuch`
-# 1 examine: no signal `nosuch`
+# 1 examine: no signal or variable `nosuch`

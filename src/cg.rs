@@ -303,8 +303,23 @@ type Candidate = (
     Vec<Ty>,
 );
 
+/// The name of the subprogram with this body.
+fn sub_name(body: &SyntaxNode) -> String {
+    let spec = body.children().next();
+    let name = spec.and_then(|s| {
+        s.descendants_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| matches!(t.kind(), K::IDENT | K::EXT_IDENT | K::STRING_LITERAL))
+    });
+    name.map_or(String::new(), |t| identifier_key(t.text()).to_string())
+}
+
 /// A subprogram whose body is being expanded at a call.
 struct Frame {
+    /// The name of the subprogram, and the statement that called it (`rt::APART` when the
+    /// body is compiled apart).
+    name: String,
+    call: u32,
     file: FileId,
     body: vfl_syntax::TextRange,
     exit: Block,
@@ -324,6 +339,8 @@ struct Fx<'c, 'a, 'b> {
     cx: &'c mut Cx<'a>,
     b: FunctionBuilder<'b>,
     proc: u32,
+    /// The chain of expanded calls here, once the kernel has a number for it.
+    chain_id: Option<i64>,
     /// Signals read so far: `(net, byte offset, byte length)`.
     reads: Vec<(u32, u32, u32)>,
     drv: HashMap<u32, u32>,
@@ -546,17 +563,62 @@ impl<'a> Cx<'a> {
     /// Names a signal, or part of one, for the waveform file. Records and
     /// small arrays are split into their elements.
     fn probe(&mut self, name: String, net: u32, off: u32, ty: &Ty) -> R<()> {
+        let mut leaves = vec![];
+        self.leaves(name.clone(), off, ty, &mut leaves)?;
+        for (name, off, len, kind, left, down) in leaves {
+            self.k.add_probe(rt::Probe {
+                name,
+                net,
+                off: off as usize,
+                len,
+                kind,
+                left,
+                down,
+            });
+        }
+        // An array too large to split: a memory, read by element.
+        if let Ty::Arr(a) = ty
+            && a.elem.composite()
+            && a.len > 64
+            // shortcut: memories of records or of arrays of arrays are not listed; split
+            // their elements when a design has one to look at.
+            && matches!(self.cls(&a.elem), Cls::LVec | Cls::Uns | Cls::Sgn)
+        {
+            self.k.arrays.push(rt::Array {
+                name,
+                net,
+                off: off as usize,
+                elem: a.elem.size() as usize,
+                count: a.len as usize,
+                left: a.left,
+                down: a.down,
+                kind: Kind::Logic,
+            });
+        }
+        Ok(())
+    }
+
+    /// The scalars and vectors a value is made of, for a probe or a variable each: name,
+    /// byte offset, length, kind, left bound and direction. Records and small arrays are
+    /// split into their elements.
+    #[allow(clippy::type_complexity)]
+    fn leaves(
+        &mut self,
+        name: String,
+        off: u32,
+        ty: &Ty,
+        out: &mut Vec<(String, u32, usize, Kind, i64, bool)>,
+    ) -> R<()> {
         let kind = match (self.cls(ty), ty) {
             (Cls::Logic | Cls::LVec | Cls::Uns | Cls::Sgn, _) => Kind::Logic,
             (Cls::Int, _) => Kind::Int,
             (_, Ty::Enum(d)) => Kind::Enum(self.enum_table(*d)?),
             (_, Ty::Rec(r)) => {
                 for (field, foff, fty) in &r.fields {
-                    self.probe(format!("{name}.{field}"), net, off + foff, fty)?;
+                    self.leaves(format!("{name}.{field}"), off + foff, fty, out)?;
                 }
                 return Ok(());
             }
-            // shortcut: memories are not dumped; give them a format of their own when they are wanted.
             (_, Ty::Arr(a)) if a.elem.composite() && a.len <= 64 => {
                 for i in 0..a.len {
                     let index = if a.down {
@@ -564,26 +626,21 @@ impl<'a> Cx<'a> {
                     } else {
                         a.left + i as i64
                     };
-                    self.probe(
-                        format!("{name}({index})"),
-                        net,
-                        off + i * a.elem.size(),
-                        &a.elem,
-                    )?;
+                    let at = off + i * a.elem.size();
+                    self.leaves(format!("{name}({index})"), at, &a.elem, out)?;
                 }
                 return Ok(());
             }
             _ => return Ok(()),
         };
-        self.k.add_probe(rt::Probe {
+        out.push((
             name,
-            net,
-            off: off as usize,
-            len: ty.size() as usize,
+            off,
+            ty.size() as usize,
             kind,
-            left: ty.arr().map_or(0, |a| a.left),
-            down: ty.arr().is_none_or(|a| a.down),
-        });
+            ty.arr().map_or(0, |a| a.left),
+            ty.arr().is_none_or(|a| a.down),
+        ));
         Ok(())
     }
 
@@ -669,6 +726,7 @@ fn function_at<T>(
         loops: vec![],
         loc: 0,
         frames: vec![],
+        chain_id: None,
         text_call: None,
         temps: false,
         dead: false,
@@ -947,6 +1005,70 @@ impl<'a> Fx<'_, 'a, '_> {
         }
     }
 
+    /// Lists a variable, a constant or a parameter of this process for `examine` and the
+    /// window: what has memory of its own, a signal as it is now, and a constant.
+    fn local(&mut self, scope: &str, name: String, obj: &Obj) -> R<()> {
+        // The locals of a subprogram are only looked at where a run can stop inside it.
+        if self.proc == NONE || !scope.is_empty() && !self.cx.k.debug {
+            return Ok(());
+        }
+        let (addr, ty) = match obj {
+            Obj::Mem(addr, ty) => (*addr, ty),
+            Obj::Sig { net, off, ty } => {
+                let cur = self.cx.k.nets[*net as usize].cur as usize;
+                (cur + *off as usize, ty)
+            }
+            Obj::Const(k, ty) if !ty.composite() => {
+                let at = self.cx.k.alloc(8);
+                // SAFETY: `at` was just allocated with 8 bytes; a scalar is 1 or 8 of them.
+                unsafe { *(at as *mut i64) = *k };
+                (at as usize, ty)
+            }
+            _ => return Ok(()),
+        };
+        if ty.dynamic() || !ty.constrained() {
+            return Ok(());
+        }
+        let mut leaves = vec![];
+        self.cx.leaves(name, 0, ty, &mut leaves)?;
+        for (name, off, len, kind, left, down) in leaves {
+            self.cx.k.vars.push(rt::Var {
+                proc: self.proc,
+                scope: scope.to_string(),
+                name,
+                addr: addr + off as usize,
+                len,
+                kind,
+                left,
+                down,
+            });
+        }
+        Ok(())
+    }
+
+    /// The subprograms being expanded here, as the kernel names them at a stop: 0 for none,
+    /// and when the design is not compiled for debugging.
+    fn chain(&mut self) -> i64 {
+        if self.frames.is_empty() || !self.cx.k.debug {
+            return 0;
+        }
+        // Each statement of a body asks: the answer holds until a call starts or ends.
+        if let Some(id) = self.chain_id {
+            return id;
+        }
+        let chain: Vec<(String, u32)> = (self.frames.iter().rev())
+            .map(|f| (f.name.clone(), f.call))
+            .collect();
+        let chains = &mut self.cx.k.chains;
+        if chains.is_empty() {
+            chains.push(vec![]);
+        }
+        chains.push(chain);
+        let id = chains.len() as i64 - 1;
+        self.chain_id = Some(id);
+        id
+    }
+
     fn breakable(&mut self, loc: i64) {
         if self.proc == NONE || !self.cx.k.debug {
             return;
@@ -958,7 +1080,11 @@ impl<'a> Fx<'_, 'a, '_> {
         self.b.ins().brif(on, stop, &[], go, &[]);
         self.b.switch_to_block(stop);
         let depth = self.depth().unwrap_or(V::K(0));
-        self.call(rt::rt_break as *const () as usize, &[V::K(loc), depth]);
+        let chain = V::K(self.chain());
+        self.call(
+            rt::rt_break as *const () as usize,
+            &[V::K(loc), depth, chain],
+        );
         self.b.ins().jump(go, &[]);
         self.b.switch_to_block(go);
     }
@@ -3531,8 +3657,12 @@ impl<'a> Fx<'_, 'a, '_> {
                 self.cx.texts.clone(),
             )
         });
+        let scope = sub_name(&body);
         for (d, obj, variable) in bound {
             self.cx.texts.remove(&d);
+            if let (true, Some(decl)) = (self.cx.k.debug, self.cx.an.decl(d)) {
+                self.local(&scope, decl.name.to_string(), &obj)?;
+            }
             self.cx.define(d, obj, variable);
         }
 
@@ -3547,6 +3677,8 @@ impl<'a> Fx<'_, 'a, '_> {
         let exit = self.b.create_block();
         let text = self.text_call.take_if(|r| *r == n.text_range()).is_some();
         self.frames.push(Frame {
+            name: sub_name(&body),
+            call: self.loc as u32,
             file,
             body: body.text_range(),
             exit,
@@ -3556,12 +3688,14 @@ impl<'a> Fx<'_, 'a, '_> {
             facts,
             text,
         });
+        self.chain_id = None;
         let (loops, loc) = (std::mem::take(&mut self.loops), self.loc);
         let dead = std::mem::take(&mut self.dead);
         self.deeper(1);
         let compiled = self.in_file(file, |fx| fx.body(&body));
         (self.loops, self.loc, self.dead) = (loops, loc, dead);
         let frame = self.frames.pop().unwrap();
+        self.chain_id = None;
         if let Some((scope, vars, texts)) = outer {
             (self.cx.scope, self.cx.vars, self.cx.texts) = (scope, vars, texts);
         }
@@ -3716,6 +3850,8 @@ impl<'a> Fx<'_, 'a, '_> {
         let done = function_at(self.cx, self.proc, Some(id), &mut drv, |fx| {
             let exit = fx.b.create_block();
             fx.frames.push(Frame {
+                name: sub_name(body),
+                call: rt::APART,
                 file,
                 body: range,
                 exit,
@@ -3760,7 +3896,11 @@ impl<'a> Fx<'_, 'a, '_> {
     /// one of the same subprogram, is kept aside for the time of the call.
     fn call_apart(&mut self, apart: &Apart, bound: Vec<(DeclId, Obj, bool)>) -> R<Option<(Ty, V)>> {
         let frame = V::K(apart.frame as i64);
-        self.call(rt::rt_push as *const () as usize, &[frame, V::K(self.loc)]);
+        let chain = V::K(self.chain());
+        self.call(
+            rt::rt_push as *const () as usize,
+            &[frame, V::K(self.loc), chain],
+        );
         let mut outs = vec![];
         for ((_, obj, _), slot) in bound.into_iter().zip(&apart.slots) {
             let Some((at, ty, out)) = slot else { continue };
@@ -4486,6 +4626,10 @@ impl<'a> Fx<'_, 'a, '_> {
                 || matches!(obj, Obj::Mem(..) | Obj::At(..))
                     && !self.frames.is_empty()
                     && !is_fixed;
+            if matches!(obj, Obj::Mem(..)) {
+                let scope = self.frames.last().map_or(String::new(), |f| f.name.clone());
+                self.local(&scope, identifier_key(id.text()).to_string(), &obj)?;
+            }
             self.cx.define(d, obj, variable);
         }
         Ok(())

@@ -1762,34 +1762,37 @@ impl App {
             return;
         };
         let colors = self.colors;
-        // The signals of the scope by their name, each with its value at the cursor.
+        // The signals of the scope by their name, each with its value at the cursor; a
+        // record is its elements (`r.count`, `r.busy`), which are signals of their own.
         let sigs = self.scopes[self.scope].sigs.clone();
-        let mut signals: HashMap<String, (usize, String)> = HashMap::new();
+        let mut signals: HashMap<String, Vec<(usize, String, String)>> = HashMap::new();
         if let Some(store) = self.store.clone() {
             for v in sigs {
                 let name = store.sigs[v].name.rsplit('/').next().unwrap_or_default();
+                let base = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
                 let radix = self.radix.get(&v).or(self.all.as_ref()).cloned();
-                signals.insert(
-                    name.to_ascii_lowercase(),
-                    (v, self.value(v, radix.as_deref())),
-                );
+                let value = self.value(v, radix.as_deref());
+                (signals.entry(base).or_default()).push((v, name.to_string(), value));
             }
         }
         let signal = |name: &str| signals.get(&name.to_ascii_lowercase());
-        let (mut enter, mut add) = (None, None);
+        let (mut enter, mut add) = (None, vec![]);
         // A click on the name of a signal adds it to the waves.
-        let pick = |ui: &mut egui::Ui, rect: egui::Rect, name: &str, add: &mut Option<usize>| {
-            if let Some((v, value)) = signal(name) {
+        let pick = |ui: &mut egui::Ui, rect: egui::Rect, name: &str, add: &mut Vec<usize>| {
+            if let Some(parts) = signal(name) {
                 let id = ui
                     .scope_id()
                     .with(("net", rect.min.x as i32, rect.min.y as i32));
-                let text = format!("{name} = {value}\nClick to add to the waves");
+                let values: Vec<String> = (parts.iter())
+                    .map(|(_, name, value)| format!("{name} = {value}\n"))
+                    .collect();
+                let text = format!("{}Click to add to the waves", values.concat());
                 if ui
                     .interact(rect, id, egui::Sense::click())
                     .on_hover_text(text)
                     .clicked()
                 {
-                    *add = Some(*v);
+                    add.extend(parts.iter().map(|part| part.0));
                 }
             }
         };
@@ -1912,7 +1915,8 @@ impl App {
                     );
                     pick(ui, name, &w.net, &mut add);
                     // Its value at the cursor under the wire, when short enough for the room.
-                    if let Some((_, value)) = signal(&w.net).filter(|s| s.1.len() <= 10) {
+                    let one = signal(&w.net).filter(|parts| parts.len() == 1);
+                    if let Some((_, _, value)) = one.map(|p| &p[0]).filter(|p| p.2.len() <= 10) {
                         let under = at(fx + 4.0, fy + 2.0);
                         painter.text(under, Align2::LEFT_TOP, value, small.clone(), colors.known);
                     }
@@ -1933,8 +1937,10 @@ impl App {
                 }
             }
         });
-        if let Some(v) = add.filter(|v| !self.rows.contains(v)) {
-            self.rows.push(v);
+        for v in add {
+            if !self.rows.contains(&v) {
+                self.rows.push(v);
+            }
         }
         // Into the instance: its scope in the design tree, when it has signals.
         if let Some(label) = enter {

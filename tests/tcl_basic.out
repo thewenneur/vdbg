@@ -1,0 +1,65 @@
+a=5 b=x y 5th 10 $a [x] Aé	|
+braces $a [not run] \n
+a {b c} {} d{e} \{ {$x} / 6 / b c / $x / {b c} {} d{e} \{
+{a b} {c\d} {} #x un\{bal q\"uote
+11 3 5
+3628800
+a=1
+b=2
+c=
+1a
+2b
+c
+i0 i1 i3 i4 
+4
+19,3,-4,2,3.5,1000.0,36
+1,1,1,1,yes
+3,3,3,2.0,5,1,4.0,1024.0
+16,271,-6,1,1024,2.5,3.0,2.5
+0,1,7
+2,1,1,0,1,1e-5,1e+20,10000000000.0
+1:divide by zero
+1:can't use non-numeric string as operand of "+"
+1:invalid command name "nosuchcmd"
+1:can't read "nosuchvar": no such variable
+1:my error
+2:5
+1:wrong # args: should be "add x ?y? ?arg ...?"
+5,ABC,abc,x,abc,abc
+e,o,ell,llo,|
+3,-1,3,3
+1,1,1,0
+1,1,-1,1,0
+12c12,ababab,hXYo,cba,abc
+1,0,1,1,0,1,0
+42|   42|42   |00042|ff|FF|10|A|str|     right|left      |3.14|   2.718|1.234568e+04|0.0001|1.23457e+06|%
++5  5 0xff  99.5%
+1 2 3/100 10 9/a b/2 1 3/1/-1/0
+a,b,c/a b {} c/a b/a b c/a b c d/a x y b/a X d/a b a b
+a {b c} d/3/12
+c/0/|
+12/2/x y/1/0/1/0
+red 1/2
+3/7/100
+1/0/bump/x y args
+is a
+b or z: b
+b or z: zz
+other: 12
+1
+evaluated
+listed arg
+a=5 2 A
+multi
+line
+10
+then
+elseif
+else2
+3
+c.txt//a/b/.gz//a/c/a/b/c/0/.
+1 6 abc
+2
+3/4/1
+0
+done

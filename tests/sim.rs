@@ -214,6 +214,48 @@ fn check_verilog_with(
     );
 }
 
+/// The Tcl of `.do` scripts: the same lines as tclsh 8.6 prints for these scripts.
+#[test]
+fn tcl_language() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    for name in ["tcl_basic", "tcl_more"] {
+        let script = tests.join(format!("{name}.tcl"));
+        let out = run(&tests, &["vsim", "-c", "-do", script.to_str().unwrap()]);
+        let printed: Vec<&str> = (out.lines().skip(1))
+            .map(|l| l.strip_prefix("# ").unwrap_or(l.trim_start_matches('#')))
+            .collect();
+        let expected = std::fs::read_to_string(tests.join(format!("{name}.out"))).unwrap();
+        assert_eq!(printed, expected.lines().collect::<Vec<_>>(), "{name}");
+    }
+}
+
+/// A script that compiles, loads and runs, as scripts written for ModelSim do; `onerror`,
+/// `do` with arguments, a command that is not there yet, `quit -sim` and `quit -code`.
+#[test]
+fn do_script() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let dir = std::env::temp_dir().join(format!("vdbg-test-do-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = format!("do {0}/do_script.do {0}", tests.display());
+    let out = Command::new(env!("CARGO_BIN_EXE_vdbg"))
+        .args(["vsim", "-c", "-do", &script])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "the last `onerror` ends the script"
+    );
+    let out = String::from_utf8(out.stdout).unwrap();
+    let out = out.replace(tests.to_str().unwrap(), "<tests>");
+    let golden = tests.join("do_script.transcript");
+    if std::env::var_os("VDBG_BLESS").is_some() {
+        std::fs::write(&golden, &out).unwrap();
+    }
+    assert_eq!(out, std::fs::read_to_string(&golden).unwrap_or_default());
+}
+
 /// Verilog alone: the `$display` lines were checked against Icarus Verilog 12.
 #[test]
 fn verilog() {

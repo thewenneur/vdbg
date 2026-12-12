@@ -99,6 +99,10 @@ written for ModelSim still runs.
   state moves the cursor to the next time it is entered. It is drawn from
   the recorded values, so it shows what the run did, not what the source
   allows.
+  **analog (curve)** in the Radix menu of a name, or `add wave -format
+  analog <signal>`, draws the numbers of an integer or a vector as a curve
+  between the lowest and the highest of the view; a vector counts as
+  unsigned.
   The **Library** tab lists the design units of each library, as `vdir`
   does; a double click on an entity or a module simulates it, and
   **Refresh** reads the libraries again after a compilation.

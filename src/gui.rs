@@ -26,6 +26,14 @@ fn shown(store: &Store, sig: usize, value: &[u8], radix: Option<&str>) -> String
         Kind::Logic if sig.len > 1 => "hex",
         _ => "symbolic",
     });
+    // A curve is drawn from the numbers.
+    // shortcut: a vector counts as unsigned in a curve, since the curve takes the place of
+    // the radix; give the curve a setting of its own when signed vectors are asked for.
+    let radix = match (radix, &sig.kind) {
+        ("analog", Kind::Logic) => "unsigned",
+        ("analog", _) => "decimal",
+        _ => radix,
+    };
     // No more than a cell or a trace has room for: a memory is thousands of digits.
     let value = &value[..value.len().min(if radix == "hex" { 256 } else { 64 })];
     let text = rt::value_text(&sig.kind, value, radix, &store.enums);
@@ -301,6 +309,16 @@ fn cell(ui: &mut egui::Ui, width: f32, widget: impl egui::Widget) -> egui::Respo
 }
 
 const ROW: f32 = 20.0;
+
+/// Where a value of a curve is drawn between the lowest and the highest of the view.
+fn level(value: f64, (low, high): (f64, f64), (top, bottom): (f32, f32)) -> f32 {
+    let share = if high > low {
+        (value - low) / (high - low)
+    } else {
+        0.5
+    };
+    bottom - (bottom - top) * share as f32
+}
 /// A row of the wave view from this number on is a divider: its place in `App::dividers`.
 const DIVIDER: usize = 1 << 40;
 const NAMES: f32 = 220.0;
@@ -1649,6 +1667,11 @@ impl App {
                                         self.set_radix(Some(v), Some(radix));
                                     }
                                 }
+                                // As `-format analog`: the numbers as a curve.
+                                let chosen = self.radix.get(&v).is_some_and(|r| r == "analog");
+                                if ui.radio(chosen, "analog (curve)").clicked() {
+                                    self.set_radix(Some(v), Some("analog"));
+                                }
                                 if ui.button("Default").clicked() {
                                     self.set_radix(Some(v), None);
                                 }
@@ -1682,7 +1705,13 @@ impl App {
                         let radix = self.radix.get(&v).or(self.all.as_ref()).cloned();
                         let value = self.value(v, radix.as_deref());
                         cell(ui, VALUES, egui::Label::new(value).truncate());
-                        let size = egui::vec2(ui.available_width(), ROW);
+                        // A curve needs room to be read.
+                        let tall = if radix.as_deref() == Some("analog") {
+                            3.0
+                        } else {
+                            1.0
+                        };
+                        let size = egui::vec2(ui.available_width(), ROW * tall);
                         let (trace, painter) =
                             ui.allocate_painter(size, egui::Sense::click_and_drag());
                         if ui.is_rect_visible(trace.rect) {
@@ -1921,8 +1950,44 @@ impl App {
         };
         let sig = &store.sigs[v];
         let bit = part.is_some() || sig.kind == Kind::Logic && sig.len == 1;
+        let radix = self.radix.get(&v).or(self.all.as_ref());
+        let analog = !bit && radix.is_some_and(|r| r == "analog");
+        if analog {
+            // The numbers of the view, the lowest at the bottom and the highest at the top.
+            let number = |seg: &Seg| {
+                let value = seg.value.as_ref()?;
+                shown(store, v, value, Some("analog")).parse::<f64>().ok()
+            };
+            let numbers: Vec<Option<f64>> = segs.iter().map(number).collect();
+            let known = || numbers.iter().flatten().copied();
+            let range = (
+                known().fold(f64::MAX, f64::min),
+                known().fold(f64::MIN, f64::max),
+            );
+            let mut before: Option<f32> = None;
+            for (i, (seg, number)) in segs.iter().zip(&numbers).enumerate() {
+                let from = self.x(rect, seg.time).max(rect.left());
+                let to = segs.get(i + 1);
+                let to = to.map_or(end, |next| self.x(rect, next.time).min(rect.right()));
+                let Some(number) = number else {
+                    // Many changes in a point, or no number (`X`): a band.
+                    let band =
+                        egui::Rect::from_min_max(egui::pos2(from, top), egui::pos2(to, bottom));
+                    let color = if seg.value.is_some() { red } else { green };
+                    painter.rect_filled(band, 0.0, color.gamma_multiply(0.4));
+                    before = None;
+                    continue;
+                };
+                let y = level(*number, range, (top, bottom));
+                if let Some(before) = before {
+                    painter.vline(from, before.min(y)..=before.max(y), (1.5, green));
+                }
+                painter.hline(from..=to, y, (1.5, green));
+                before = Some(y);
+            }
+        }
         let mut last = None;
-        for (i, seg) in segs.iter().enumerate() {
+        for (i, seg) in segs.iter().enumerate().filter(|_| !analog) {
             let from = self.x(rect, seg.time).max(rect.left());
             let to = segs.get(i + 1);
             let to = to.map_or(end, |next| self.x(rect, next.time).min(rect.right()));
@@ -2165,6 +2230,8 @@ mod tests {
         assert_eq!(differences(&ours, &theirs, 50), [(10, 25), (40, 50)]);
         assert_eq!(differences(&ours, &ours, 50), []);
 
+        assert_eq!(level(5.0, (0.0, 10.0), (10.0, 30.0)), 20.0);
+        assert_eq!(level(7.0, (7.0, 7.0), (10.0, 30.0)), 20.0);
         let setup = ["-divider {Test bench}", "-radix hex /tb/a"].map(String::from);
         assert_eq!(setup_paths(&setup_text(&setup)), setup);
         let path = std::env::temp_dir().join(format!("vdbg-gui-test-{}.waves", std::process::id()));

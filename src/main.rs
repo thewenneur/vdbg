@@ -1045,6 +1045,15 @@ impl tcl::Host for Session {
                             rt::note(rt::Note::Wave(format!("{place}-radix {radix} {word}")))
                         }
                         "radix" => radix = words.next().copied().unwrap_or(""),
+                        // `-format analog-step` and the like: drawn as a curve.
+                        "format" => {
+                            if words
+                                .next()
+                                .is_some_and(|f| f.to_ascii_lowercase().starts_with("analog"))
+                            {
+                                radix = "analog";
+                            }
+                        }
                         "hex" | "hexadecimal" | "binary" | "octal" | "decimal" | "unsigned"
                         | "symbolic" => radix = &word[1..],
                         "divider" | "group" => {
@@ -1054,8 +1063,9 @@ impl tcl::Host for Session {
                                 place = format!("-in {{{title}}} ");
                             }
                         }
-                        "color" | "label" | "height" | "format" | "position" | "itemcolor"
-                        | "expand" => _ = words.next(),
+                        "color" | "label" | "height" | "position" | "itemcolor" | "expand" => {
+                            _ = words.next()
+                        }
                         _ => {}
                     }
                 }

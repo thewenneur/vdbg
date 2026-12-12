@@ -1,0 +1,22 @@
+# vsim -c -do do <tests>/blocks.do <tests>
+-- Compiling entity blk1
+-- Compiling architecture a
+# Loading blk1
+# ** Note: '0''0' 8 0 0
+#    Time: 7 ns  Iteration: 0  Process: /blk1/line__29 File: <tests>/blocks.vhd(32)
+# ** Note: '0''0' 8 0 0
+#    Time: 14 ns  Iteration: 0  Process: /blk1/line__29 File: <tests>/blocks.vhd(32)
+# ** Note: guard true'1'
+#    Time: 20 ns  Iteration: 0  Process: /blk1/b2/line__24 File: <tests>/blocks.vhd(24)
+# ** Note: '1''0' 8 2 50
+#    Time: 21 ns  Iteration: 0  Process: /blk1/line__29 File: <tests>/blocks.vhd(32)
+# ** Note: '1''1' 9 4 80
+#    Time: 28 ns  Iteration: 0  Process: /blk1/line__29 File: <tests>/blocks.vhd(32)
+# ** Note: '1''0' 9 5 100
+#    Time: 35 ns  Iteration: 0  Process: /blk1/line__29 File: <tests>/blocks.vhd(32)
+# ** Note: '0''0' 9 5 100
+#    Time: 42 ns  Iteration: 0  Process: /blk1/line__29 File: <tests>/blocks.vhd(32)
+# ** Note: '0''0' 8 5 100
+#    Time: 49 ns  Iteration: 0  Process: /blk1/line__29 File: <tests>/blocks.vhd(32)
+# ** Note: '0''0' 8 5 100
+#    Time: 56 ns  Iteration: 0  Process: /blk1/line__29 File: <tests>/blocks.vhd(32)

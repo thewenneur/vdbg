@@ -389,6 +389,9 @@ struct App {
     /// whether the data flow shows instead of the blocks.
     blocks: Option<(String, [Option<Arc<Diagram>>; 2])>,
     blocks_asked: Option<String>,
+    /// The diagram last drawn (its scope, data flow or not): a new one starts at its
+    /// first instance or process rather than at a corner that may be empty.
+    blocks_shown: Option<(String, bool)>,
     flow: bool,
     /// Names in the wave view without their path.
     // shortcut: not kept for the next start; save it beside the theme when asked for.
@@ -1804,10 +1807,20 @@ impl App {
                 }
             }
         };
-        let area = egui::ScrollArea::both().id_salt("architecture");
+        // Room around the blocks for the labels at the ends of the stubs.
+        const MARGIN: f32 = 150.0;
+        let mut area = egui::ScrollArea::both().id_salt("architecture");
+        let shown = Some((scope.clone(), self.flow));
+        if self.blocks_shown != shown {
+            self.blocks_shown = shown;
+            // The top of the leftmost block with a title: a large diagram is mostly room.
+            let titled = diagram.blocks.iter().filter(|b| b.title.is_some());
+            let first = titled.min_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+            let first = first.map_or((0.0, 0.0), |b| (b.x as f32, b.y as f32));
+            // The margin keeps what is left of it in view.
+            area = area.scroll_offset(egui::vec2(first.0, first.1));
+        }
         area.auto_shrink(false).show(ui, |ui| {
-            // Room around the blocks for the labels at the ends of the stubs.
-            const MARGIN: f32 = 150.0;
             let ends = |b: &Block| ((b.x + b.w) as f32, (b.y + b.h) as f32);
             let (right, bottom) = (diagram.blocks.iter().map(ends))
                 .fold((0f32, 0f32), |a, b| (a.0.max(b.0), a.1.max(b.1)));
@@ -3095,6 +3108,7 @@ pub fn run(
             analog: HashSet::new(),
             blocks: None,
             blocks_asked: None,
+            blocks_shown: None,
             flow: false,
             short: false,
             tints: HashMap::new(),

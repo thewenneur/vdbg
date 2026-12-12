@@ -393,6 +393,12 @@ fn stable() {
     transcript("stable", 0);
 }
 
+/// The packages that read vectors as numbers, besides numeric_std.
+#[test]
+fn ieee_packages() {
+    transcript("ieee_packages", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

@@ -1881,13 +1881,13 @@ fn x01(b: u8) -> u8 {
 }
 
 /// `rising_edge` (`rising` 1) or `falling_edge` (0) of a std_ulogic.
+/// `rising`: 1 for a rising edge, and 2 more when the signal is a bit, not a std_ulogic.
 pub extern "C" fn rt_edge(net: i64, off: i64, rising: i64) -> i64 {
     let k = k();
     let (cur, prev) = k.net_bytes(net as usize);
-    let (new, old) = (
-        x01(cur[off as usize]) as i64,
-        x01(prev[off as usize]) as i64,
-    );
+    let level = |b: u8| if rising & 2 != 0 { b } else { x01(b) } as i64;
+    let (new, old) = (level(cur[off as usize]), level(prev[off as usize]));
+    let rising = rising & 1;
     (k.nets[net as usize].stamp == k.cycle && new == rising && old == 1 - rising) as i64
 }
 
@@ -2569,12 +2569,35 @@ fn encode_big(dst: &mut [u8], n: &BigInt) {
     }
 }
 
+/// The elements of an operand as std_ulogic: those of a vector of bits (`kind` has 4,
+/// numeric_bit) are 0 and 1, which stand two places lower.
+fn digits(v: &[u8], kind: i64) -> std::borrow::Cow<'_, [u8]> {
+    if kind & 4 == 0 {
+        return v.into();
+    }
+    v.iter().map(|b| b + 2).collect()
+}
+
+/// A result of std_ulogic '0' and '1' as bits, when an operand was of bits.
+fn bits_out(dst: &mut [u8], kind: i64) {
+    if kind & 4 != 0 {
+        dst.iter_mut().for_each(|d| *d = d.saturating_sub(2));
+    }
+}
+
+/// The '0' and '1' of a vector turned into bits: after `rt_num_from_int` for numeric_bit.
+pub extern "C" fn rt_num_bits(dst: i64, len: i64) -> i64 {
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    bits_out(unsafe { bytes_mut(dst, len) }, 4);
+    0
+}
+
 /// `operand` for a vector of any width.
 unsafe fn operand_big(p: i64, len: i64, kind: i64) -> Option<BigInt> {
     match kind {
         2 => Some(BigInt::from(p)),
         // SAFETY: the caller passes a buffer of `len` bytes for a vector.
-        _ => decode_big(unsafe { bytes(p, len) }, kind == 1),
+        _ => decode_big(&digits(unsafe { bytes(p, len) }, kind), kind & 1 == 1),
     }
 }
 
@@ -2609,7 +2632,7 @@ unsafe fn operand(p: i64, len: i64, kind: i64) -> Option<i128> {
     match kind {
         2 => Some(p as i128),
         // SAFETY: the caller passes a buffer of `len` bytes for a vector.
-        _ => decode(unsafe { bytes(p, len) }, kind == 1),
+        _ => decode(&digits(unsafe { bytes(p, len) }, kind), kind & 1 == 1),
     }
 }
 
@@ -2643,6 +2666,7 @@ pub extern "C" fn rt_num_bin(
             Some(r) => encode_big(dst, &r),
             None => k().fatal("numeric_std: division by zero"),
         }
+        bits_out(dst, akind | bkind);
         return 0;
     }
     // SAFETY: compiled code passes buffers of the given lengths.
@@ -2670,6 +2694,7 @@ pub extern "C" fn rt_num_bin(
         _ => ((a % b) + b) % b,
     };
     encode(dst, r);
+    bits_out(dst, akind | bkind);
     0
 }
 
@@ -2701,7 +2726,7 @@ pub extern "C" fn rt_num_cmp(
 
 pub extern "C" fn rt_num_to_int(a: i64, len: i64, signed: i64) -> i64 {
     // SAFETY: compiled code passes a buffer of `len` bytes.
-    decode(unsafe { bytes(a, len) }, signed != 0).unwrap_or(0) as i64
+    unsafe { operand(a, len, signed & 5) }.unwrap_or(0) as i64
 }
 
 /// An index of Verilog: one with unknown bits is far out of any range, so that what it
@@ -2720,8 +2745,12 @@ pub extern "C" fn rt_num_from_int(dst: i64, dlen: i64, v: i64) -> i64 {
 pub extern "C" fn rt_num_resize(dst: i64, dlen: i64, a: i64, alen: i64, signed: i64) -> i64 {
     // SAFETY: compiled code passes buffers of the given lengths.
     let (dst, a) = unsafe { (bytes_mut(dst, dlen), bytes(a, alen)) };
-    let sign = signed != 0 && !a.is_empty();
-    dst.fill(if sign { a[0] } else { 2 });
+    let sign = signed & 1 != 0 && !a.is_empty();
+    dst.fill(if sign {
+        a[0]
+    } else {
+        2 - (signed & 4) as u8 / 2
+    });
     // A signed result keeps the sign bit and the rightmost bits.
     let keep = a
         .len()
@@ -2745,14 +2774,16 @@ pub extern "C" fn rt_num_shift(op: i64, dst: i64, a: i64, len: i64, signed: i64,
         return 0;
     }
     let n = (n.max(0) as usize).min(a.len());
+    // numeric_bit (4 in `signed`): the zero of a bit.
+    let zero = 2 - (signed & 4) as u8 / 2;
     if op == 0 {
-        dst.fill(2);
+        dst.fill(zero);
         dst[..a.len() - n].copy_from_slice(&a[n..]);
     } else {
-        dst.fill(if signed != 0 && !a.is_empty() {
+        dst.fill(if signed & 1 != 0 && !a.is_empty() {
             a[0]
         } else {
-            2
+            zero
         });
         dst[n..].copy_from_slice(&a[..a.len() - n]);
     }

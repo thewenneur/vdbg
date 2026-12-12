@@ -301,6 +301,9 @@ the design.
   `'low`, `'image`, `to_string`, `to_hstring` (their results are strings like any
   other: compared, sliced, passed on, kept in a constant or given to a generic).
 - Arrays of several dimensions, operators that the design declares (`function "+"`).
+- Protected types and shared variables (in packages, architectures and processes, and as
+  parameters). Access types: `new`, `null`, `deallocate`, `.all`, records that point to
+  each other through an incomplete type, strings and arrays sized by the code.
 - Aliases of objects and types, deferred constants. The attributes of types (`'succ`,
   `'pred`, `'leftof`, `'rightof`, `'value`, `'ascending`, `'pos`, `'val`), of names
   (`'simple_name`, `'path_name`, `'instance_name`) and of signals (`'last_value`,
@@ -421,14 +424,14 @@ nothing is silently ignored. The main gaps, in the order planned:
 1. Aggregates other than `(others => x)`, and signals, on arrays whose
    length is only known when the simulation runs
    (slices, variables, parameters, results, every operator and `&` work, inside
-   subprograms); `l.all` outside of a message,
-   access types other than `line`, binary files, multi-dimensional arrays,
-   record elements of an unconstrained type.
+   subprograms); `l.all` of a `line` outside of a message, binary files,
+   record elements of an unconstrained type, `new` of an array with a descending
+   range that the type leaves open.
 2. In a subprogram that calls itself to a depth that only the running code
    decides: a `wait`, signal parameters, parameters of a size that the code
    computes.
-3. Generics, ports and guards of a `block`, configurations, shared variables, protected
-   and access types. `'stable` and `'quiet` are values, not
+3. Generics, ports and guards of a `block`, configurations. A protected object declared
+   in a subprogram is one object for all its calls. `'stable` and `'quiet` are values, not
    signals: a process cannot wait on them.
 4. The rest of the IEEE packages (`math_complex`, `numeric_std_unsigned`,
    `numeric_bit`, `std_logic_arith`, fixed and floating point).

@@ -351,6 +351,12 @@ fn dimensions() {
     transcript("dimensions", 0);
 }
 
+/// Protected types, shared variables and access types.
+#[test]
+fn protected() {
+    transcript("protected", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

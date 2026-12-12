@@ -1,0 +1,48 @@
+# vsim -c -do do <tests>/protected.do <tests>
+-- Compiling package ppk
+-- Compiling package body ppk
+-- Compiling entity prot2
+-- Compiling architecture a
+-- Compiling entity shared1
+-- Compiling architecture a
+-- Compiling entity acc1
+-- Compiling architecture a
+-- Compiling entity acc2
+-- Compiling architecture a
+-- Compiling package qpk
+-- Compiling package body qpk
+-- Compiling entity queue1
+-- Compiling architecture a
+# Loading prot2
+# ** Note: 1602 1602 403
+#    Time: 0 ns  Iteration: 0  Process: /prot2/p1 File: <tests>/protected.vhd(34)
+# ** Note: 11603 1602 8
+#    Time: 0 ns  Iteration: 1  Process: /prot2/p2 File: <tests>/protected.vhd(40)
+# Loading shared1
+# ** Note: 2
+#    Time: 0 ns  Iteration: 0  Process: /shared1/line__49 File: <tests>/protected.vhd(50)
+# Loading acc1
+# ** Note: 6
+#    Time: 0 ns  Iteration: 0  Process: /acc1/line__59 File: <tests>/protected.vhd(60)
+# Loading acc2
+# ** Note: abc 3 bca
+#    Time: 0 ns  Iteration: 0  Process: /acc2/line__84 File: <tests>/protected.vhd(89)
+# ** Note: 42 12 44
+#    Time: 0 ns  Iteration: 0  Process: /acc2/line__84 File: <tests>/protected.vhd(92)
+# ** Note: bob7truetruetrue
+#    Time: 0 ns  Iteration: 0  Process: /acc2/line__84 File: <tests>/protected.vhd(95)
+# ** Note: 1011'1'
+#    Time: 0 ns  Iteration: 0  Process: /acc2/line__84 File: <tests>/protected.vhd(97)
+# ** Note: trueabc
+#    Time: 0 ns  Iteration: 0  Process: /acc2/line__84 File: <tests>/protected.vhd(98)
+# ** Note: zy
+#    Time: 0 ns  Iteration: 0  Process: /acc2/line__84 File: <tests>/protected.vhd(99)
+# ** Note: 5
+#    Time: 0 ns  Iteration: 0  Process: /acc2/line__84 File: <tests>/protected.vhd(100)
+# Loading queue1
+# ** Note: ??
+#    Time: 0 ns  Iteration: 0  Process: /queue1/line__147 File: <tests>/protected.vhd(148)
+# ** Note: shared 0 local 2
+#    Time: 22 ns  Iteration: 0  Process: /queue1/line__147 File: <tests>/protected.vhd(151)
+# ** Note: 011 0
+#    Time: 22 ns  Iteration: 0  Process: /queue1/line__147 File: <tests>/protected.vhd(152)

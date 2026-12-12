@@ -49,6 +49,10 @@ enum Ty {
     Line,
     /// A text file: a handle, 0 when closed.
     File,
+    /// An access type, by its declaration: the address of the object, 0 for `null`.
+    Acc(DeclId),
+    /// A protected type, by its declaration. Its objects are not values: see `Obj::Prot`.
+    Prot(DeclId),
 }
 
 #[derive(Debug, PartialEq)]
@@ -78,7 +82,7 @@ impl Ty {
     fn size(&self) -> u32 {
         match self {
             Ty::Enum(_) => 1,
-            Ty::Int(_) | Ty::Time | Ty::Real | Ty::Line | Ty::File => 8,
+            Ty::Int(_) | Ty::Time | Ty::Real | Ty::Line | Ty::File | Ty::Acc(_) | Ty::Prot(_) => 8,
             Ty::Arr(a) if a.dynamic != 0 => {
                 UNSIZED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // For whoever adds the missing support: where the size was asked for.
@@ -123,7 +127,7 @@ impl Ty {
             Ty::Enum(_) => buf[0] = 0,
             Ty::Int(left) => buf.copy_from_slice(&left.to_le_bytes()),
             Ty::Time => buf.copy_from_slice(&i64::MIN.to_le_bytes()),
-            Ty::Line | Ty::File => buf.fill(0),
+            Ty::Line | Ty::File | Ty::Acc(_) | Ty::Prot(_) => buf.fill(0),
             Ty::Real => buf.copy_from_slice(&f64::MIN.to_le_bytes()),
             Ty::Arr(a) => buf
                 .chunks_mut(a.elem.size().max(1) as usize)
@@ -186,6 +190,9 @@ enum Obj {
         off: u32,
         ty: Ty,
     },
+    /// An object of a protected type: the variables of its body, which the code of its
+    /// subprograms uses while it is compiled for a call on this object.
+    Prot(Members),
 }
 
 /// Where a name's value lives.
@@ -363,6 +370,8 @@ struct Fx<'c, 'a, 'b> {
     frames: Vec<Frame>,
     /// The call whose string result goes to the message buffer.
     text_call: Option<vfl_syntax::TextRange>,
+    /// In `new t(1 to n)`: the bounds may be computed by the code anywhere.
+    heap: bool,
 }
 
 fn tokens(n: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> + use<> {
@@ -393,6 +402,8 @@ fn after(n: &SyntaxNode, kind: K) -> Option<SyntaxNode> {
 }
 
 /// A history that the kernel keeps: net, offset, bytes, delay of 'delayed, 'transaction.
+/// The variables of an object of a protected type.
+type Members = Rc<Vec<(DeclId, Obj)>>;
 type TrackKey = (u32, u32, u32, Option<u64>, bool);
 
 /// For the functions that give the text of a value, how `rt_msg_vec` writes a vector.
@@ -457,9 +468,10 @@ fn needs_ctx(n: &SyntaxNode) -> bool {
         K::LITERAL => tokens(n).any(|t| {
             matches!(
                 t.kind(),
-                K::CHAR_LITERAL | K::STRING_LITERAL | K::BIT_STRING_LITERAL
+                K::CHAR_LITERAL | K::STRING_LITERAL | K::BIT_STRING_LITERAL | K::NULL_KW
             )
         }),
+        K::ALLOCATOR => true,
         _ => false,
     }
 }
@@ -523,7 +535,9 @@ impl<'a> Cx<'a> {
                 Some("std_ulogic") => Cls::Logic,
                 _ => Cls::Enum,
             },
-            Ty::Rec(_) | Ty::Line | Ty::File => Cls::Arr,
+            Ty::Rec(_) | Ty::Line | Ty::File | Ty::Prot(_) => Cls::Arr,
+            // An address: compared as a number.
+            Ty::Acc(_) => Cls::Int,
             Ty::Arr(a) => match self.std_name(a.base) {
                 Some("std_ulogic_vector" | "std_logic_vector") => Cls::LVec,
                 Some("unresolved_unsigned" | "unsigned") => Cls::Uns,
@@ -752,6 +766,7 @@ fn function_at<T>(
         frames: vec![],
         chain_id: None,
         text_call: None,
+        heap: false,
         temps: false,
         dead: false,
         apart: declared.is_some(),
@@ -1397,10 +1412,30 @@ impl<'a> Fx<'_, 'a, '_> {
                     .ok_or("internal: subtype without indication")?;
                 return fx.subtype(&ind);
             }
-            let def = node
-                .children()
-                .next()
-                .ok_or("internal: type without definition")?;
+            let Some(def) = node.children().next() else {
+                // `type t;`: the declaration that completes it comes later in the same part.
+                let name = idents(&node)
+                    .next()
+                    .map(|t| identifier_key(t.text()).to_string());
+                let full = node
+                    .parent()
+                    .into_iter()
+                    .flat_map(|p| p.children())
+                    .find(|c| {
+                        c.kind() == K::TYPE_DECL
+                            && c.children()
+                                .next()
+                                .is_some_and(|d| d.kind() != K::PROTECTED_TYPE_BODY)
+                            && idents(c)
+                                .next()
+                                .map(|t| identifier_key(t.text()).to_string())
+                                == name
+                    });
+                let id = full.as_ref().and_then(|f| idents(f).next());
+                let id = id.ok_or("this type is never completed")?;
+                let full = fx.decl_at(&id)?;
+                return fx.mark(full);
+            };
             match def.kind() {
                 K::ENUM_TYPE_DEF => Ok(Ty::Enum(d)),
                 K::PHYSICAL_TYPE_DEF => Ok(Ty::Time),
@@ -1452,6 +1487,8 @@ impl<'a> Fx<'_, 'a, '_> {
                     Ok(ty)
                 }
                 K::ACCESS_TYPE_DEF if fx.cx.std_name(d) == Some("line") => Ok(Ty::Line),
+                K::ACCESS_TYPE_DEF => Ok(Ty::Acc(d)),
+                K::PROTECTED_TYPE_DEF => Ok(Ty::Prot(d)),
                 // shortcut: every file is a text file; add binary files when a design reads or writes one.
                 K::FILE_TYPE_DEF => Ok(Ty::File),
                 K::RECORD_TYPE_DEF => {
@@ -1530,7 +1567,7 @@ impl<'a> Fx<'_, 'a, '_> {
         let a = &a;
         Ok(match self.krange(c) {
             Ok((left, down, len)) => a.with(left, down, len),
-            Err(e) if self.frames.is_empty() => return Err(e),
+            Err(e) if self.frames.is_empty() && !self.heap => return Err(e),
             // In a subprogram, bounds may depend on what the code computes.
             Err(_) => {
                 let (l, down, r) = self.range(c)?;
@@ -1554,7 +1591,10 @@ impl<'a> Fx<'_, 'a, '_> {
         let Some((d, decl)) = self.target(n) else {
             return Ok(None);
         };
-        if !matches!(decl.kind, DeclKind::Type | DeclKind::Subtype) {
+        if !matches!(
+            decl.kind,
+            DeclKind::Type | DeclKind::IncompleteType | DeclKind::Subtype
+        ) {
             return Ok(None);
         }
         if self.cx.std_name(d) == Some("integer") {
@@ -1580,15 +1620,22 @@ impl<'a> Fx<'_, 'a, '_> {
     fn prefix_ty(&mut self, n: &SyntaxNode) -> R<Ty> {
         match self.target(n) {
             Some((d, decl))
-                if matches!(decl.kind, DeclKind::Type | DeclKind::Subtype)
-                    && n.kind() != K::CALL_EXPR =>
+                if matches!(
+                    decl.kind,
+                    DeclKind::Type | DeclKind::IncompleteType | DeclKind::Subtype
+                ) && n.kind() != K::CALL_EXPR =>
             {
                 self.mark(d)
             }
             _ => {
                 // The type of an object is known whatever its value is.
                 let tainted = self.cx.probe.as_ref().map(|p| p.1);
-                let ty = self.place(n)?.ty;
+                let mut p = self.place(n)?;
+                // `p'length` is that of the array that `p` points to.
+                if matches!(p.ty, Ty::Acc(_)) {
+                    p = self.deref(n, p)?;
+                }
+                let ty = p.ty;
                 // Unless the code computes its bounds.
                 if let (Some(probe), Some(tainted), false) =
                     (&mut self.cx.probe, tainted, ty.dynamic())
@@ -1838,12 +1885,20 @@ impl<'a> Fx<'_, 'a, '_> {
                 let inner = n.children().next().ok_or("internal: empty parentheses")?;
                 self.place(&inner)
             }
+            K::SELECTED_NAME if has(n, K::ALL_KW) => {
+                let prefix = n.children().next().ok_or("internal: no prefix")?;
+                let p = self.place(&prefix)?;
+                self.deref(n, p)
+            }
             K::SELECTED_NAME if self.target(n).is_none() => {
                 // An element of a record.
                 let (Some(prefix), Some(field)) = (n.children().next(), last_ident(n)) else {
                     return self.err(n, "malformed name");
                 };
                 let mut p = self.place(&prefix)?;
+                if matches!(p.ty, Ty::Acc(_)) {
+                    p = self.deref(n, p)?;
+                }
                 let Ty::Rec(r) = &p.ty else {
                     return self.err(n, &format!("`{}` is not a record", prefix.text()));
                 };
@@ -1928,6 +1983,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         obj
                     }
                     None if self.cx.std_name(d) == Some("output") => Obj::Const(-1, Ty::File),
+                    None if decl.kind == DeclKind::Variable => self.package_variable(d, decl)?,
                     None if self.cx.texts.contains_key(&d) => {
                         let (ty, v) = self.text_value(n)?;
                         Obj::At(v, ty)
@@ -1947,6 +2003,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                 }
                 match obj {
+                    Obj::Prot(_) => self.err(n, "an object of a protected type is not a value"),
                     Obj::Const(k, ty) => Ok(Place {
                         konst: Some(k),
                         ..at(0, &ty)
@@ -1996,6 +2053,9 @@ impl<'a> Fx<'_, 'a, '_> {
                     });
                 }
                 let mut p = self.place(&head)?;
+                if matches!(p.ty, Ty::Acc(_)) {
+                    p = self.deref(n, p)?;
+                }
                 let indexes = args(n);
                 // One index for each dimension: `m(i, j)` is `m(i)(j)`.
                 for arg in &indexes {
@@ -2016,7 +2076,10 @@ impl<'a> Fx<'_, 'a, '_> {
                     // `v(7 downto 0)`, `v(w'range)`, or `v(index_t)` with the name of a subtype.
                     let subtype = matches!(arg.kind(), K::NAME | K::SELECTED_NAME)
                         && self.target(arg).is_some_and(|(_, decl)| {
-                            matches!(decl.kind, DeclKind::Type | DeclKind::Subtype)
+                            matches!(
+                                decl.kind,
+                                DeclKind::Type | DeclKind::IncompleteType | DeclKind::Subtype
+                            )
                         });
                     let is_range = arg.kind() == K::RANGE_EXPR
                         || subtype
@@ -2304,7 +2367,12 @@ impl<'a> Fx<'_, 'a, '_> {
                     return self.call_fn(n, &ids, Some(n));
                 }
                 match self.target(&head).filter(|_| named) {
-                    Some((d, decl)) if matches!(decl.kind, DeclKind::Type | DeclKind::Subtype) => {
+                    Some((d, decl))
+                        if matches!(
+                            decl.kind,
+                            DeclKind::Type | DeclKind::IncompleteType | DeclKind::Subtype
+                        ) =>
+                    {
                         let to = self.mark(d)?;
                         let [arg] = args(n).try_into().map_err(|_| {
                             self.loc_text(n) + ": a type conversion takes one value"
@@ -2338,8 +2406,114 @@ impl<'a> Fx<'_, 'a, '_> {
                 let ty = self.prefix_ty(&mark)?;
                 self.expr(&inner, Some(&ty))
             }
+            K::ALLOCATOR => self.allocator(n, want),
             _ => self.unsupported(n, "this expression"),
         }
+    }
+
+    /// The type that an access type points to.
+    fn designated(&mut self, access: DeclId) -> R<Ty> {
+        let decl = self.cx.decl(access)?;
+        let node = self.decl_node(decl, &[K::TYPE_DECL])?;
+        let ind = node
+            .descendants()
+            .find(|c| c.kind() == K::SUBTYPE_INDICATION);
+        let ind = ind.ok_or("internal: access type without a subtype")?;
+        self.in_file(decl.file, |fx| fx.subtype(&ind))
+    }
+
+    /// `new t`, `new t(1 to n)` or `new t'(value)`: memory that lasts until `deallocate`.
+    /// An array of a type without bounds is kept after its left bound and its length.
+    fn allocator(&mut self, n: &SyntaxNode, want: Option<&Ty>) -> R<(Ty, V)> {
+        let Some(Ty::Acc(access)) = want else {
+            return self.err(n, "`new` where no access type is expected");
+        };
+        let to = self.designated(*access)?;
+        let open = !to.constrained();
+        // The parser wraps both `new t(1 to n)` and `new t'(value)` in a subtype indication.
+        let ind = child(n, K::SUBTYPE_INDICATION).ok_or("internal: `new` without a type")?;
+        let (ty, value) = match child(&ind, K::QUALIFIED_EXPR) {
+            Some(q) => {
+                let (ty, v) = self.expr(&q, Some(&to))?;
+                (ty, Some(v))
+            }
+            None => {
+                self.heap = true;
+                let ty = self.subtype(&ind);
+                self.heap = false;
+                (ty?, None)
+            }
+        };
+        if !ty.constrained() {
+            return self.err(n, "`new` needs the bounds of the array");
+        }
+        let size = self.size_v(&ty);
+        let header = V::K(if open { 16 } else { 0 });
+        let total = self.ibin(Op::Add, size, header);
+        let block = self.call(rt::rt_new as *const () as usize, &[total]);
+        let data = self.ibin(Op::Add, block, header);
+        if let (true, Some(a)) = (open, ty.arr()) {
+            // shortcut: an array reached through an access type counts up from its left
+            // bound; keep the direction with the bounds when a design allocates `downto`.
+            if a.down {
+                return self.unsupported(n, "`new` of an array with a descending range");
+            }
+            let (left, _, len) = self.bounds(a);
+            self.store(block, 0, &Ty::Int(0), left);
+            self.store(block, 8, &Ty::Int(0), len);
+        }
+        match value {
+            Some(v) => self.store(data, 0, &ty, v),
+            // The default value of each element; an array sized by the code stays zeroed,
+            // which is the first literal of its elements.
+            None if !ty.dynamic() => {
+                let blank = self.cx.k.alloc(ty.size().max(1) as usize);
+                // SAFETY: `blank` was just allocated with this length.
+                ty.default_init(unsafe {
+                    std::slice::from_raw_parts_mut(blank, ty.size() as usize)
+                });
+                self.call(
+                    rt::rt_copy as *const () as usize,
+                    &[data, V::K(blank as i64), size],
+                );
+            }
+            None => {}
+        }
+        Ok((Ty::Acc(*access), block))
+    }
+
+    /// The object that the access value at `p` points to.
+    fn deref(&mut self, n: &SyntaxNode, p: Place) -> R<Place> {
+        let Ty::Acc(access) = p.ty else {
+            return self.err(n, "this is not of an access type");
+        };
+        let (_, pointer) = self.load(&p);
+        let block = self.call(
+            rt::rt_deref as *const () as usize,
+            &[pointer, V::K(self.loc)],
+        );
+        let to = self.designated(access)?;
+        let (addr, ty) = match to.arr().filter(|_| !to.constrained()) {
+            Some(a) => {
+                let left = self.load_at(block, &Ty::Int(0));
+                let at = self.ibin(Op::Add, block, V::K(8));
+                let len = self.load_at(at, &Ty::Int(0));
+                (
+                    self.ibin(Op::Add, block, V::K(16)),
+                    self.sized(a, left, false, len),
+                )
+            }
+            None => (block, to),
+        };
+        Ok(Place {
+            sig: None,
+            addr,
+            noff: V::K(0),
+            konst: None,
+            fixed: (0, ty.extent()),
+            frozen: false,
+            ty,
+        })
     }
 
     fn literal(&mut self, n: &SyntaxNode, want: Option<&Ty>) -> R<(Ty, V)> {
@@ -2355,6 +2529,11 @@ impl<'a> Fx<'_, 'a, '_> {
             ),
         };
         match t.kind() {
+            // No object: the address 0, of the access type that is expected.
+            K::NULL_KW => match want {
+                Some(ty @ (Ty::Acc(_) | Ty::Line)) => Ok((ty.clone(), V::K(0))),
+                _ => self.err(n, "`null` where no access type is expected"),
+            },
             K::DECIMAL_LITERAL if text.contains('.') => match text.parse::<f64>() {
                 Ok(x) => Ok((Ty::Real, V::K(x.to_bits() as i64))),
                 Err(_) => self.err(n, "malformed number"),
@@ -3127,10 +3306,51 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             return Ok((want.unwrap().clone(), out));
         }
-        let Some(a) = want
+        // `string'(1 => c)` or `t'(a, b)`: the bounds come from the aggregate itself.
+        let open;
+        let mut want = want;
+        if let Some(a) = want
             .and_then(|w| w.arr())
-            .filter(|a| a.len != UNCONSTRAINED)
-        else {
+            .filter(|a| a.len == UNCONSTRAINED)
+        {
+            let (mut low, mut high, mut count) = (i64::MAX, i64::MIN, 0);
+            for assoc in n.children().filter(|c| c.kind() == K::ELEMENT_ASSOCIATION) {
+                match child(&assoc, K::CHOICES) {
+                    None => count += 1,
+                    Some(c) if has(&c, K::OTHERS_KW) => {
+                        return self.err(n, "`others` in an aggregate of unknown bounds");
+                    }
+                    Some(c) => {
+                        for choice in c.children() {
+                            let (l, down, len) = match choice.kind() {
+                                K::RANGE_EXPR => self.krange(&choice)?,
+                                _ => (self.kint(&choice)?, false, 1),
+                            };
+                            let r = if down {
+                                l - len as i64 + 1
+                            } else {
+                                l + len as i64 - 1
+                            };
+                            (low, high) = (low.min(l.min(r)), high.max(l.max(r)));
+                        }
+                    }
+                }
+            }
+            // shortcut: positional elements start at 1 for strings and 0 for the rest, as in
+            // concatenation; named ones count up from the lowest choice.
+            let (left, len) = match count {
+                0 => (low, high - low + 1),
+                _ => ((a.base == self.cx.string) as i64, count),
+            };
+            open = Ty::Arr(Rc::new(Arr {
+                left,
+                down: false,
+                len: len as u32,
+                ..a.clone()
+            }));
+            want = Some(&open);
+        }
+        let Some(a) = want.and_then(|w| w.arr()) else {
             return self.unsupported(
                 n,
                 "an aggregate where the array bounds are not known from the context",
@@ -3720,6 +3940,151 @@ impl<'a> Fx<'_, 'a, '_> {
 
     /// A function call: the user's function that accepts the arguments, else one of `std` or `ieee`.
     fn call_fn(&mut self, n: &SyntaxNode, ids: &[DeclId], call: Option<&SyntaxNode>) -> R<(Ty, V)> {
+        let head = call.and_then(|c| c.children().next()).unwrap_or(n.clone());
+        self.on_object(&head, |fx| fx.call_function(n, ids, call))
+    }
+
+    /// The variable of a package, made when it is first used: a shared variable.
+    fn package_variable(&mut self, d: DeclId, decl: &Decl) -> R<Obj> {
+        let node = self.decl_node(decl, &[K::VARIABLE_DECL])?;
+        let obj = self.in_file(decl.file, |fx| {
+            let ind = child(&node, K::SUBTYPE_INDICATION)
+                .ok_or("internal: variable without a subtype")?;
+            let ty = fx.subtype(&ind)?;
+            if let Ty::Prot(t) = ty {
+                return fx.new_protected(t);
+            }
+            let size = ty.size() as usize;
+            let at = fx.cx.k.alloc(size.max(8));
+            // SAFETY: `at` was just allocated with at least `size` bytes.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(at, size) };
+            ty.default_init(bytes);
+            match after(&node, K::COLON_EQ).map(|init| fx.eager(Some(&ty), &init)) {
+                // SAFETY: a scalar is 1 or 8 bytes of the 8 at least that were allocated.
+                Some(Ok(Obj::Const(k, _))) => unsafe { *(at as *mut i64) = k },
+                // SAFETY: both are `size` bytes long.
+                Some(Ok(Obj::Mem(from, _))) => unsafe {
+                    std::ptr::copy_nonoverlapping(from as *const u8, at, size)
+                },
+                Some(Err(e)) => return Err(e),
+                _ => {}
+            }
+            Ok(Obj::Mem(at as usize, ty))
+        })?;
+        self.cx.globals.insert(d, obj.clone());
+        self.cx.vars.insert(d);
+        Ok(obj)
+    }
+
+    /// The body of a protected type, from its declaration `type t is protected`: in the
+    /// same declarative part, or in the body of the package.
+    fn protected_body(
+        &self,
+        type_decl: &SyntaxNode,
+        file: FileId,
+        within: DeclId,
+    ) -> R<(FileId, SyntaxNode)> {
+        let name = idents(type_decl)
+            .next()
+            .map(|t| identifier_key(t.text()).to_string());
+        let body_in = |region: &SyntaxNode| {
+            region.children().find_map(|c| {
+                let def = c.children().next().filter(|_| c.kind() == K::TYPE_DECL)?;
+                let same = idents(&c)
+                    .next()
+                    .map(|t| identifier_key(t.text()).to_string())
+                    == name;
+                (def.kind() == K::PROTECTED_TYPE_BODY && same).then_some(def)
+            })
+        };
+        let here = type_decl.parent().as_ref().and_then(body_in);
+        let found = here.map(|b| (file, b)).or_else(|| {
+            let (file, body) = self.package_body(within)?;
+            Some((file, body_in(&body)?))
+        });
+        found.ok_or_else(|| "this protected type has no body".to_string())
+    }
+
+    /// An object of the protected type `t`: the variables of its body, made now.
+    // shortcut: one object for each declaration, also for a variable of a subprogram, which
+    // should get a new one at each call; make it when the code runs if a design needs that.
+    fn new_protected(&mut self, t: DeclId) -> R<Obj> {
+        let decl = self.cx.decl(t)?;
+        let node = self.decl_node(decl, &[K::TYPE_DECL])?;
+        let (file, body) = self.protected_body(&node, decl.file, t)?;
+        let saved = self.cx.file;
+        let vars = scratch(self.cx, |fx| {
+            fx.cx.file = file;
+            let mut vars = vec![];
+            let objects = [K::VARIABLE_DECL, K::CONSTANT_DECL, K::FILE_DECL];
+            for decl in body.children().filter(|c| objects.contains(&c.kind())) {
+                fx.decl(&decl)?;
+                for id in child(&decl, K::IDENT_LIST).iter().flat_map(idents) {
+                    let d = fx.decl_at(&id)?;
+                    vars.extend(fx.cx.scope.get(&d).map(|obj| (d, obj.clone())));
+                }
+            }
+            Ok((vars, true))
+        });
+        self.cx.file = saved;
+        Ok(Obj::Prot(Rc::new(vars?)))
+    }
+
+    /// The protected object that a name denotes, if it is one.
+    fn protected(&mut self, n: &SyntaxNode) -> R<Option<Members>> {
+        if !matches!(n.kind(), K::NAME | K::SELECTED_NAME) {
+            return Ok(None);
+        }
+        let Some((d, decl)) = self.target(n) else {
+            return Ok(None);
+        };
+        let known = self.cx.scope.get(&d).or(self.cx.globals.get(&d)).cloned();
+        let obj = match known {
+            Some(obj) => obj,
+            None if decl.kind == DeclKind::Variable => self.package_variable(d, decl)?,
+            None => return Ok(None),
+        };
+        Ok(match obj {
+            Obj::Prot(vars) => Some(vars),
+            _ => None,
+        })
+    }
+
+    /// Runs `f`, which compiles a call of `head`; if that is `object.method`, with the
+    /// variables of that protected object as those that the body of its type names.
+    fn on_object<T>(&mut self, head: &SyntaxNode, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let prefix = head
+            .children()
+            .next()
+            .filter(|_| head.kind() == K::SELECTED_NAME);
+        let vars = match prefix {
+            Some(prefix) => self.protected(&prefix)?,
+            None => None,
+        };
+        let Some(vars) = vars else {
+            return f(self);
+        };
+        let mut saved = vec![];
+        for (d, obj) in vars.iter() {
+            saved.push((*d, self.cx.scope.insert(*d, obj.clone())));
+            self.cx.vars.insert(*d);
+        }
+        let result = f(self);
+        for (d, old) in saved {
+            match old {
+                Some(old) => self.cx.scope.insert(d, old),
+                None => self.cx.scope.remove(&d),
+            };
+        }
+        result
+    }
+
+    fn call_function(
+        &mut self,
+        n: &SyntaxNode,
+        ids: &[DeclId],
+        call: Option<&SyntaxNode>,
+    ) -> R<(Ty, V)> {
         let is_fn = |d: &&DeclId| {
             self.cx
                 .an
@@ -3761,6 +4126,16 @@ impl<'a> Fx<'_, 'a, '_> {
         };
         if let Some(body) = node.parent().as_ref().and_then(matching) {
             return Ok((decl.file, body));
+        }
+        // A subprogram of a protected type: its body is in the body of the type.
+        if let Some(def) = node.parent().filter(|p| p.kind() == K::PROTECTED_TYPE_DEF) {
+            let type_decl = def
+                .parent()
+                .ok_or("internal: type definition without a declaration")?;
+            let (file, body) = self.protected_body(&type_decl, decl.file, d)?;
+            return matching(&body)
+                .map(|b| (file, b))
+                .ok_or_else(|| format!("no body found for the subprogram `{}`", decl.name));
         }
         let found = (self.package_body(d)).and_then(|(file, body)| Some((file, matching(&body)?)));
         found.ok_or_else(|| format!("no body found for the subprogram `{}`", decl.name))
@@ -3945,6 +4320,11 @@ impl<'a> Fx<'_, 'a, '_> {
                     let init = after(decl, K::COLON_EQ).ok_or("internal: no default")?;
                     self.in_file(file, |fx| fx.constant_inline(Some(fty), &init))?
                 }
+                // A protected object is passed as itself.
+                Some(a) if matches!(fty, Ty::Prot(_)) => match self.protected(&a)? {
+                    Some(vars) => Obj::Prot(vars),
+                    None => return self.err(&a, "expected an object of a protected type"),
+                },
                 Some(a) if has(decl, K::SIGNAL_KW) => {
                     let p = self.place(&a)?;
                     let (Some(net), V::K(off)) = (p.sig, p.noff) else {
@@ -4043,6 +4423,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 Obj::Mem(_, ty) | Obj::At(_, ty) | Obj::Sig { ty, .. } => {
                     (Some(ty.clone()).filter(|t| !t.dynamic()), None)
                 }
+                Obj::Prot(_) => (None, None),
             })
             .collect();
         let mut inside = self
@@ -4529,11 +4910,10 @@ impl<'a> Fx<'_, 'a, '_> {
             // shortcut: the text of a line only where a message is built, as its length is not
             // known to the compiler; needs strings of dynamic length to be an expression.
             let l = self.place(&n.children().next().ok_or("internal: no prefix")?)?;
-            if l.ty != Ty::Line {
-                return self.unsupported(n, "`.all` of something that is not a line");
+            if l.ty == Ty::Line {
+                self.call(rt::rt_msg_line as *const () as usize, &[l.addr]);
+                return Ok(());
             }
-            self.call(rt::rt_msg_line as *const () as usize, &[l.addr]);
-            return Ok(());
         }
         if n.kind() == K::QUALIFIED_EXPR && n.children().count() == 2 {
             return self.msg(&n.children().last().unwrap());
@@ -4819,6 +5199,12 @@ impl<'a> Fx<'_, 'a, '_> {
             "deallocate" => {
                 argc(self, 1..=1)?;
                 let l = self.place(&args[0])?;
+                if matches!(l.ty, Ty::Acc(_)) {
+                    let (_, block) = self.load(&l);
+                    self.call(rt::rt_free as *const () as usize, &[block]);
+                    self.store(l.addr, 0, &l.ty, V::K(0));
+                    return Ok(true);
+                }
                 self.call(rt::rt_line_clear as *const () as usize, &[l.addr]);
             }
             // Files are written without a buffer.
@@ -4981,6 +5367,10 @@ impl<'a> Fx<'_, 'a, '_> {
             let is_fixed = fixed.is_some();
             let obj = match (kind, &init) {
                 _ if is_fixed => fixed.unwrap(),
+                (K::VARIABLE_DECL, _) if matches!(ty, Ty::Prot(_)) => {
+                    let Ty::Prot(t) = ty else { unreachable!() };
+                    self.new_protected(t)?
+                }
                 (K::CONSTANT_DECL, Some(init)) => self.constant(Some(&ty), init)?,
                 // A deferred constant: its value is found in the package body when it is used.
                 (K::CONSTANT_DECL, None) => return Ok(()),
@@ -5151,6 +5541,7 @@ impl<'a> Fx<'_, 'a, '_> {
     ) -> R<Obj> {
         let aty = match &actual {
             Obj::Const(_, t) | Obj::Mem(_, t) | Obj::At(_, t) | Obj::Sig { ty: t, .. } => t,
+            Obj::Prot(_) => return Ok(actual),
         };
         let same_shape = ty.composite() == aty.composite();
         if !same_shape || ty.constrained() && ty.size() != aty.size() {
@@ -5176,6 +5567,7 @@ impl<'a> Fx<'_, 'a, '_> {
             Obj::Mem(a, _) => Obj::Mem(a, ty),
             Obj::At(a, _) => Obj::At(a, ty),
             Obj::Sig { net, off, .. } => Obj::Sig { net, off, ty },
+            prot @ Obj::Prot(_) => prot,
         })
     }
 
@@ -6140,10 +6532,12 @@ impl<'a> Fx<'_, 'a, '_> {
                     .map(|t| self.targets(&t))
                     .unwrap_or_default();
                 if ids.first().is_some_and(|d| self.cx.std_name(*d).is_none()) {
-                    let Some(candidate) = self.overload(n, &ids, &elements(&callee))? else {
-                        return self.err(n, "no procedure accepts these arguments");
-                    };
-                    return self.expand(n, candidate).map(|_| ());
+                    return self.on_object(&head, |fx| {
+                        let Some(candidate) = fx.overload(n, &ids, &elements(&callee))? else {
+                            return fx.err(n, "no procedure accepts these arguments");
+                        };
+                        fx.expand(n, candidate).map(|_| ())
+                    });
                 }
                 let name = last_ident(&head)
                     .map(|t| identifier_key(t.text()))

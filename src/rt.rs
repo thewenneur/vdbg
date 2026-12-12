@@ -1855,6 +1855,41 @@ pub extern "C" fn rt_msg_enum(v: i64, table: i64) -> i64 {
     0
 }
 
+/// `new`: `size` zeroed bytes that last until `rt_free`, with their size kept in front.
+pub extern "C" fn rt_new(size: i64) -> i64 {
+    let words = (size.max(0) as usize).div_ceil(8) + 1;
+    let block = Box::leak(vec![0i64; words].into_boxed_slice());
+    block[0] = words as i64;
+    // SAFETY: the block has at least two words.
+    unsafe { block.as_mut_ptr().add(1) as i64 }
+}
+
+/// `deallocate`: gives back what `rt_new` returned; nothing for `null`.
+pub extern "C" fn rt_free(block: i64) -> i64 {
+    if block != 0 {
+        // SAFETY: `block` came from `rt_new`, which left the length of the boxed slice
+        // in the word before it, and compiled code clears the only variable it frees it by.
+        unsafe {
+            let start = (block as *mut i64).sub(1);
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                start,
+                *start as usize,
+            )));
+        }
+    }
+    0
+}
+
+/// The address an access value holds, checked: `null` points to nothing.
+pub extern "C" fn rt_deref(block: i64, loc: i64) -> i64 {
+    if block == 0 {
+        let k = k();
+        let loc = k.locs[loc as usize].clone();
+        k.fatal(&format!("a null access value is dereferenced at {loc}"));
+    }
+    block
+}
+
 /// `T'value(text)`: an integer (`kind` -1), the bits of a real (-2), a time (-3), or the
 /// position of a literal of the enumeration `kind`.
 pub extern "C" fn rt_value(p: i64, len: i64, kind: i64, loc: i64) -> i64 {

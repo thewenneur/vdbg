@@ -1,0 +1,28 @@
+# vsim -c -do do <tests>/math_complex.do <tests>
+-- Compiling entity mc1
+-- Compiling architecture a
+# Loading mc1
+# ** Note: 50000 -11071 7168
+#    Time: 0 ns  Iteration: 0  Process: /mc1/line__11 File: <tests>/math_complex.vhd(15)
+# ** Note: (40000 20000)(20000 60000)(110000 -20000)(-10000 20000)(-30000 -40000)(30000 -40000)
+#    Time: 0 ns  Iteration: 0  Process: /mc1/line__11 File: <tests>/math_complex.vhd(16)
+# ** Note: (50000 40000)(-10000 -40000)(15000 20000)(2000 4000)(2500 -5000)
+#    Time: 0 ns  Iteration: 0  Process: /mc1/line__11 File: <tests>/math_complex.vhd(17)
+# ** Note: <50000 9273><22361 -11071>(30000 40000)50000-11071
+#    Time: 0 ns  Iteration: 0  Process: /mc1/line__11 File: <tests>/math_complex.vhd(19)
+# ** Note: <111803 -1799><22361 20344><44721 4636><63246 12490><50000 -22143><50000 -9273>
+#    Time: 0 ns  Iteration: 0  Process: /mc1/line__11 File: <tests>/math_complex.vhd(20)
+# ** Note: (20000 10000)(-11312 -24717)(16094 9273)(23219 13378)(6990 4027)(14650 8441)
+#    Time: 0 ns  Iteration: 0  Process: /mc1/line__11 File: <tests>/math_complex.vhd(21)
+# ** Note: (31658 -19596)(20327 30519)(-4891 -14031)(-6421 -10686)
+#    Time: 0 ns  Iteration: 0  Process: /mc1/line__11 File: <tests>/math_complex.vhd(22)
+# ** Note: <22361 4636><27183 -20000><18575 5227><37232 -5543><36669 9832>
+#    Time: 0 ns  Iteration: 0  Process: /mc1/line__11 File: <tests>/math_complex.vhd(23)
+# ** Note: (-10000 0)
+#    Time: 0 ns  Iteration: 0  Process: /mc1/line__11 File: <tests>/math_complex.vhd(24)
+# ** Note: falsetruetruetrue
+#    Time: 0 ns  Iteration: 0  Process: /mc1/line__11 File: <tests>/math_complex.vhd(25)
+# ** Note: (30000 50000)
+#    Time: 0 ns  Iteration: 0  Process: /mc1/line__11 File: <tests>/math_complex.vhd(26)
+# ** Note: (15000 30000)
+#    Time: 35 ns  Iteration: 0  Process: /mc1/line__11 File: <tests>/math_complex.vhd(27)

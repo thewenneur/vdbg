@@ -411,7 +411,9 @@ fn idents(n: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> + use<> {
 
 /// The identifier a simple or selected name ends with.
 fn last_ident(n: &SyntaxNode) -> Option<SyntaxToken> {
-    idents(n).last()
+    // An operator called by its name, `"+"(a, b)`, ends with a string.
+    let named = |t: &SyntaxToken| matches!(t.kind(), K::IDENT | K::EXT_IDENT | K::STRING_LITERAL);
+    tokens(n).filter(named).last()
 }
 
 fn label(n: &SyntaxNode) -> Option<String> {
@@ -1431,19 +1433,23 @@ impl<'a> Fx<'_, 'a, '_> {
                         .children()
                         .take_while(|c| c.kind() != K::SUBTYPE_INDICATION)
                         .collect();
-                    let (left, down, len) = match indexes.as_slice() {
-                        [i] if i.kind() == K::INDEX_SUBTYPE_DEF => (0, false, UNCONSTRAINED),
-                        [range] => fx.krange(range)?,
-                        _ => return fx.unsupported(&def, "an array with several dimensions"),
-                    };
-                    Ok(Ty::Arr(Rc::new(Arr {
-                        base: d,
-                        elem,
-                        left,
-                        down,
-                        len,
-                        dynamic: 0,
-                    })))
+                    // Several dimensions are an array of arrays: the last index is the innermost.
+                    let mut ty = elem;
+                    for index in indexes.iter().rev() {
+                        let (left, down, len) = match index.kind() {
+                            K::INDEX_SUBTYPE_DEF => (0, false, UNCONSTRAINED),
+                            _ => fx.krange(index)?,
+                        };
+                        ty = Ty::Arr(Rc::new(Arr {
+                            base: d,
+                            elem: ty,
+                            left,
+                            down,
+                            len,
+                            dynamic: 0,
+                        }));
+                    }
+                    Ok(ty)
                 }
                 K::ACCESS_TYPE_DEF if fx.cx.std_name(d) == Some("line") => Ok(Ty::Line),
                 // shortcut: every file is a text file; add binary files when a design reads or writes one.
@@ -1481,7 +1487,8 @@ impl<'a> Fx<'_, 'a, '_> {
         // length: the constraints from the outside in.
         let (mut mark, mut constraints) = (inner.clone(), vec![]);
         while mark.kind() == K::CALL_EXPR {
-            constraints.insert(0, args(&mark).into_iter().next());
+            // `t(0 to 1, 0 to 2)`: one range for each dimension.
+            constraints.splice(0..0, args(&mark).into_iter().map(Some));
             mark = mark.children().next().unwrap_or(mark.clone());
         }
         let Some((d, _)) = self.target(&mark) else {
@@ -1593,6 +1600,25 @@ impl<'a> Fx<'_, 'a, '_> {
         }
     }
 
+    /// The type of the prefix of an attribute, or with `m'length(2)` the type of the
+    /// elements along that dimension.
+    fn dim_ty(&mut self, attribute: &SyntaxNode, args: &[SyntaxNode]) -> R<Ty> {
+        let prefix = attribute
+            .children()
+            .next()
+            .ok_or("internal: attribute without prefix")?;
+        let mut ty = self.prefix_ty(&prefix)?;
+        if let [dim] = args {
+            for _ in 1..self.kint(dim)? {
+                ty = match ty.arr() {
+                    Some(a) => a.elem.clone(),
+                    None => return self.err(attribute, "no such dimension"),
+                };
+            }
+        }
+        Ok(ty)
+    }
+
     /// A range: left bound, whether it descends, right bound.
     fn range(&mut self, n: &SyntaxNode) -> R<(V, bool, V)> {
         match n.kind() {
@@ -1606,6 +1632,25 @@ impl<'a> Fx<'_, 'a, '_> {
                     has(n, K::DOWNTO_KW),
                     self.expr(&r, None)?.1,
                 ))
+            }
+            // `m'range(2)`: the range of a dimension.
+            K::CALL_EXPR
+                if n.children()
+                    .next()
+                    .is_some_and(|h| h.kind() == K::ATTRIBUTE_NAME) =>
+            {
+                let head = n.children().next().unwrap();
+                let ty = self.dim_ty(&head, &args(n))?;
+                let Some(a) = ty.arr() else {
+                    return self.err(n, "'range of something that is not an array");
+                };
+                let down = a.down;
+                let (left, right, _) = self.bounds(a);
+                match attr_name(&head).as_str() {
+                    "range" => Ok((left, down, right)),
+                    "reverse_range" => Ok((right, !down, left)),
+                    _ => self.err(n, "expected a range"),
+                }
             }
             K::ATTRIBUTE_NAME => {
                 let attr = attr_name(n);
@@ -1945,123 +1990,125 @@ impl<'a> Fx<'_, 'a, '_> {
                         noff: V::K(0),
                         konst: None,
                         fixed: (0, ty.extent()),
-                        frozen: true,
+                        // Not frozen: the code computes the result when it runs.
+                        frozen: false,
                         ty,
                     });
                 }
                 let mut p = self.place(&head)?;
                 let indexes = args(n);
-                let [arg] = indexes.as_slice() else {
-                    return self.unsupported(n, "indexing with several indexes");
-                };
-                let whole = p.ty.clone();
-                let Some(a) = whole.arr().filter(|_| p.konst.is_none()) else {
-                    return self.err(n, &format!("`{}` is not an array", head.text()));
-                };
-                let (left, down, len, esize) = (a.left, a.down, a.len as i64, a.elem.size() as i64);
-                let fixed = a.dynamic == 0;
-                // A slice that moves with a value the code computes; a static one keeps its exact bounds below.
-                let slide = sliding(arg).or_else(|| self.slide(arg)).filter(|_| fixed);
-                let moving = match slide.zip(arg.children().next()) {
-                    Some((diff, first)) => Some((diff, self.expr(&first, None)?.1))
-                        .filter(|(_, l)| matches!(l, V::S(_))),
-                    None => None,
-                };
-                // `v(7 downto 0)`, `v(w'range)`, or `v(index_t)` with the name of a subtype.
-                let subtype = matches!(arg.kind(), K::NAME | K::SELECTED_NAME)
-                    && self.target(arg).is_some_and(|(_, decl)| {
-                        matches!(decl.kind, DeclKind::Type | DeclKind::Subtype)
-                    });
-                let is_range = arg.kind() == K::RANGE_EXPR
-                    || subtype
-                    || arg.kind() == K::ATTRIBUTE_NAME && self.range(arg).is_ok();
-                // The bounds of a slice known now, if they are.
-                let known = match (is_range && fixed && moving.is_none()).then(|| self.krange(arg))
-                {
-                    Some(Ok(range)) => Some(range),
-                    _ => None,
-                };
-                let (off, ty) = if let Some((diff, l)) = moving {
-                    // `x(i+7 downto i)`: the position is computed by the code, the length is static.
-                    let sdown = has(arg, K::DOWNTO_KW);
-                    let slen = if sdown { diff } else { -diff } + 1;
-                    if sdown != down || slen < 1 || slen > len {
-                        return self.err(n, "slice out of the array's range");
-                    }
-                    let pos = if down {
-                        self.ibin(Op::Sub, V::K(left), l)
-                    } else {
-                        self.ibin(Op::Sub, l, V::K(left))
+                // One index for each dimension: `m(i, j)` is `m(i)(j)`.
+                for arg in &indexes {
+                    let whole = p.ty.clone();
+                    let Some(a) = whole.arr().filter(|_| p.konst.is_none()) else {
+                        return self.err(n, &format!("`{}` is not an array", head.text()));
                     };
-                    let pos = self.call(
-                        rt::rt_index as *const () as usize,
-                        &[pos, V::K(len - slen + 1), V::K(self.loc)],
-                    );
-                    // shortcut: the slice's own bounds are renumbered from 0; carry bounds computed by the
-                    // code in the type when 'left or 'range of such a slice is needed.
-                    (
-                        self.ibin(Op::Mul, pos, V::K(esize)),
-                        a.with(if down { slen - 1 } else { 0 }, down, slen as u32),
-                    )
-                } else if let Some((l, sdown, slen)) = known {
-                    let pos = if down { left - l } else { l - left };
-                    if slen > 0 && (sdown != down || pos < 0 || pos + slen as i64 > len) {
-                        return self.err(n, "slice out of the array's range");
-                    }
-                    (V::K(pos * esize), a.with(l, down, slen))
-                } else if is_range {
-                    // The code computes the bounds, of the slice or of the array.
-                    let (l, sdown, r) = self.range(arg)?;
-                    if sdown != down {
-                        return self.err(n, "slice in the other direction than the array");
-                    }
-                    let (left, _, len) = self.bounds(a);
-                    let slen = match down {
-                        true => self.ibin(Op::Sub, l, r),
-                        false => self.ibin(Op::Sub, r, l),
+                    let (left, down, len, esize) =
+                        (a.left, a.down, a.len as i64, a.elem.size() as i64);
+                    let fixed = a.dynamic == 0;
+                    // A slice that moves with a value the code computes; a static one keeps its exact bounds below.
+                    let slide = sliding(arg).or_else(|| self.slide(arg)).filter(|_| fixed);
+                    let moving = match slide.zip(arg.children().next()) {
+                        Some((diff, first)) => Some((diff, self.expr(&first, None)?.1))
+                            .filter(|(_, l)| matches!(l, V::S(_))),
+                        None => None,
                     };
-                    let slen = self.ibin(Op::Add, slen, V::K(1));
-                    let pos = match down {
-                        true => self.ibin(Op::Sub, left, l),
-                        false => self.ibin(Op::Sub, l, left),
-                    };
-                    // Checks the slice, and gives its length: 0 for a null range.
-                    let slen = self.call(
-                        rt::rt_slice as *const () as usize,
-                        &[pos, slen, len, V::K(self.loc)],
-                    );
-                    (
-                        self.ibin(Op::Mul, pos, V::K(esize)),
-                        self.sized(a, l, down, slen),
-                    )
-                } else {
-                    let elem = a.elem.clone();
-                    let (_, i) = self.expr(arg, None)?;
-                    let (left, _, len) = self.bounds(a);
-                    let pos = if down {
-                        self.ibin(Op::Sub, left, i)
-                    } else {
-                        self.ibin(Op::Sub, i, left)
-                    };
-                    let pos = match (pos, len) {
-                        (V::K(k), V::K(len)) if k < 0 || k >= len => {
-                            return self.err(n, "index out of the array's range");
+                    // `v(7 downto 0)`, `v(w'range)`, or `v(index_t)` with the name of a subtype.
+                    let subtype = matches!(arg.kind(), K::NAME | K::SELECTED_NAME)
+                        && self.target(arg).is_some_and(|(_, decl)| {
+                            matches!(decl.kind, DeclKind::Type | DeclKind::Subtype)
+                        });
+                    let is_range = arg.kind() == K::RANGE_EXPR
+                        || subtype
+                        || arg.kind() == K::ATTRIBUTE_NAME && self.range(arg).is_ok();
+                    // The bounds of a slice known now, if they are.
+                    let known =
+                        match (is_range && fixed && moving.is_none()).then(|| self.krange(arg)) {
+                            Some(Ok(range)) => Some(range),
+                            _ => None,
+                        };
+                    let (off, ty) = if let Some((diff, l)) = moving {
+                        // `x(i+7 downto i)`: the position is computed by the code, the length is static.
+                        let sdown = has(arg, K::DOWNTO_KW);
+                        let slen = if sdown { diff } else { -diff } + 1;
+                        if sdown != down || slen < 1 || slen > len {
+                            return self.err(n, "slice out of the array's range");
                         }
-                        (V::K(_), V::K(_)) => pos,
-                        _ => self.call(
+                        let pos = if down {
+                            self.ibin(Op::Sub, V::K(left), l)
+                        } else {
+                            self.ibin(Op::Sub, l, V::K(left))
+                        };
+                        let pos = self.call(
                             rt::rt_index as *const () as usize,
-                            &[pos, len, V::K(self.loc)],
-                        ),
+                            &[pos, V::K(len - slen + 1), V::K(self.loc)],
+                        );
+                        // shortcut: the slice's own bounds are renumbered from 0; carry bounds computed by the
+                        // code in the type when 'left or 'range of such a slice is needed.
+                        (
+                            self.ibin(Op::Mul, pos, V::K(esize)),
+                            a.with(if down { slen - 1 } else { 0 }, down, slen as u32),
+                        )
+                    } else if let Some((l, sdown, slen)) = known {
+                        let pos = if down { left - l } else { l - left };
+                        if slen > 0 && (sdown != down || pos < 0 || pos + slen as i64 > len) {
+                            return self.err(n, "slice out of the array's range");
+                        }
+                        (V::K(pos * esize), a.with(l, down, slen))
+                    } else if is_range {
+                        // The code computes the bounds, of the slice or of the array.
+                        let (l, sdown, r) = self.range(arg)?;
+                        if sdown != down {
+                            return self.err(n, "slice in the other direction than the array");
+                        }
+                        let (left, _, len) = self.bounds(a);
+                        let slen = match down {
+                            true => self.ibin(Op::Sub, l, r),
+                            false => self.ibin(Op::Sub, r, l),
+                        };
+                        let slen = self.ibin(Op::Add, slen, V::K(1));
+                        let pos = match down {
+                            true => self.ibin(Op::Sub, left, l),
+                            false => self.ibin(Op::Sub, l, left),
+                        };
+                        // Checks the slice, and gives its length: 0 for a null range.
+                        let slen = self.call(
+                            rt::rt_slice as *const () as usize,
+                            &[pos, slen, len, V::K(self.loc)],
+                        );
+                        (
+                            self.ibin(Op::Mul, pos, V::K(esize)),
+                            self.sized(a, l, down, slen),
+                        )
+                    } else {
+                        let elem = a.elem.clone();
+                        let (_, i) = self.expr(arg, None)?;
+                        let (left, _, len) = self.bounds(a);
+                        let pos = if down {
+                            self.ibin(Op::Sub, left, i)
+                        } else {
+                            self.ibin(Op::Sub, i, left)
+                        };
+                        let pos = match (pos, len) {
+                            (V::K(k), V::K(len)) if k < 0 || k >= len => {
+                                return self.err(n, "index out of the array's range");
+                            }
+                            (V::K(_), V::K(_)) => pos,
+                            _ => self.call(
+                                rt::rt_index as *const () as usize,
+                                &[pos, len, V::K(self.loc)],
+                            ),
+                        };
+                        (self.ibin(Op::Mul, pos, V::K(esize)), elem)
                     };
-                    (self.ibin(Op::Mul, pos, V::K(esize)), elem)
-                };
-                p.addr = self.ibin(Op::Add, p.addr, off);
-                p.noff = self.ibin(Op::Add, p.noff, off);
-                p.ty = ty;
-                // A part whose size the code computes: the whole prefix stands for it.
-                let sized = p.ty.arr().is_none_or(|a| a.dynamic == 0);
-                if let (V::K(o), true) = (p.noff, sized) {
-                    p.fixed = (o as u32, p.ty.size());
+                    p.addr = self.ibin(Op::Add, p.addr, off);
+                    p.noff = self.ibin(Op::Add, p.noff, off);
+                    p.ty = ty;
+                    // A part whose size the code computes: the whole prefix stands for it.
+                    let sized = p.ty.arr().is_none_or(|a| a.dynamic == 0);
+                    if let (V::K(o), true) = (p.noff, sized) {
+                        p.fixed = (o as u32, p.ty.size());
+                    }
                 }
                 Ok(p)
             }
@@ -2410,6 +2457,9 @@ impl<'a> Fx<'_, 'a, '_> {
         let (Some(op), Some(operand)) = (tokens(n).next(), n.children().next()) else {
             return self.err(n, "malformed expression");
         };
+        if let Some(result) = self.operator(n, &op, std::slice::from_ref(&operand))? {
+            return Ok(result);
+        }
         let (ty, v) = self.expr(&operand, want)?;
         let cls = self.cx.cls(&ty);
         let size = self.size_v(&ty);
@@ -2510,12 +2560,36 @@ impl<'a> Fx<'_, 'a, '_> {
         }
     }
 
+    /// An operator that the design declares, `function "+" (a, b : t) return t`, if the
+    /// operator `op` names one that accepts these operands.
+    fn operator(
+        &mut self,
+        n: &SyntaxNode,
+        op: &SyntaxToken,
+        operands: &[SyntaxNode],
+    ) -> R<Option<(Ty, V)>> {
+        let user: Vec<DeclId> = (self.targets(op).into_iter())
+            .filter(|d| self.cx.std_name(*d).is_none())
+            .filter(|d| (self.cx.an.decl(*d)).is_some_and(|x| x.kind == DeclKind::Function))
+            .collect();
+        if user.is_empty() {
+            return Ok(None);
+        }
+        match self.overload_of(n, &user, operands, true) {
+            Ok(Some(candidate)) => self.expand(n, candidate),
+            _ => Ok(None),
+        }
+    }
+
     fn binary(&mut self, n: &SyntaxNode, want: Option<&Ty>) -> R<(Ty, V)> {
         let mut operands = n.children();
         let (Some(ln), Some(rn), Some(op)) = (operands.next(), operands.next(), tokens(n).next())
         else {
             return self.err(n, "malformed expression");
         };
+        if let Some(result) = self.operator(n, &op, &[ln.clone(), rn.clone()])? {
+            return Ok(result);
+        }
         let opk = op.kind();
         let relational = matches!(opk, K::EQ | K::NEQ | K::LT | K::LTE | K::GT | K::GTE);
         let hint = if relational { None } else { want };
@@ -3142,7 +3216,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 Ok((self.bool_ty(), v))
             }
             "length" | "left" | "right" | "high" | "low" => {
-                let ty = self.prefix_ty(&prefix)?;
+                let ty = self.dim_ty(n, args)?;
                 if let (Ty::Int(_), Some((left, down, right))) = (&ty, self.type_range(&prefix)?) {
                     let v = match attr.as_str() {
                         "left" => left,
@@ -3722,6 +3796,18 @@ impl<'a> Fx<'_, 'a, '_> {
         ids: &[DeclId],
         elements: &[SyntaxNode],
     ) -> R<Option<Candidate>> {
+        self.overload_of(n, ids, elements, false)
+    }
+
+    /// `operands`: the elements are the operands of an operator, not associations, and
+    /// the predefined operator is the choice when no profile fits their types.
+    fn overload_of(
+        &mut self,
+        n: &SyntaxNode,
+        ids: &[DeclId],
+        elements: &[SyntaxNode],
+        operands: bool,
+    ) -> R<Option<Candidate>> {
         let mut bodies: Vec<(FileId, SyntaxNode)> = vec![];
         let mut missing = None;
         for d in ids {
@@ -3753,7 +3839,7 @@ impl<'a> Fx<'_, 'a, '_> {
         let associate = |formals: &[Formal]| -> Option<Vec<Option<SyntaxNode>>> {
             let mut actuals = vec![None; formals.len()];
             for (i, e) in elements.iter().enumerate() {
-                let pos = match has(e, K::ARROW) {
+                let pos = match !operands && has(e, K::ARROW) {
                     true => {
                         let name = identifier_key(&e.children().next()?.text().to_string());
                         formals
@@ -3762,7 +3848,9 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                     false => i,
                 };
-                *actuals.get_mut(pos)? = if has(e, K::OPEN_KW) {
+                *actuals.get_mut(pos)? = if operands {
+                    Some(e.clone())
+                } else if has(e, K::OPEN_KW) {
                     None
                 } else {
                     Some(e.children().last()?)
@@ -3786,13 +3874,17 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             candidates.push((file, body, formals, actuals, types));
         }
-        if candidates.len() > 1 {
+        if candidates.len() > 1 || operands {
             // Overloads: keep those whose parameter types accept the actuals that have a type of their own.
             let mut fits = vec![];
             for (_, _, _, actuals, types) in &candidates {
                 let mut ok = true;
                 for (a, fty) in actuals.iter().zip(types) {
-                    if let Some(a) = a.as_ref().filter(|a| !needs_ctx(a)) {
+                    if let Some(a) = a.as_ref().filter(|a| operands && needs_ctx(a)) {
+                        // A literal or an aggregate: it must be one of the parameter's type.
+                        let typed = scratch(self.cx, |fx| Ok((fx.expr(a, Some(fty))?.0, false)));
+                        ok &= typed.is_ok_and(|aty| self.compatible(fty, &aty));
+                    } else if let Some(a) = a.as_ref().filter(|a| !needs_ctx(a)) {
                         if self.dynamic_text(a) {
                             ok &= self.cx.cls(fty) == Cls::Str;
                             continue;

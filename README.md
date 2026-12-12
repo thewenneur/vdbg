@@ -287,6 +287,7 @@ the design.
   string literals, `'event`, `'range`, `'length`, `'left`, `'right`, `'high`,
   `'low`, `'image`, `to_string`, `to_hstring` (their results are strings like any
   other: compared, sliced, passed on, kept in a constant or given to a generic).
+- Arrays of several dimensions, operators that the design declares (`function "+"`).
 - Aliases of objects and types, deferred constants. The attributes of types (`'succ`,
   `'pred`, `'leftof`, `'rightof`, `'value`, `'ascending`, `'pos`, `'val`), of names
   (`'simple_name`, `'path_name`, `'instance_name`) and of signals (`'last_value`,
@@ -412,9 +413,9 @@ nothing is silently ignored. The main gaps, in the order planned:
    record elements of an unconstrained type.
 2. In a subprogram that calls itself to a depth that only the running code
    decides: a `wait`, signal parameters, parameters of a size that the code
-   computes. User-defined operators.
+   computes.
 3. Generics, ports and guards of a `block`, configurations, shared variables, protected
-   and access types, arrays of several dimensions. `'stable` and `'quiet` are values, not
+   and access types. `'stable` and `'quiet` are values, not
    signals: a process cannot wait on them.
 4. The rest of the IEEE packages (`math_complex`, `numeric_std_unsigned`,
    `numeric_bit`, `std_logic_arith`, fixed and floating point).

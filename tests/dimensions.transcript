@@ -1,0 +1,22 @@
+# vsim -c -do do <tests>/dimensions.do <tests>
+-- Compiling entity mat2
+-- Compiling architecture a
+-- Compiling package opk
+-- Compiling package body opk
+-- Compiling entity op1
+-- Compiling architecture a
+-- Compiling package mk
+-- Compiling package body mk
+-- Compiling entity mat1
+-- Compiling architecture a
+# Loading mat1
+# ** Note: 732
+#    Time: 1 ns  Iteration: 0  Process: /mat1/line__66 File: <tests>/dimensions.vhd(67)
+# ** Note: 9
+#    Time: 2 ns  Iteration: 0  Process: /mat1/line__66 File: <tests>/dimensions.vhd(67)
+# Loading mat2
+# ** Note: 2 00101111423'1''0'
+#    Time: 1 ns  Iteration: 0  Process: /mat2/line__13 File: <tests>/dimensions.vhd(16)
+# Loading op1
+# ** Note: -8-10truefalsetrue187true5
+#    Time: 0 ns  Iteration: 0  Process: /op1/line__41 File: <tests>/dimensions.vhd(45)

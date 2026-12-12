@@ -339,6 +339,12 @@ fn attributes() {
     transcript("attributes", 0);
 }
 
+/// Arrays of several dimensions and operators declared by the design.
+#[test]
+fn dimensions() {
+    transcript("dimensions", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

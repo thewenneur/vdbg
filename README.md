@@ -54,13 +54,19 @@ so existing scripts work unchanged.
   command of "Scripts" below (`run 100 ns`, `examine`, `force`, `bp`, `do
   file.do`...), with the up and down arrows for the commands typed before.
   **Script** tab: an editor to write or open a script and run it.
-- **Objects**: the signals by scope, with their value at the cursor; double
-  click adds one to the waves, as `add wave <signal>` or `add wave *` does.
+- **Design**: the hierarchy as a tree; a click on a scope lists its signals
+  in Objects, a right click adds them all to the waves.
+- **Objects**: the signals of that scope with their value at the cursor, or,
+  with a text in the search box, the signals of the whole design whose path
+  has it. Double click adds one to the waves, as `add wave <signal>` or
+  `add wave *` does.
 - **Waves**: click sets the cursor, the wheel moves in time, Ctrl and the
   wheel zooms. Right click on a name removes the signal or sets its radix
   (hex, binary, octal, decimal, unsigned, symbolic), as `add wave -radix
   <radix> <signal>` or `add wave -hex <signal>` does; the other options of
   `add wave` in a `wave.do` written by ModelSim are skipped.
+  Enumerations show their literals, each in a colour of its own, so that the
+  states of a state machine read at a glance, also zoomed out.
   The signals of the wave view stay through `restart` and a design loaded
   again, and come back in the next session: they are kept per top in
   `.vdbg/<top>.wave.do`, a script of `add wave` commands, with their radix.

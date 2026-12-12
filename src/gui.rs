@@ -47,12 +47,18 @@ fn time_text(fs: u64) -> String {
 /// The signals that `add wave` names: a path from the root or from the top, any case,
 /// with `*` for all the signals of a scope.
 fn find(store: &Store, name: &str) -> Vec<usize> {
-    let name = name.strip_prefix("sim:").unwrap_or(name).replace('.', "/");
+    let name = name.strip_prefix("sim:").unwrap_or(name);
+    let name = name.trim_start_matches('/');
     let top = store.sigs.first();
     let top = top.map_or("", |s| s.name.split('/').nth(1).unwrap_or(""));
+    // As written, where a dot is before the element of a record; then with the dots of a
+    // hierarchical name of Verilog.
+    let slashes = name.replace('.', "/");
     let wanted = [
-        format!("/{}", name.trim_start_matches('/')),
-        format!("/{top}/{}", name.trim_start_matches('/')),
+        format!("/{name}"),
+        format!("/{top}/{name}"),
+        format!("/{slashes}"),
+        format!("/{top}/{slashes}"),
     ];
     let is = |path: &str, wanted: &str| match wanted.strip_suffix('*') {
         Some(scope) => {
@@ -75,6 +81,40 @@ fn find(store: &Store, name: &str) -> Vec<usize> {
         .map(found)
         .find(|f| !f.is_empty())
         .unwrap_or_default()
+}
+
+/// A scope of the design, in the order of the tree: its path, how deep it is, its signals,
+/// and whether scopes follow that are inside it.
+struct Scope {
+    path: String,
+    depth: usize,
+    sigs: Vec<usize>,
+    parent: bool,
+}
+
+/// The scopes that have signals, and those around them.
+fn scopes(store: &Store) -> Vec<Scope> {
+    // By the names along the path, so that a scope is followed by what is inside it.
+    let mut found: std::collections::BTreeMap<Vec<&str>, Vec<usize>> = Default::default();
+    for (i, sig) in store.sigs.iter().enumerate() {
+        let mut names: Vec<&str> = sig.name.split('/').filter(|n| !n.is_empty()).collect();
+        names.pop();
+        for outer in 1..names.len() {
+            found.entry(names[..outer].to_vec()).or_default();
+        }
+        found.entry(names).or_default().push(i);
+    }
+    let scope = |(names, sigs): (Vec<&str>, Vec<usize>)| Scope {
+        path: format!("/{}", names.join("/")),
+        depth: names.len().saturating_sub(1),
+        sigs,
+        parent: false,
+    };
+    let mut scopes: Vec<Scope> = found.into_iter().map(scope).collect();
+    for i in 1..scopes.len() {
+        scopes[i - 1].parent = scopes[i].depth > scopes[i - 1].depth;
+    }
+    scopes
 }
 
 /// The wave setup as a script, which `do` also reads: an `add wave` for each signal.
@@ -147,8 +187,14 @@ struct App {
     top: String,
     setup: PathBuf,
     saved: Vec<String>,
-    /// The scopes and their signals, for the list.
-    scopes: Vec<(String, Vec<usize>)>,
+    /// The scopes of the design; those of the tree that are open, and the one whose
+    /// signals Objects lists.
+    scopes: Vec<Scope>,
+    open: std::collections::HashSet<usize>,
+    scope: usize,
+    /// What Objects lists, and the filter and the scope it was made for.
+    listed: Vec<usize>,
+    listed_for: Option<(String, usize)>,
     filter: String,
     run_for: String,
     /// The time at the left of the wave view, in fs, and how many fs a point is.
@@ -212,21 +258,13 @@ impl App {
                     (self.sources, self.source, self.breaks) = (sources, None, vec![]);
                     let shown = self.row_paths();
                     (self.rows, self.radix) = (vec![], HashMap::new());
-                    let mut scopes: Vec<(String, Vec<usize>)> = vec![];
-                    for (i, sig) in store.sigs.iter().enumerate() {
-                        let scope = sig.name.rsplit_once('/').map_or("", |(scope, _)| scope);
-                        match scopes.iter_mut().find(|(s, _)| s == scope) {
-                            Some((_, sigs)) => sigs.push(i),
-                            None => scopes.push((scope.to_string(), vec![i])),
-                        }
-                    }
-                    scopes.sort_by(|a, b| a.0.cmp(&b.0));
-                    self.scopes = scopes;
+                    (self.scopes, self.listed_for) = (scopes(&store), None);
                     let top = store.sigs.first();
                     let top = top.map_or("", |s| s.name.split('/').nth(1).unwrap_or(""));
                     // The same design again keeps its signals and the view; another one
                     // gets the signals it had in the last session.
                     if top != self.top {
+                        (self.open, self.scope) = ([0].into(), 0);
                         self.top = top.to_string();
                         self.setup = std::env::current_dir().unwrap_or_default();
                         self.setup.push(format!(".vdbg/{top}.wave.do"));
@@ -492,49 +530,109 @@ impl App {
         self.now
     }
 
-    fn objects(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Objects");
-        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter"));
-        let filter = self.filter.to_lowercase();
-        let mut add = vec![];
-        let (Some(store), scopes) = (self.store.clone(), std::mem::take(&mut self.scopes)) else {
-            return;
-        };
-        // Scope names can be long: they scroll, the panel keeps its width.
-        egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-            for (n, (scope, sigs)) in scopes.iter().enumerate() {
-                let named = |&v: &usize| store.sigs[v].name.to_lowercase().contains(&filter);
-                let matching: Vec<usize> = match filter.is_empty() {
-                    true => sigs.clone(),
-                    false => sigs.iter().copied().filter(named).collect(),
-                };
-                if matching.is_empty() {
-                    continue;
-                }
-                let header = egui::CollapsingHeader::new(scope)
-                    .id_salt(n)
-                    .default_open(n == 0 || !filter.is_empty());
-                header.show(ui, |ui| {
-                    for v in matching {
-                        let leaf = store.sigs[v].name.rsplit('/').next().unwrap_or_default();
-                        // What is out of sight is not read.
-                        let value = match ui.is_rect_visible(ui.cursor()) {
-                            true => self.value(v, None),
-                            false => String::new(),
-                        };
-                        let label = format!("{leaf}  {value}");
-                        let label = ui.selectable_label(false, label);
-                        if label
-                            .on_hover_text("Double click to add to the waves")
-                            .double_clicked()
-                        {
-                            add.push(v);
-                        }
+    /// The tree of the design: a click on a scope lists its signals in Objects.
+    fn design(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Design");
+        // The scopes that show: those inside a closed one do not.
+        let (mut shown, mut closed) = (vec![], None);
+        for (i, scope) in self.scopes.iter().enumerate() {
+            if closed.is_some_and(|depth| scope.depth > depth) {
+                continue;
+            }
+            shown.push(i);
+            closed = (scope.parent && !self.open.contains(&i)).then_some(scope.depth);
+        }
+        let row = ui.spacing().interact_size.y;
+        let (mut toggle, mut add) = (None, None);
+        let tree = egui::ScrollArea::both()
+            .id_salt("design")
+            .auto_shrink(false);
+        tree.show_rows(ui, row, shown.len(), |ui, rows| {
+            for &i in &shown[rows] {
+                let scope = &self.scopes[i];
+                ui.horizontal(|ui| {
+                    ui.add_space(scope.depth as f32 * 14.0);
+                    let arrow = match (scope.parent, self.open.contains(&i)) {
+                        (false, _) => " ",
+                        (true, true) => "-",
+                        (true, false) => "+",
+                    };
+                    let arrow = egui::Label::new(egui::RichText::new(arrow).monospace());
+                    let arrow = ui.add(arrow.selectable(false).sense(egui::Sense::click()));
+                    let name = scope.path.rsplit('/').next().unwrap_or_default();
+                    let name = ui.selectable_label(self.scope == i, name);
+                    if name.clicked() {
+                        self.scope = i;
                     }
+                    if arrow.clicked() || name.double_clicked() {
+                        toggle = Some(i);
+                    }
+                    name.context_menu(|ui| {
+                        if ui.button("Add its signals to the waves").clicked() {
+                            add = Some(i);
+                        }
+                    });
                 });
             }
         });
-        self.scopes = scopes;
+        if let Some(i) = toggle
+            && !self.open.remove(&i)
+        {
+            self.open.insert(i);
+        }
+        if let Some(i) = add {
+            let new: Vec<usize> = (self.scopes[i].sigs.iter().copied())
+                .filter(|v| !self.rows.contains(v))
+                .collect();
+            self.rows.extend(new);
+        }
+    }
+
+    /// The signals of the scope that is selected, or with a filter those of the whole
+    /// design whose path has it, with their value at the cursor.
+    fn objects(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Objects");
+        let filter = egui::TextEdit::singleline(&mut self.filter);
+        ui.add(filter.hint_text("Find in the whole design"));
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let wanted = Some((self.filter.to_lowercase(), self.scope));
+        if self.listed_for != wanted {
+            let (filter, scope) = wanted.clone().unwrap();
+            let named = |v: &usize| store.sigs[*v].name.to_lowercase().contains(&filter);
+            self.listed = match (filter.is_empty(), self.scopes.get(scope)) {
+                (true, Some(scope)) => scope.sigs.clone(),
+                (true, None) => vec![],
+                (false, _) => (0..store.sigs.len()).filter(named).collect(),
+            };
+            self.listed_for = wanted;
+        }
+        let (listed, whole) = (std::mem::take(&mut self.listed), !self.filter.is_empty());
+        let row = ui.spacing().interact_size.y;
+        let mut add = vec![];
+        // Names can be long: they scroll, the panel keeps its width.
+        let list = egui::ScrollArea::both()
+            .id_salt("objects")
+            .auto_shrink(false);
+        list.show_rows(ui, row, listed.len(), |ui, rows| {
+            for &v in &listed[rows] {
+                let path = &store.sigs[v].name;
+                let name = match whole {
+                    true => path,
+                    false => path.rsplit('/').next().unwrap_or_default(),
+                };
+                let label = format!("{name}  {}", self.value(v, None));
+                let label = ui.selectable_label(false, label);
+                if label
+                    .on_hover_text("Double click to add to the waves")
+                    .double_clicked()
+                {
+                    add.push(v);
+                }
+            }
+        });
+        self.listed = listed;
         add.retain(|v| !self.rows.contains(v));
         self.rows.extend(add);
     }
@@ -810,6 +908,15 @@ impl App {
                 };
                 painter.hline(from..=to, y, (1.5, color));
             } else {
+                // Each literal of an enumeration has a colour of its own: the states of a
+                // state machine tell apart also where their names have no room.
+                if let (Kind::Enum(_), Some(&position)) = (&sig.kind, value.first()) {
+                    let hue = (position as f32 * 0.381966) % 1.0;
+                    let fill = egui::ecolor::Hsva::new(hue, 0.65, 0.45, 1.0);
+                    let band =
+                        egui::Rect::from_min_max(egui::pos2(from, top), egui::pos2(to, bottom));
+                    painter.rect_filled(band, 0.0, fill);
+                }
                 painter.hline(from..=to, top, (1.0, color));
                 painter.hline(from..=to, bottom, (1.0, color));
                 if to - from > 14.0 {
@@ -843,7 +950,11 @@ impl eframe::App for App {
         let objects = egui::Panel::left("objects")
             .resizable(true)
             .default_size(260.0);
-        objects.show(ui, |ui| self.objects(ui));
+        objects.show(ui, |ui| {
+            let design = egui::Panel::top("design").resizable(true);
+            design.default_size(240.0).show(ui, |ui| self.design(ui));
+            self.objects(ui)
+        });
         egui::CentralPanel::default().show(ui, |ui| self.wave_view(ui));
         self.save_setup();
     }
@@ -904,6 +1015,10 @@ pub fn run(
             setup: PathBuf::new(),
             saved: vec![],
             scopes: vec![],
+            open: Default::default(),
+            scope: 0,
+            listed: vec![],
+            listed_for: None,
             filter: String::new(),
             run_for: "100 ns".into(),
             start: 0.0,
@@ -944,6 +1059,7 @@ mod tests {
             sig("/tb/clk", 1, Kind::Logic),
             sig("/tb/dut/count", 8, Kind::Logic),
             sig("/tb/dut/state", 1, Kind::Enum(0)),
+            sig("/tb/dut/r.count", 8, Kind::Int),
         ];
         let enums = vec![vec!["idle".to_string(), "busy".to_string()]];
         let store = Store::create(&path, sigs, enums).unwrap();
@@ -958,8 +1074,22 @@ mod tests {
         assert_eq!(find(&store, "dut/count"), [1]);
         assert_eq!(find(&store, "sim:/TB/clk"), [0]);
         assert_eq!(find(&store, "*"), [0]);
-        assert_eq!(find(&store, "/tb/dut/*"), [1, 2]);
+        assert_eq!(find(&store, "/tb/dut/*"), [1, 2, 3]);
+        assert_eq!(find(&store, "dut/r.count"), [3], "an element of a record");
+        assert_eq!(find(&store, "tb.dut.state"), [2]);
         assert!(find(&store, "nosuch").is_empty());
+        let scopes = scopes(&store);
+        let tree = scopes
+            .iter()
+            .map(|s| (s.path.as_str(), s.depth, s.parent, &s.sigs[..]));
+        let tree: Vec<_> = tree.collect();
+        assert_eq!(
+            tree,
+            [
+                ("/tb", 0, true, &[0][..]),
+                ("/tb/dut", 1, false, &[1, 2, 3][..])
+            ]
+        );
         let setup = ["/tb/clk".to_string(), "/tb/dut/count".to_string()];
         assert_eq!(
             setup_text(&setup),

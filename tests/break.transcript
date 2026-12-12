@@ -1,0 +1,23 @@
+# vsim -c -do do <tests>/break.do <tests>
+-- Compiling entity counter
+-- Compiling architecture rtl
+-- Compiling entity counter_tb
+-- Compiling architecture sim
+# Loading counter_tb
+# bp <tests>/counter.vhd 22
+# bp <tests>/counter.vhd 24
+# Break in Process /counter_tb/dut/line__18 at <tests>/counter.vhd line 22
+# at 5: cnt=0 rst=1
+# Break in Process /counter_tb/dut/line__18 at <tests>/counter.vhd line 24
+# at 25: cnt=0
+# Break in Process /counter_tb/dut/line__18 at <tests>/counter.vhd line 24
+# at 35: cnt=1
+# Break in Process /counter_tb/stim at <tests>/counter.vhd line 58
+# Break in Process /counter_tb/dut/line__28 at <tests>/counter.vhd line 28
+# Break in Process /counter_tb/line__46 at <tests>/counter.vhd line 46
+# at 40 after three steps
+# at 60: cnt=4
+# 1 bp: no statement at line 2 of `counter.vhd`
+# 1 bp: no statement at line 24 of `nosuch.vhd`
+# Break in Process /counter_tb/stim at <tests>/counter.vhd line 62
+# unloaded at a breakpoint

@@ -42,7 +42,7 @@ so existing scripts work unchanged.
 | `vlog [-work <lib>] [+incdir+<dir>] [+define+<NAME>[=<value>]] <files>` | Verilog files; see "Verilog" below for what is simulated |
 | `vdel -all [-lib <lib>]` | deletes a library |
 | `vdbg clean` | deletes every library: `work` and those mapped in `modelsim.ini` |
-| `vsim -c [-do <commands or file>] [-g<name>=<value>] [+<plusarg>[=<value>]] [<top>]` | loads the top if one is named, runs the scripts, then reads commands from standard input; see "Scripts" |
+| `vsim -c [-debug] [-do <commands or file>] [-g<name>=<value>] [+<plusarg>[=<value>]] [<top>]` | loads the top if one is named, runs the scripts, then reads commands from standard input; see "Scripts" |
 
 ### Scripts
 
@@ -65,8 +65,7 @@ whole command line:
   `run [-all | <time> [unit]]`, `vcd file <path>`, `echo`, `do <file>
   [arguments]` (`$1`, `$2`... and `$argc` in the file), `onerror {commands}`
   (`resume` goes on with the next command), `quietly`, `quit [-sim] [-code
-  <n>]`. `log`, `add wave` and the like are accepted and do nothing; `bp`
-  and `step` are not there yet and give a warning.
+  <n>]`. `log`, `add wave` and the like are accepted and do nothing.
 - Debugging: `examine [-binary | -hex | -octal | -decimal | -unsigned | -radix
   <r>] <signal>...` returns the values, `force [-freeze | -deposit] <signal>
   <value> [<time>] [, <value> <time>]... [-repeat <time>] [-cancel <time>]`
@@ -84,6 +83,16 @@ whole command line:
   `signal = value`, `signal /= value`, `signal'event` or a signal alone (any
   change), joined by `and` and `or`: `{clk'event and clk = '1'}`, `{count =
   16#FF or err = '1'}`. No parentheses nor `$now` in a condition yet.
+- `bp <file> <line>` sets a breakpoint on the statements of a line, VHDL or
+  Verilog; `run` then stops before the statement, in the middle of the
+  process, and says where. `examine` shows the values there, `step` runs one
+  statement, `run -continue` goes on, `bd <file> <line>` removes the
+  breakpoint, `bp` alone lists them. Subprograms are compiled into their
+  callers, so `step` goes through them and there is no `step -over`.
+  Code that can stop at a breakpoint is slower (15% on NEORV32), so a design
+  is compiled that way only when asked: by `vsim -debug` (`-novopt` and
+  `-voptargs=+acc` of Questa do the same), or by the first `bp` or `step`
+  when it comes before the first `run`, `force`, `when` and `vcd file`.
 - Tcl: variables and arrays, `$env(NAME)`, `proc`, `if`, `for`, `foreach`,
   `while`, `switch`, `expr`, `catch`, `error`, `return`, `eval`, `uplevel`,
   `upvar`, `global`, `source`, lists (`list`, `lindex`, `lappend`, `lsort`,
@@ -263,7 +272,7 @@ nothing is silently ignored. The main gaps, in the order planned:
 4. The rest of the IEEE packages (`math_real`, `numeric_std_unsigned`,
    `std_logic_arith`, fixed and floating point).
 5. The rest of Verilog and SystemVerilog (see "Verilog").
-6. breakpoints (`bp`, `step`), and the GUI.
+6. The GUI.
 
 Known shortcuts are marked `shortcut:` in the code, each with the condition
 under which it must be replaced. The ones a user can meet:

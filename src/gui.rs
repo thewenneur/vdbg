@@ -375,6 +375,9 @@ struct App {
     selection: HashSet<usize>,
     /// The signals drawn as a curve.
     analog: HashSet<usize>,
+    /// Names in the wave view without their path.
+    // shortcut: not kept for the next start; save it beside the theme when asked for.
+    short: bool,
     /// The colour of the signals that were given one, as `tint` reads it.
     tints: HashMap<usize, String>,
     now: u64,
@@ -2035,7 +2038,13 @@ impl App {
         ui.style_mut().interaction.selectable_labels = false;
         let line = (2.0, self.colors.cursor);
         ui.horizontal(|ui| {
-            cell(ui, NAMES, egui::Label::new("Signal"));
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(egui::vec2(NAMES, ROW), layout, |ui| {
+                ui.set_min_size(egui::vec2(NAMES, ROW));
+                ui.label("Signal");
+                ui.toggle_value(&mut self.short, "short names")
+                    .on_hover_text("Signal names without their path");
+            });
             cell(ui, VALUES, egui::Label::new("Value"));
             let size = egui::vec2(ui.available_width(), ROW);
             let (ruler, painter) = ui.allocate_painter(size, egui::Sense::click_and_drag());
@@ -2151,7 +2160,12 @@ impl App {
                             (true, 0) => "+ ",
                             (true, _) => "- ",
                         };
-                        let mut text = egui::RichText::new(format!("{sign}{path}"));
+                        // The full path is in the hover text.
+                        let label = match self.short {
+                            true => path.rsplit('/').next().unwrap_or(path),
+                            false => path,
+                        };
+                        let mut text = egui::RichText::new(format!("{sign}{label}"));
                         if self.selection.contains(&v) {
                             text = text.background_color(ui.visuals().selection.bg_fill);
                         }
@@ -2810,6 +2824,7 @@ pub fn run(
             selected: None,
             selection: HashSet::new(),
             analog: HashSet::new(),
+            short: false,
             tints: HashMap::new(),
             now: 0,
             busy: true,

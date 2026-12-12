@@ -632,6 +632,60 @@ fn script_time(word: &str) -> Option<u64> {
     parse_time(&word.split_whitespace().collect::<Vec<_>>())
 }
 
+/// The files of a design as vfl-doc models them: what its diagrams are drawn from.
+// shortcut: VHDL only, a Verilog module has no diagram; vfl-doc's reading of Verilog is not
+// public, ask vfl for it when Verilog designs are looked at this way.
+fn documented(files: &[(String, Standard, PathBuf)]) -> vfl_doc::model::Design {
+    let read = files.iter().filter_map(|(library, std, path)| {
+        let text = String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned();
+        let root = parse(&text, *std).syntax();
+        Some((root, text, path.display().to_string(), library.clone()))
+    });
+    let read: Vec<_> = read.collect();
+    let inputs: Vec<vfl_doc::model::FileInput> = read
+        .iter()
+        .map(|(root, text, path, library)| vfl_doc::model::FileInput {
+            root,
+            text,
+            path: path.clone(),
+            library: library.clone(),
+        })
+        .collect();
+    let config = vfl_config::DocConfig::default();
+    vfl_doc::model::build(&inputs, (vec![], vec![]), &config, String::new())
+}
+
+/// The entity and the architecture of a scope (`/top/u1/u2`) in the model of vfl-doc:
+/// from the top, down the instance of each name. A name of a generate or a block
+/// statement stays in the architecture it is in.
+fn scope_unit(design: &vfl_doc::model::Design, scope: &str) -> Option<(usize, usize)> {
+    let key = vfl_syntax::identifier_key;
+    let mut names = scope.split('/').filter(|name| !name.is_empty());
+    let mut entity = *design.by_name.get(&key(names.next()?))?.first()?;
+    // The architecture analyzed last, as an instance without a name for it binds.
+    let mut arch = design.entities[entity].architectures.len().checked_sub(1)?;
+    for name in names {
+        // `gen(3)`: the generate statement `gen`.
+        let name = key(name.split('(').next().unwrap_or(name));
+        let e = &design.entities[entity];
+        let instances = &e.architectures[arch].instances;
+        match instances.iter().find(|i| key(&i.label) == name) {
+            Some(instance) => {
+                entity = vfl_doc::hierarchy::resolve(design, instance, &e.library)?;
+                let named = instance.architecture.as_deref().map(key);
+                let architectures = &design.entities[entity].architectures;
+                arch = match named {
+                    Some(named) => architectures.iter().position(|a| key(&a.name) == named)?,
+                    None => architectures.len().checked_sub(1)?,
+                };
+            }
+            None if (instances.iter()).any(|i| i.scope.iter().any(|s| key(s) == name)) => {}
+            None => return None,
+        }
+    }
+    Some((entity, arch))
+}
+
 /// A session of the simulator: the design that is loaded, if any, and the Tcl commands
 /// that drive it.
 #[derive(Default)]
@@ -663,6 +717,8 @@ struct Session {
     window: bool,
     /// Designs are loaded for debugging: `vsim -debug`, or `bp` or `step` was used.
     debug: bool,
+    /// The design as vfl-doc models it, read when the window first draws a scope.
+    doc: Option<vfl_doc::model::Design>,
     /// What the design was loaded from.
     #[allow(clippy::type_complexity)]
     loaded: Option<(
@@ -742,6 +798,7 @@ impl When {
 impl Session {
     /// Lets go of the design.
     fn unload(&mut self) {
+        self.doc = None;
         self.save_waves();
         self.whens.clear();
         match self.worker.take() {
@@ -1533,6 +1590,24 @@ impl tcl::Host for Session {
             // `write list <file>`: the List of the window, from the start, as text.
             ("write", ["list", .., file]) => window(format!("list {file}")),
             ("onerror", [handler]) => self.on_error = handler.to_string(),
+            // For the window: the diagrams of a scope of the design.
+            ("architecture", [scope]) => {
+                let files = self.loaded.as_ref().map(|loaded| &loaded.0.0);
+                let Some(files) = files else {
+                    return no_design();
+                };
+                let design = self.doc.get_or_insert_with(|| documented(files));
+                let unit = scope_unit(design, scope);
+                let diagrams = [
+                    vfl_doc::block::block_diagram,
+                    vfl_doc::block::dataflow_diagram,
+                ]
+                .map(|of| {
+                    unit.and_then(|(e, a)| of(design, e, a))
+                        .map(std::sync::Arc::new)
+                });
+                rt::note(rt::Note::Blocks(scope.to_string(), diagrams));
+            }
             // `mem list`: the memories of the design.
             ("mem", ["list", ..]) => {
                 let Some(design) = &self.design else {
@@ -1769,4 +1844,22 @@ fn run_project(args: &[String]) -> Result<u8, String> {
     session.load(&files, &verilog, top, &generics, &plusargs)?;
     out!("# Loading {top}");
     Ok(session.interact(&script, console))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scope of the design tree is found in the model its diagrams are drawn from.
+    #[test]
+    fn scopes_of_diagrams() {
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/counter.vhd");
+        let design = documented(&[("work".into(), Standard::Vhdl2008, file)]);
+        let (entity, arch) = scope_unit(&design, "/counter_tb/dut").unwrap();
+        assert_eq!(design.entities[entity].name, "counter");
+        assert_eq!(design.entities[entity].architectures[arch].name, "rtl");
+        assert!(scope_unit(&design, "/counter_tb/other").is_none());
+        let (top, arch) = scope_unit(&design, "/counter_tb").unwrap();
+        assert!(vfl_doc::block::block_diagram(&design, top, arch).is_some());
+    }
 }

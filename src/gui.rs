@@ -305,6 +305,8 @@ struct App {
     selection: HashSet<usize>,
     /// The signals drawn as a curve.
     analog: HashSet<usize>,
+    /// The colour of the signals that were given one, as `tint` reads it.
+    tints: HashMap<usize, String>,
     now: u64,
     busy: bool,
     /// The width of the traces, once they were shown.
@@ -328,6 +330,37 @@ fn cell(ui: &mut egui::Ui, width: f32, widget: impl egui::Widget) -> egui::Respo
 
 const ROW: f32 = 20.0;
 
+/// The colours a signal can be given: the name, as `add wave -color` has it, on the dark
+/// theme and on the light one.
+const TINTS: [(&str, u32, u32); 9] = [
+    ("yellow", 0xf2cc60, 0x9a6700),
+    ("orange", 0xff9e64, 0xbc4c00),
+    ("red", 0xff7b72, 0xcf222e),
+    ("pink", 0xf778ba, 0xbf3989),
+    ("violet", 0xbc8cff, 0x8250df),
+    ("blue", 0x79c0ff, 0x0969da),
+    ("cyan", 0x56d4dd, 0x1b7c83),
+    ("green", 0x7ee787, 0x1a7f37),
+    ("white", 0xe6edf3, 0x24292f),
+];
+
+/// The colour of a name of `TINTS` (or one ModelSim scripts use for it), or of `#rrggbb`.
+fn tint(name: &str, dark: bool) -> Option<egui::Color32> {
+    let rgb = |c: u32| egui::Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
+    if let Some(hex) = name.strip_prefix('#').filter(|h| h.len() == 6) {
+        return u32::from_str_radix(hex, 16).ok().map(rgb);
+    }
+    let name = match &*name.to_ascii_lowercase() {
+        "gold" => "yellow".into(),
+        "magenta" => "pink".into(),
+        "purple" => "violet".into(),
+        name => name.to_string(),
+    };
+    // Also the many shades scripts name (`OrangeRed`, `LightBlue`): the nearest of ours.
+    let found = TINTS.iter().find(|t| name.contains(t.0))?;
+    Some(rgb(if dark { found.1 } else { found.2 }))
+}
+
 /// The colours of the window: one set for the dark theme and one for the light, used by
 /// the widgets and by what the window draws itself.
 #[derive(Clone, Copy)]
@@ -338,6 +371,8 @@ struct Palette {
     hover: egui::Color32,
     field: egui::Color32,
     stripe: egui::Color32,
+    /// The lines behind the waves at the ticks of the time scale.
+    grid: egui::Color32,
     border: egui::Color32,
     text: egui::Color32,
     weak: egui::Color32,
@@ -363,6 +398,7 @@ fn palette(dark: bool) -> Palette {
             hover: rgb(0x363d4c),
             field: rgb(0x111318),
             stripe: rgb(0x20242c),
+            grid: rgb(0x2a2f38),
             border: rgb(0x363c48),
             text: rgb(0xd8dde6),
             weak: rgb(0x8a93a3),
@@ -383,6 +419,7 @@ fn palette(dark: bool) -> Palette {
             hover: rgb(0xd5dae3),
             field: rgb(0xffffff),
             stripe: rgb(0xeef0f4),
+            grid: rgb(0xe3e6eb),
             border: rgb(0xc9ced8),
             text: rgb(0x1d2230),
             weak: rgb(0x687083),
@@ -508,6 +545,7 @@ impl App {
                     let shown = self.row_paths();
                     (self.rows, self.radix, self.selected) = (vec![], HashMap::new(), None);
                     self.analog.clear();
+                    self.tints.clear();
                     self.dividers.clear();
                     self.folded.clear();
                     self.selection.clear();
@@ -592,6 +630,10 @@ impl App {
             let (group, signal) = placed.map_or((None, &*entry), |(g, s)| (Some(g), s));
             let curve = signal.strip_prefix("-analog ");
             let signal = curve.unwrap_or(signal);
+            let color = signal
+                .strip_prefix("-color ")
+                .and_then(|e| e.split_once(' '));
+            let (color, signal) = color.unwrap_or(("", signal));
             let radix = signal
                 .strip_prefix("-radix ")
                 .and_then(|e| e.split_once(' '));
@@ -624,6 +666,9 @@ impl App {
                         }
                         if curve.is_some() {
                             self.analog.insert(v);
+                        }
+                        if !color.is_empty() {
+                            self.tints.insert(v, color.to_string());
                         }
                     }
                 }
@@ -705,10 +750,14 @@ impl App {
         let sigs = self.store.iter().flat_map(|s| &s.sigs);
         let sigs: Vec<&crate::wave::Sig> = sigs.collect();
         let curve = |v: &usize| {
-            if self.analog.contains(v) {
+            let curve = if self.analog.contains(v) {
                 "-analog "
             } else {
                 ""
+            };
+            match self.tints.get(v) {
+                Some(color) => format!("{curve}-color {color} "),
+                None => curve.to_string(),
             }
         };
         let entry = |v: &usize| match self.radix.get(v) {
@@ -1091,6 +1140,7 @@ impl App {
         self.rows.retain(|row| !gone.contains(row));
         for v in gone {
             self.radix.remove(&v);
+            self.tints.remove(&v);
             self.selection.remove(&v);
         }
         self.selected = self.selected.filter(|v| self.selection.contains(v));
@@ -2063,6 +2113,27 @@ impl App {
                                     };
                                 }
                             }
+                            ui.menu_button("Colour", |ui| {
+                                let dark = ui.visuals().dark_mode;
+                                let mut picked = None;
+                                for (name, ..) in TINTS {
+                                    let chosen = self.tints.get(&v).is_some_and(|t| t == name);
+                                    let color = tint(name, dark).unwrap_or_default();
+                                    let text = egui::RichText::new(name);
+                                    if ui.radio(chosen, text.color(color)).clicked() {
+                                        picked = Some(Some(name));
+                                    }
+                                }
+                                if ui.button("Default").clicked() {
+                                    picked = Some(None);
+                                }
+                                for v in picked.map_or(vec![], |_| self.targets(Some(v))) {
+                                    match picked.flatten() {
+                                        Some(name) => self.tints.insert(v, name.to_string()),
+                                        None => self.tints.remove(&v),
+                                    };
+                                }
+                            });
                             if ui.button("Move up").clicked() && n > 0 {
                                 moved = Some((n, n - 1));
                             }
@@ -2206,8 +2277,9 @@ impl App {
         rect.left() + ((time as f64 - self.start) / self.scale) as f32
     }
 
-    fn ruler(&self, painter: &egui::Painter, rect: egui::Rect) {
-        // A tick every 1, 2 or 5 times a power of ten, at least 90 points apart.
+    /// Where the time scale has its ticks: a tick every 1, 2 or 5 times a power of ten,
+    /// at least 90 points apart.
+    fn ticks(&self, rect: egui::Rect) -> Vec<u64> {
         let least = 90.0 * self.scale;
         let power = 10f64.powf(least.log10().floor());
         let step = [1.0, 2.0, 5.0, 10.0].map(|m| m * power);
@@ -2216,21 +2288,23 @@ impl App {
             .find(|s| *s >= least)
             .unwrap_or(power * 10.0)
             .max(1.0);
-        let color = painter.ctx().global_style().visuals.weak_text_color();
-        let mut time = (self.start / step).ceil() * step;
+        let mut time = (self.start.max(0.0) / step).ceil() * step;
+        let mut ticks = vec![];
         while self.x(rect, time as u64) < rect.right() {
-            let x = self.x(rect, time as u64);
+            ticks.push(time as u64);
+            time += step;
+        }
+        ticks
+    }
+
+    fn ruler(&self, painter: &egui::Painter, rect: egui::Rect) {
+        let color = painter.ctx().global_style().visuals.weak_text_color();
+        for time in self.ticks(rect) {
+            let x = self.x(rect, time);
             painter.vline(x, rect.bottom() - 5.0..=rect.bottom(), (1.0, color));
             let at = egui::pos2(x + 3.0, rect.top());
             let font = egui::FontId::monospace(11.0);
-            painter.text(
-                at,
-                egui::Align2::LEFT_TOP,
-                time_text(time as u64),
-                font,
-                color,
-            );
-            time += step;
+            painter.text(at, egui::Align2::LEFT_TOP, time_text(time), font, color);
         }
         self.cursor_line(painter, rect);
     }
@@ -2309,7 +2383,14 @@ impl App {
         part: Option<usize>,
     ) {
         let colors = self.colors;
-        let (green, red, blue) = (colors.known, colors.unknown, colors.floating);
+        let (red, blue) = (colors.unknown, colors.floating);
+        let dark = painter.ctx().global_style().visuals.dark_mode;
+        let tinted = self.tints.get(&v).and_then(|name| tint(name, dark));
+        let green = tinted.unwrap_or(colors.known);
+        // The ticks of the time scale go on, faintly, behind the waves.
+        for time in self.ticks(rect) {
+            painter.vline(self.x(rect, time), rect.y_range(), (1.0, colors.grid));
+        }
         let (top, bottom) = (rect.top() + 3.0, rect.bottom() - 3.0);
         let end = self.x(rect, self.end()).min(rect.right());
         // What the store has for this view, read once for as long as neither changes.
@@ -2625,6 +2706,7 @@ pub fn run(
             selected: None,
             selection: HashSet::new(),
             analog: HashSet::new(),
+            tints: HashMap::new(),
             now: 0,
             busy: true,
             traces: None,
@@ -2670,7 +2752,18 @@ mod tests {
 
         assert_eq!(level(5.0, (0.0, 10.0), (10.0, 30.0)), 20.0);
         assert_eq!(level(7.0, (7.0, 7.0), (10.0, 30.0)), 20.0);
-        let setup = ["-divider {Test bench}", "-analog -radix hex /tb/a"].map(String::from);
+        let setup = [
+            "-divider {Test bench}",
+            "-analog -color pink -radix hex /tb/a",
+        ]
+        .map(String::from);
+        assert_eq!(tint("Gold", true), tint("yellow", true));
+        assert_eq!(
+            tint("#102030", false),
+            Some(egui::Color32::from_rgb(16, 32, 48))
+        );
+        assert_eq!(tint("mauve", true), None);
+        assert_eq!(tint("OrangeRed", true), tint("orange", true));
         assert_eq!(setup_paths(&setup_text(&setup)), setup);
         let path = std::env::temp_dir().join(format!("vdbg-gui-test-{}.waves", std::process::id()));
         let sig = |name: &str, len, kind| crate::wave::Sig {

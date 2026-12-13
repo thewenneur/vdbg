@@ -304,6 +304,20 @@ struct Cx<'a> {
     /// The instance of the generic package that declares the type of a protected object,
     /// by the address of its members.
     prot_inst: HashMap<usize, (UnitId, DeclId)>,
+    /// The package variables of a protected type being made, each with its level in
+    /// `partial`: the members that each protected object under construction has so far.
+    /// How many scratch functions are being compiled, one inside the other.
+    scratches: usize,
+    /// The protected objects whose methods are being compiled, innermost last.
+    objects: Vec<usize>,
+    /// The subprograms that cannot be compiled apart (they wait, or take a signal).
+    inline: HashSet<((u32, FileId, vfl_syntax::TextRange), Owner)>,
+    /// The depth in scratch functions of each subprogram being compiled apart, and the
+    /// code of those that wait for the others of their depth.
+    compiling: Vec<usize>,
+    deferred: Vec<(usize, FuncId, cranelift_codegen::Context)>,
+    making: Vec<(DeclId, usize)>,
+    partial: Vec<Vec<(DeclId, Obj)>>,
     /// Objects in memory whose value is only known when the simulation runs.
     vars: HashSet<DeclId>,
     /// While code that must run at elaboration is compiled: what it declares itself, and
@@ -342,6 +356,10 @@ struct Cx<'a> {
     character: DeclId,
 }
 
+/// The depth at which a subprogram that calls itself with something new each time stops
+/// being expanded in itself.
+const RUNAWAY: usize = 4;
+
 /// A subprogram compiled as a function of its own, for one process and one set of facts
 /// about its parameters. Its parameters and its result are in memory.
 #[derive(Clone)]
@@ -355,7 +373,20 @@ struct Apart {
     /// subprogram gives it a value (`out`, `inout`).
     slots: Vec<Option<(usize, Ty, bool)>>,
     result: Option<(usize, Ty)>,
+    /// While its body is compiled: how many scratch functions are being compiled around
+    /// it. Code that runs at once, in a scratch function inside, cannot call it yet.
+    pending: Option<usize>,
+    owner: Owner,
 }
+
+/// What the names of a subprogram body stand for besides its parameters: the protected
+/// object of a method (the address of its first variable) and the instances of the
+/// generic packages around.
+type Owner = (usize, Vec<(UnitId, DeclId)>);
+
+/// The number of instructions of a function past which the calls it makes are no longer
+/// expanded in it.
+const BUDGET: usize = 20_000;
 
 type Formal = (SyntaxToken, SyntaxNode);
 /// A subprogram that fits a call: file, body, formals, the actual of each, and their types.
@@ -627,6 +658,26 @@ impl<'a> Cx<'a> {
     }
 
     /// Binds a name; `variable` when its value is only known when the simulation runs.
+    /// Once no subprogram is being compiled apart at this depth of scratch functions:
+    /// those that were are given to the module, and code that runs at once may call them.
+    fn settle(&mut self, level: usize) -> R<()> {
+        if self.compiling.contains(&level) {
+            return Ok(());
+        }
+        let (ready, later) =
+            (std::mem::take(&mut self.deferred).into_iter()).partition(|d| d.0 == level);
+        self.deferred = later;
+        for (_, id, mut ctx) in ready {
+            self.module
+                .define_function(id, &mut ctx)
+                .map_err(|e| format!("internal: code generation failed: {e:?}"))?;
+        }
+        for a in &mut self.apart {
+            a.pending.take_if(|p| *p == level);
+        }
+        Ok(())
+    }
+
     fn define(&mut self, d: DeclId, obj: Obj, variable: bool) {
         if variable {
             self.vars.insert(d);
@@ -926,6 +977,12 @@ fn function_at<T>(
             .declare_anonymous_function(&ctx.func.signature)
             .map_err(|e| e.to_string())?,
     };
+    if declared.is_some() {
+        // A subprogram compiled apart may call one that is still being compiled: they
+        // are given to the module together (see `Cx::settle`).
+        cx.deferred.push((cx.scratches, id, ctx));
+        return Ok((out, Some(id)));
+    }
     cx.module
         .define_function(id, &mut ctx)
         .map_err(|e| format!("internal: code generation failed: {e:?}"))?;
@@ -946,12 +1003,15 @@ fn compile(cx: &mut Cx, proc: u32, body: impl FnOnce(&mut Fx) -> R<()>) -> R<()>
 /// Evaluates at elaboration: compiles `body` apart and, if it says that
 /// its code must run (its result is not known otherwise), runs it now.
 fn scratch<T>(cx: &mut Cx, body: impl FnOnce(&mut Fx) -> R<(T, bool)>) -> R<T> {
-    let (out, id) = function(cx, NONE, |fx| {
+    cx.scratches = cx.scratches.wrapping_add(1);
+    let done = function(cx, NONE, |fx| {
         let result = body(fx)?;
         let zero = fx.b.ins().iconst(I64, 0);
         fx.b.ins().return_(&[zero]);
         Ok(result)
-    })?;
+    });
+    cx.scratches = cx.scratches.wrapping_sub(1);
+    let (out, id) = done?;
     if let Some(id) = id {
         cx.module
             .finalize_definitions()
@@ -1316,6 +1376,35 @@ impl<'a> Fx<'_, 'a, '_> {
             _ => vec![*d],
         };
         found.iter().flat_map(given).collect()
+    }
+
+    /// shortcut: vfl resolves no method called inside the body of a protected type (fixed
+    /// by its pull request 161): the methods of the object's type that have the name.
+    /// Remove when vdbg pins a vfl that has the fix.
+    fn or_methods(&self, head: &SyntaxNode, ids: Vec<DeclId>) -> Vec<DeclId> {
+        if !ids.is_empty() || head.kind() != K::SELECTED_NAME {
+            return ids;
+        }
+        let object = head
+            .children()
+            .next()
+            .and_then(|prefix| self.target(&prefix));
+        let ty = object.and_then(|(_, decl)| self.cx.an.base_type(decl.subtype?));
+        let members = ty.and_then(|t| self.cx.an.decl(t)?.members.clone());
+        let name = last_ident(head).map(|t| identifier_key(t.text()));
+        let (Some(members), Some(name)) = (members, name) else {
+            return ids;
+        };
+        let subprogram = |d: &&DeclId| {
+            (self.cx.an.decl(**d))
+                .is_some_and(|x| matches!(x.kind, DeclKind::Function | DeclKind::Procedure))
+        };
+        members
+            .get(&name)
+            .iter()
+            .filter(subprogram)
+            .copied()
+            .collect()
     }
 
     /// The name of the function that `head` calls, as the built-in functions are known by
@@ -2401,6 +2490,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                     None if self.cx.std_name(d) == Some("output") => Obj::Const(-1, Ty::File),
                     None if decl.kind == DeclKind::Variable => self.package_variable(d, decl)?,
+                    None if decl.kind == DeclKind::File => self.package_file(d, decl)?,
                     None if self.cx.texts.contains_key(&d) => {
                         let (ty, v) = self.text_value(n)?;
                         Obj::At(v, ty)
@@ -2730,10 +2820,23 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             K::NAME | K::SELECTED_NAME => {
                 let ids = last_ident(n).map(|t| self.targets(&t)).unwrap_or_default();
+                let ids = self.or_methods(n, ids);
                 let Some(&first) = ids.first() else {
                     let p = self.place(n)?;
                     return Ok(self.load(&p));
                 };
+                // A literal of the expected type, when a subprogram has the name too
+                // (`uniform` of math_real).
+                let literal = |d: &&DeclId| {
+                    let decl = self
+                        .cx
+                        .an
+                        .decl(**d)
+                        .filter(|x| x.kind == DeclKind::EnumLiteral);
+                    let base = decl.and_then(|x| self.cx.an.base_type(x.subtype?));
+                    base.is_some_and(|b| want == Some(&Ty::Enum(b)))
+                };
+                let first = ids.iter().find(literal).copied().unwrap_or(first);
                 let decl = self.cx.decl(first)?;
                 match decl.kind {
                     DeclKind::EnumLiteral => {
@@ -2759,7 +2862,8 @@ impl<'a> Fx<'_, 'a, '_> {
                         Some(f) => Ok((Ty::Time, V::K(f))),
                         None => self.unsupported(n, "this physical unit"),
                     },
-                    DeclKind::Function | DeclKind::Alias
+                    // A procedure of the same name may come first among the candidates.
+                    DeclKind::Function | DeclKind::Alias | DeclKind::Procedure
                         if ids.iter().any(|d| {
                             self.cx
                                 .an
@@ -2788,6 +2892,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     .filter(|_| named)
                     .map(|t| self.targets(&t))
                     .unwrap_or_default();
+                let ids = self.or_methods(&head, ids);
                 let ids: Vec<DeclId> = ids.iter().flat_map(|d| self.aliased(*d)).collect();
                 if ids.iter().any(|d| {
                     self.cx
@@ -3295,10 +3400,21 @@ impl<'a> Fx<'_, 'a, '_> {
                 let v = self.load_at(slot, &Ty::Int(0));
                 return Ok((lt, self.ibin(Op::Xor, v, V::K(negate))));
             }
+            // In `text & (1 to n => ' ')`, the aggregate has the bounds of its choices.
+            let open = lt
+                .arr()
+                .filter(|_| opk == K::AMP && rn.kind() == K::AGGREGATE);
+            let open = open.map(|a| {
+                Ty::Arr(Rc::new(Arr {
+                    len: UNCONSTRAINED,
+                    dynamic: 0,
+                    ..a.clone()
+                }))
+            });
             let rhint = if opk == K::AMP && !lt.composite() && needs_ctx(&rn) {
                 hint.or(Some(&lt))
             } else {
-                Some(&lt)
+                open.as_ref().or(Some(&lt))
             };
             (rt_, rv) = self.expr(&rn, rhint)?;
         }
@@ -3457,7 +3573,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 Ok((rt_, self.real(rt::R_TO_INT, x, V::K(0))))
             }
             (Cls::Int, Cls::Int) if arith => Ok((lt, self.ibin(op, lv, rv))),
-            (Cls::Time, Cls::Time) if matches!(op, Op::Add | Op::Sub) => {
+            (Cls::Time, Cls::Time) if matches!(op, Op::Add | Op::Sub | Op::Mod | Op::Rem) => {
                 Ok((lt, self.ibin(op, lv, rv)))
             }
             (Cls::Time, Cls::Int) if matches!(op, Op::Mul | Op::Div) => {
@@ -3707,7 +3823,18 @@ impl<'a> Fx<'_, 'a, '_> {
             .iter()
             .find(|a| Ty::Enum(a.base) != a.elem)
             .or(arrays.first());
-        let Some(a) = known.copied().or(want.and_then(|w| w.arr())) else {
+        // Two characters and nothing else to go by make a string.
+        let character = Ty::Enum(self.cx.character);
+        let string = Arr {
+            base: self.cx.string,
+            elem: character.clone(),
+            left: 1,
+            down: false,
+            len: UNCONSTRAINED,
+            dynamic: 0,
+        };
+        let string = (l.0 == character && r.0 == character).then_some(&string);
+        let Some(a) = known.copied().or(want.and_then(|w| w.arr())).or(string) else {
             return self.err(n, "cannot tell the type of this concatenation");
         };
         let fits = |t: &Ty| t.arr().map_or(*t == a.elem, |o| o.elem == a.elem);
@@ -4103,6 +4230,17 @@ impl<'a> Fx<'_, 'a, '_> {
                             None => format!(":{part}"),
                         };
                     }
+                    // An object of a process is under the label of the process.
+                    let mut around = self.target(&prefix).and_then(|(_, x)| x.parent);
+                    let mut labels = vec![];
+                    while let Some(p) = around.and_then(|p| self.cx.an.decl(p)) {
+                        if p.kind != DeclKind::Label {
+                            break;
+                        }
+                        labels.push(format!(":{}", p.name));
+                        around = p.parent;
+                    }
+                    text.extend(labels.into_iter().rev());
                     text.push(':');
                     text += &name;
                 } else {
@@ -4399,6 +4537,8 @@ impl<'a> Fx<'_, 'a, '_> {
                 ))
             }
             "now" => Ok((Ty::Time, self.call(rt::rt_now as *const () as usize, &[]))),
+            // The kernel counts femtoseconds.
+            "resolution_limit" => Ok((Ty::Time, V::K(1))),
             "to_integer" => {
                 argc(self, 1)?;
                 let (ty, v) = self.expr(&args[0], None)?;
@@ -4562,7 +4702,13 @@ impl<'a> Fx<'_, 'a, '_> {
 
     /// The variable of a package, made when it is first used: a shared variable.
     fn package_variable(&mut self, d: DeclId, decl: &Decl) -> R<Obj> {
+        // Asked for by its own initial values (a function called there reaches the object
+        // through its package): what it holds so far.
+        if let Some((_, level)) = self.cx.making.iter().find(|m| m.0 == d) {
+            return Ok(Obj::Prot(Rc::new(self.cx.partial[*level].clone())));
+        }
         let node = self.decl_node(decl, &[K::VARIABLE_DECL])?;
+        self.cx.making.push((d, self.cx.partial.len()));
         let obj = self.in_file(decl.file, |fx| {
             let ind = child(&node, K::SUBTYPE_INDICATION)
                 .ok_or("internal: variable without a subtype")?;
@@ -4586,7 +4732,25 @@ impl<'a> Fx<'_, 'a, '_> {
                 _ => {}
             }
             Ok(Obj::Mem(at as usize, ty))
-        })?;
+        });
+        self.cx.making.pop();
+        let obj = obj?;
+        self.cx.set_global(d, obj.clone());
+        self.cx.vars.insert(d);
+        Ok(obj)
+    }
+
+    /// A file of a package: made, and opened if its declaration says so, at first use.
+    fn package_file(&mut self, d: DeclId, decl: &Decl) -> R<Obj> {
+        let node = self.decl_node(decl, &[K::FILE_DECL])?;
+        let (file, saved) = (decl.file, self.cx.file);
+        let obj = scratch(self.cx, |fx| {
+            fx.cx.file = file;
+            fx.decl(&node)?;
+            Ok((fx.cx.scope.get(&d).cloned(), true))
+        });
+        self.cx.file = saved;
+        let obj = obj?.ok_or("internal: file without an object")?;
         self.cx.set_global(d, obj.clone());
         self.cx.vars.insert(d);
         Ok(obj)
@@ -4636,19 +4800,25 @@ impl<'a> Fx<'_, 'a, '_> {
             now.or(self.cx.last_inst.filter(|l| l.0 == g))
         });
         let outer = inst.map(|(g, i)| (g, self.cx.cur_inst.insert(g, i)));
-        let vars = scratch(self.cx, |fx| {
-            fx.cx.file = file;
-            let mut vars = vec![];
-            let objects = [K::VARIABLE_DECL, K::CONSTANT_DECL, K::FILE_DECL];
-            for decl in body.children().filter(|c| objects.contains(&c.kind())) {
+        let level = self.cx.partial.len();
+        self.cx.partial.push(vec![]);
+        let objects = [K::VARIABLE_DECL, K::CONSTANT_DECL, K::FILE_DECL];
+        // Each declaration runs before the next is compiled: an initial value may call a
+        // method, which reads what is declared above it.
+        let vars = (body.children().filter(|c| objects.contains(&c.kind()))).try_for_each(|decl| {
+            scratch(self.cx, |fx| {
+                fx.cx.file = file;
                 fx.decl(&decl)?;
                 for id in child(&decl, K::IDENT_LIST).iter().flat_map(idents) {
                     let d = fx.decl_at(&id)?;
-                    vars.extend(fx.cx.scope.get(&d).map(|obj| (d, obj.clone())));
+                    let obj = fx.cx.scope.get(&d).map(|obj| (d, obj.clone()));
+                    fx.cx.partial[level].extend(obj);
                 }
-            }
-            Ok((vars, true))
+                Ok(((), true))
+            })
         });
+        let made = self.cx.partial.split_off(level).swap_remove(0);
+        let vars = vars.map(|_| made);
         self.cx.file = saved;
         match outer {
             Some((g, Some(o))) => self.cx.cur_inst.insert(g, o),
@@ -4707,7 +4877,13 @@ impl<'a> Fx<'_, 'a, '_> {
             .get(&(Rc::as_ptr(&vars) as usize))
             .copied();
         let outer = inst.map(|(g, i)| (g, self.cx.cur_inst.insert(g, i)));
+        let first = vars.iter().find_map(|(_, obj)| match obj {
+            Obj::Mem(addr, _) => Some(*addr),
+            _ => None,
+        });
+        self.cx.objects.push(first.unwrap_or(0));
         let result = f(self);
+        self.cx.objects.pop();
         match outer {
             Some((g, Some(o))) => self.cx.cur_inst.insert(g, o),
             Some((g, None)) => self.cx.cur_inst.remove(&g),
@@ -4722,11 +4898,10 @@ impl<'a> Fx<'_, 'a, '_> {
         result
     }
 
-    /// The functions that an alias of a package of std or ieee names; anything else is
-    /// itself.
+    /// The subprograms that an alias names; anything else is itself.
     fn aliased(&self, d: DeclId) -> Vec<DeclId> {
         let alias = (self.cx.an.decl(d))
-            .filter(|decl| decl.kind == DeclKind::Alias && self.cx.std_name(d).is_some())
+            .filter(|decl| decl.kind == DeclKind::Alias)
             .and_then(|decl| Some((decl.file, self.decl_node(decl, &[K::ALIAS_DECL]).ok()?)));
         let named = alias.and_then(|(file, node)| {
             // The name before a signature: `To_StdLogicVector[bit_vector return ...]`.
@@ -4742,7 +4917,13 @@ impl<'a> Fx<'_, 'a, '_> {
             });
             Some(found.collect::<Vec<_>>())
         });
-        named.filter(|found| !found.is_empty()).unwrap_or(vec![d])
+        let subprogram = |t: &DeclId| {
+            (self.cx.an.decl(*t))
+                .is_some_and(|x| matches!(x.kind, DeclKind::Function | DeclKind::Procedure))
+        };
+        named
+            .filter(|found| !found.is_empty() && found.iter().all(subprogram))
+            .unwrap_or(vec![d])
     }
 
     /// Whether the function `d` can be called with `given` arguments.
@@ -5042,6 +5223,28 @@ impl<'a> Fx<'_, 'a, '_> {
         }
     }
 
+    /// Whether the string `n` cannot be computed as one of a known length. The code tried
+    /// for it never runs: it may call a function that is still being compiled.
+    fn untyped(&mut self, n: &SyntaxNode) -> bool {
+        let level = std::mem::replace(&mut self.cx.scratches, usize::MAX);
+        let tried = scratch(self.cx, |fx| {
+            fx.cx.scratches = level;
+            Ok((fx.expr(n, None)?.0, false))
+        });
+        self.cx.scratches = level;
+        tried.is_err()
+    }
+
+    /// Whether `n` is an enumeration literal that several types have.
+    fn shared_literal(&self, n: &SyntaxNode) -> bool {
+        let ids = (last_ident(n).filter(|_| matches!(n.kind(), K::NAME | K::SELECTED_NAME)))
+            .map(|t| self.targets(&t))
+            .unwrap_or_default();
+        let literal =
+            |d: &DeclId| (self.cx.an.decl(*d)).is_some_and(|x| x.kind == DeclKind::EnumLiteral);
+        ids.len() > 1 && ids.iter().all(literal)
+    }
+
     /// The user subprogram among `ids` that a call denotes, if one accepts the arguments.
     fn overload(
         &mut self,
@@ -5064,8 +5267,8 @@ impl<'a> Fx<'_, 'a, '_> {
     ) -> R<Option<Candidate>> {
         let mut bodies: Vec<(FileId, SyntaxNode)> = vec![];
         let mut missing = None;
-        for d in ids {
-            match self.body_of(*d) {
+        for d in ids.iter().flat_map(|d| self.aliased(*d)) {
+            match self.body_of(d) {
                 Ok(b)
                     if bodies
                         .iter()
@@ -5149,6 +5352,10 @@ impl<'a> Fx<'_, 'a, '_> {
                         // A literal or an aggregate: it must be one of the parameter's type.
                         let typed = self.type_of(a, Some(fty));
                         ok &= typed.is_ok_and(|aty| self.compatible(fty, &aty));
+                    } else if let Some(a) = a.as_ref().filter(|a| self.shared_literal(a)) {
+                        // `true` of two enumerations: the one of the parameter's type, if any.
+                        let typed = self.type_of(a, Some(fty));
+                        ok &= typed.is_ok_and(|aty| self.compatible(fty, &aty));
                     } else if let Some(a) = a.as_ref().filter(|a| !needs_ctx(a)) {
                         if self.dynamic_text(a) {
                             ok &= self.cx.cls(fty) == Cls::Str;
@@ -5163,6 +5370,21 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             let mut fits = fits.into_iter();
             candidates.retain(|_| fits.next().unwrap());
+        }
+        // The same profile declared twice around the call, like a method of a protected type
+        // and a subprogram of its package: the innermost one hides the others.
+        if candidates.len() > 1 && candidates.iter().all(|c| c.4 == candidates[0].4) {
+            let (file, at) = (self.cx.file, n.text_range());
+            let region = |c: &Candidate| {
+                let r = c.1.parent().filter(|_| c.0 == file)?.text_range();
+                r.contains_range(at).then_some(r.len())
+            };
+            if let Some(inner) = (0..candidates.len())
+                .filter_map(|i| Some((region(&candidates[i])?, i)))
+                .min()
+            {
+                candidates = vec![candidates.swap_remove(inner.1)];
+            }
         }
         if candidates.len() > 1 {
             return self.unsupported(
@@ -5259,11 +5481,20 @@ impl<'a> Fx<'_, 'a, '_> {
                     if self.cx.cls(fty) == Cls::Str
                         && !fty.constrained()
                         && self.dynamic_text(&a)
-                        && scratch(self.cx, |fx| Ok((fx.expr(&a, None)?.0, false))).is_err() =>
+                        && self.untyped(&a) =>
                 {
+                    // A subprogram that calls itself gets the text as a value.
+                    if (self.frames.iter()).any(|f| f.file == file && f.body == body.text_range()) {
+                        let (ty, v) = self.text_value(&a)?;
+                        let d = self.in_file(file, |fx| fx.decl_at(id))?;
+                        bound.push((d, Obj::At(v, ty), false));
+                        continue;
+                    }
                     // shortcut: the text is built where the parameter is used, and only a message or a
                     // `write` can use it; a variable changed in between shows its new value. Needs dynamic strings.
                     let d = self.in_file(file, |fx| fx.decl_at(id))?;
+                    // What an earlier call gave the parameter is not this text.
+                    self.cx.scope.remove(&d);
                     self.cx.texts.insert(d, (self.cx.file, a));
                     continue;
                 }
@@ -5329,6 +5560,28 @@ impl<'a> Fx<'_, 'a, '_> {
                 Obj::Prot(_) => (None, None),
             })
             .collect();
+        // Something new at each level, without end (a longer prefix, a count that grows):
+        // what changes is then a value of the simulation, and the code ends the recursion.
+        // The levels: the functions being compiled for this body around this one, then the
+        // calls expanded in this one.
+        let around = (self.cx.apart.iter())
+            .filter(|a| a.pending.is_some() && a.key.1 == file && a.key.2 == body.text_range())
+            .map(|a| &a.facts);
+        let here = (self.frames.iter())
+            .filter(|f| f.file == file && f.body == body.text_range())
+            .map(|f| &f.facts);
+        let levels: Vec<&Vec<(Option<Ty>, Option<i64>)>> = around.chain(here).collect();
+        let mut facts = facts;
+        if let (true, Some(last)) = (levels.len() >= RUNAWAY, levels.last()) {
+            for (fact, old) in facts.iter_mut().zip(last.iter()) {
+                if fact != old {
+                    let scalar = fact.0.take().filter(|t| !t.composite());
+                    *fact = (scalar, None);
+                }
+            }
+        }
+        let large = self.b.func.dfg.num_insts() > BUDGET;
+        let plain = large && self.plain_result(file, &body);
         let mut inside = self
             .frames
             .iter()
@@ -5338,17 +5591,47 @@ impl<'a> Fx<'_, 'a, '_> {
         // Nothing new: the code decides how deep the calls go. The subprogram is then
         // compiled apart, and called.
         let key = (self.proc, file, body.text_range());
-        let apart = self
-            .cx
-            .apart
-            .iter()
-            .position(|a| a.key == key && a.facts == facts);
-        if apart.is_some() || inside.any(|f| f.facts == facts) {
-            let apart = match apart {
-                Some(i) => self.cx.apart[i].clone(),
-                None => self.apart(n, key, facts, &bound, &body, formals.len())?,
+        let level = self.cx.scratches;
+        // A value tried at elaboration that needs a subprogram still being compiled around
+        // the trial: only the simulation can compute it.
+        let around = |a: &Apart| a.key == key && a.pending.is_some_and(|p| p != level);
+        if self.cx.probe.is_some() && self.cx.apart.iter().any(around) {
+            return Err("not known at elaboration".into());
+        }
+        // The protected object and the instances of generic packages that the body's
+        // names stand for: the code compiled apart is theirs alone.
+        let mut insts: Vec<(UnitId, DeclId)> =
+            self.cx.cur_inst.iter().map(|(g, i)| (*g, *i)).collect();
+        insts.sort();
+        let owner = (self.cx.objects.last().copied().unwrap_or(0), insts);
+        let apart = (self.cx.apart.iter()).position(|a| {
+            a.key == key
+                && a.facts == facts
+                && a.owner == owner
+                && a.pending.is_none_or(|p| p == level)
+        });
+        // A process that grows without end, each call expanded in the one before, takes
+        // minutes to compile: past a size, a call is one of a function, when it can be.
+        let heavy = plain && !self.cx.inline.contains(&(key, owner.clone()));
+        let recursive = inside.any(|f| f.facts == facts);
+        if apart.is_some() || recursive || heavy {
+            let made = match apart {
+                Some(i) => Ok(self.cx.apart[i].clone()),
+                // shortcut: a text of run-time length bound by name has no value to pass.
+                None if formals.len() != bound.len() => self.unsupported(
+                    n,
+                    "a text of run-time length given to a recursive subprogram",
+                ),
+                None => self.apart(n, key, facts.clone(), &bound, &body, &owner),
             };
-            return self.call_apart(&apart, bound);
+            match made {
+                Ok(apart) => return self.call_apart(&apart, bound),
+                // What a function cannot do (wait, take a signal) is expanded as before.
+                Err(_) if heavy && !recursive => {
+                    self.cx.inline.insert((key, owner));
+                }
+                Err(e) => return Err(e),
+            }
         }
         // The names of the body stand for this call's objects until it ends.
         let outer = again.then(|| {
@@ -5450,6 +5733,27 @@ impl<'a> Fx<'_, 'a, '_> {
         Ok(())
     }
 
+    /// Whether a function compiled apart gives the same result type as one expanded in
+    /// place: a procedure, a scalar, a string or an array of declared bounds.
+    // shortcut: an array of any bounds comes back from a function with the direction of
+    // its type, not of the value; carry the direction with the bounds to lift this.
+    fn plain_result(&mut self, file: FileId, body: &SyntaxNode) -> bool {
+        let mark = body
+            .children()
+            .next()
+            .and_then(|spec| after(&spec, K::RETURN_KW));
+        let Some(mark) = mark else {
+            return true;
+        };
+        match self.in_file(file, |fx| fx.prefix_ty(&mark)) {
+            Ok(Ty::Arr(a)) => {
+                a.base == self.cx.string || (a.len != UNCONSTRAINED && a.dynamic == 0)
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
     /// Compiles a subprogram as a function of its own. `bound` gives what the call that
     /// asks for it knows of the parameters; their values come in memory at each call.
     fn apart(
@@ -5459,32 +5763,42 @@ impl<'a> Fx<'_, 'a, '_> {
         facts: Vec<(Option<Ty>, Option<i64>)>,
         bound: &[(DeclId, Obj, bool)],
         body: &SyntaxNode,
-        formals: usize,
+        owner: &Owner,
     ) -> R<Apart> {
         let file = key.1;
-        if formals != bound.len() {
-            return self.unsupported(
-                n,
-                "a text of run-time length given to a recursive subprogram",
-            );
-        }
         let mut slots = vec![];
         let mut objs = vec![];
-        for (d, obj, _) in bound {
+        // The arrays whose length each call gives: where their address comes, and their type.
+        let mut late = vec![];
+        for ((d, obj, _), fact) in bound.iter().zip(&facts) {
             let (slot, obj) = match obj {
-                Obj::Const(..) => (None, obj.clone()),
-                Obj::Mem(_, ty) | Obj::At(_, ty) if !ty.dynamic() => {
+                Obj::Const(..) if fact.1.is_some() => (None, obj.clone()),
+                // A value that changes from call to call.
+                Obj::Const(_, ty) => {
+                    let at = self.cx.k.alloc(8) as usize;
+                    (Some((at, ty.clone(), false)), Obj::Mem(at, ty.clone()))
+                }
+                Obj::Mem(_, ty) | Obj::At(_, ty) if !ty.dynamic() && fact.0.is_some() => {
                     let at = self.cx.k.alloc(ty.size() as usize) as usize;
                     let out = matches!(obj, Obj::At(..));
                     (Some((at, ty.clone(), out)), Obj::Mem(at, ty.clone()))
                 }
-                // shortcut: values of a fixed size only; pass bounds and signals to the
-                // function when a design recurses on them.
+                // An array of any length: its address and its bounds come at each call.
+                Obj::Mem(_, Ty::Arr(a)) | Obj::At(_, Ty::Arr(a)) => {
+                    let at = self.cx.k.alloc(8) as usize;
+                    let ty = Ty::Arr(Rc::new(Arr {
+                        left: 0,
+                        len: 0,
+                        dynamic: self.cx.k.alloc(16) as usize,
+                        ..(**a).clone()
+                    }));
+                    late.push((*d, at, ty.clone()));
+                    slots.push(Some((at, ty, false)));
+                    continue;
+                }
+                // shortcut: no signals; pass them to the function when a design recurses on them.
                 _ => {
-                    return self.unsupported(
-                        n,
-                        "a signal, or a value whose size the code computes, given to a recursive subprogram",
-                    );
+                    return self.unsupported(n, "a signal given to a recursive subprogram");
                 }
             };
             slots.push(slot);
@@ -5530,6 +5844,8 @@ impl<'a> Fx<'_, 'a, '_> {
             frame: self.cx.k.add_frame(),
             slots,
             result: result.clone(),
+            pending: Some(self.cx.scratches),
+            owner: owner.clone(),
         };
         // Known before its body is compiled: the calls of itself are in there.
         let known = self.cx.apart.len();
@@ -5548,6 +5864,8 @@ impl<'a> Fx<'_, 'a, '_> {
         }
         let mut drv = std::mem::take(&mut self.drv);
         let range = body.text_range();
+        let level = self.cx.scratches;
+        self.cx.compiling.push(level);
         let done = function_at(self.cx, self.proc, Some(id), &mut drv, |fx| {
             let exit = fx.b.create_block();
             fx.frames.push(Frame {
@@ -5562,6 +5880,11 @@ impl<'a> Fx<'_, 'a, '_> {
                 facts,
                 text: false,
             });
+            for (d, at, ty) in late {
+                let address = fx.load_at(V::K(at as i64), &Ty::Int(0));
+                fx.cx.texts.remove(&d);
+                fx.cx.define(d, Obj::At(address, ty), false);
+            }
             fx.in_file(file, |fx| fx.body(body))?;
             fx.frames.pop();
             fx.jump_to_new(exit);
@@ -5576,18 +5899,27 @@ impl<'a> Fx<'_, 'a, '_> {
         });
         self.drv = drv;
         (self.cx.scope, self.cx.vars, self.cx.texts) = outer;
+        self.cx.compiling.pop();
         match done {
-            Ok((reads, _)) => self.reads.extend(reads),
+            Ok((reads, _)) => {
+                self.reads.extend(reads);
+                self.cx.settle(level)?;
+            }
             Err(e) => {
                 self.cx.apart.truncate(known);
+                let Cx {
+                    deferred, apart, ..
+                } = &mut *self.cx;
+                deferred.retain(|d| apart.iter().any(|a| a.id == d.1));
+                self.cx.settle(level)?;
                 return Err(format!("{e}\n  called from {}", self.loc_text(n)));
             }
         }
-        let slots: Vec<(usize, usize)> = apart
-            .slots
-            .iter()
-            .flatten()
-            .map(|(at, ty, _)| (*at, ty.size() as usize))
+        let slots: Vec<(usize, usize)> = (apart.slots.iter().flatten())
+            .flat_map(|(at, ty, _)| match ty.arr().filter(|a| a.dynamic != 0) {
+                Some(a) => vec![(*at, 8), (a.dynamic, 16)],
+                None => vec![(*at, ty.size() as usize)],
+            })
             .collect();
         self.cx.k.set_frame(apart.frame, &slots, from);
         Ok(apart)
@@ -5605,7 +5937,21 @@ impl<'a> Fx<'_, 'a, '_> {
         let mut outs = vec![];
         for ((_, obj, _), slot) in bound.into_iter().zip(&apart.slots) {
             let Some((at, ty, out)) = slot else { continue };
+            if let Some(formal) = ty.arr().filter(|a| a.dynamic != 0) {
+                let (from, actual) = match &obj {
+                    Obj::Mem(from, Ty::Arr(a)) => (V::K(*from as i64), a.clone()),
+                    Obj::At(from, Ty::Arr(a)) => (*from, a.clone()),
+                    _ => return Err("internal: this parameter is not an array in memory".into()),
+                };
+                let (left, _, len) = self.bounds(&actual);
+                let int = Ty::Int(0);
+                self.store(V::K(*at as i64), 0, &int, from);
+                self.store(V::K(formal.dynamic as i64), 0, &int, left);
+                self.store(V::K(formal.dynamic as i64), 8, &int, len);
+                continue;
+            }
             let v = match obj {
+                Obj::Const(k, _) => V::K(k),
                 Obj::Mem(from, _) if ty.composite() => V::K(from as i64),
                 Obj::Mem(from, _) => self.load_at(V::K(from as i64), ty),
                 Obj::At(from, _) => {
@@ -5751,6 +6097,20 @@ impl<'a> Fx<'_, 'a, '_> {
                     self.call(f, &[v, how]);
                     return Ok(());
                 }
+                // shortcut: `justify` of textio with its arguments by position.
+                if name == "justify" && !self.string_fn(n) {
+                    let args = args(n);
+                    let text = args.first().ok_or("internal: `justify` without a value")?;
+                    let mark = self.call(rt::rt_msg_mark as *const () as usize, &[]);
+                    self.msg(text)?;
+                    let mut rest = [V::K(0), V::K(0)];
+                    for (slot, arg) in rest.iter_mut().zip(&args[1..]) {
+                        *slot = self.expr(arg, None)?.1;
+                    }
+                    let helper = rt::rt_msg_justify as *const () as usize;
+                    self.call(helper, &[mark, rest[0], rest[1]]);
+                    return Ok(());
+                }
                 if let ([arg], true) = (
                     args(n).as_slice(),
                     image || text_radix(&name).is_some() && !self.string_fn(n),
@@ -5824,21 +6184,26 @@ impl<'a> Fx<'_, 'a, '_> {
             // length; a report inside such a function would mix with it. Needs dynamic strings.
             self.text_call = Some(n.text_range());
             let done = self.expr(n, None);
-            self.text_call = None;
+            // A function compiled apart, as it calls itself, gives its result as a value.
+            if self.text_call.take().is_some() {
+                let (ty, v) = done?;
+                let bytes = self.size_v(&ty);
+                self.call(rt::rt_msg_str as *const () as usize, &[v, bytes]);
+                return Ok(());
+            }
             return done.map(|_| ());
         }
-        let (ty, v) = self.expr(n, None)?;
+        // A bare character literal is a character.
+        let character = Ty::Enum(self.cx.character);
+        let bare = tokens(n).any(|t| t.kind() == K::CHAR_LITERAL);
+        let (ty, v) = self.expr(n, bare.then_some(&character))?;
         match (self.cx.cls(&ty), &ty) {
             (Cls::Str, _) => {
                 let bytes = self.size_v(&ty);
                 self.call(rt::rt_msg_str as *const () as usize, &[v, bytes])
             }
             (_, Ty::Enum(d)) if *d == self.cx.character => {
-                let table = self.cx.enum_table(*d)?;
-                self.call(
-                    rt::rt_msg_char as *const () as usize,
-                    &[v, V::K(table as i64)],
-                )
+                self.call(rt::rt_msg_code as *const () as usize, &[v])
             }
             _ => return self.err(n, "expected a string"),
         };
@@ -5880,7 +6245,7 @@ impl<'a> Fx<'_, 'a, '_> {
             let head = d.children().next().filter(|_| d.kind() == K::CALL_EXPR);
             let name = self.fn_name(head.as_ref().unwrap_or(&d));
             (d.kind() == K::ATTRIBUTE_NAME && name == "image")
-                || (head.is_some() && text_radix(&name).is_some())
+                || (head.is_some() && (text_radix(&name).is_some() || name == "justify"))
                 || (d.kind() == K::SELECTED_NAME && has(&d, K::ALL_KW))
                 || self.text_param(&d).is_some()
                 || self.string_fn(&d)
@@ -5949,9 +6314,10 @@ impl<'a> Fx<'_, 'a, '_> {
             None => V::K(0),
         };
         let loc = if must { self.loc } else { -1 };
+        let len = self.size_v(&ty);
         Ok(self.call(
             rt::rt_file_open as *const () as usize,
-            &[var, text, V::K(ty.size() as i64), mode, V::K(loc)],
+            &[var, text, len, mode, V::K(loc)],
         ))
     }
 
@@ -5960,7 +6326,7 @@ impl<'a> Fx<'_, 'a, '_> {
         // A bare character literal is a character.
         let character = Ty::Enum(self.cx.character);
         if self.text_param(n).is_some()
-            || self.string_fn(n)
+            || self.dynamic_text(n)
             || n.kind() == K::QUALIFIED_EXPR
                 && n.children()
                     .next()
@@ -5969,7 +6335,7 @@ impl<'a> Fx<'_, 'a, '_> {
             return self.msg(n);
         }
         let (ty, v) = self.expr(n, needs_ctx(n).then_some(&character))?;
-        let len = V::K(ty.size() as i64);
+        let len = self.size_v(&ty);
         match (self.cx.cls(&ty), &ty) {
             (Cls::Str, _) => self.call(rt::rt_msg_str as *const () as usize, &[v, len]),
             (Cls::Int, _) => self.call(rt::rt_msg_int as *const () as usize, &[v]),
@@ -5979,12 +6345,19 @@ impl<'a> Fx<'_, 'a, '_> {
                 rt::rt_msg_vec as *const () as usize,
                 &[v, len, V::K(hex as i64)],
             ),
+            (_, Ty::Enum(d)) if *d == self.cx.character => {
+                self.call(rt::rt_msg_code as *const () as usize, &[v])
+            }
             (_, Ty::Enum(d)) => {
                 let table = self.cx.enum_table(*d)?;
                 self.call(
                     rt::rt_msg_char as *const () as usize,
                     &[v, V::K(table as i64)],
                 )
+            }
+            // Characters are themselves, whatever the array type.
+            (_, Ty::Arr(a)) if a.elem == character => {
+                self.call(rt::rt_msg_str as *const () as usize, &[v, len])
             }
             (_, Ty::Arr(a)) if matches!(a.elem, Ty::Enum(_)) => {
                 let Ty::Enum(e) = a.elem else { unreachable!() };
@@ -6011,6 +6384,13 @@ impl<'a> Fx<'_, 'a, '_> {
             "write" | "hwrite" | "swrite" => {
                 argc(self, 2..=4)?;
                 let l = self.place(&args[0])?;
+                if l.ty == Ty::File && args.len() == 2 {
+                    // `write(f, text)` of a text file: the characters, and no end of line.
+                    let (_, f) = self.expr(&args[0], None)?;
+                    self.text(&args[1], false)?;
+                    self.call(rt::rt_file_write as *const () as usize, &[f, loc]);
+                    return Ok(true);
+                }
                 if !self.is_line(&l.ty) {
                     return self.unsupported(n, "`write` to a file that is not text");
                 }
@@ -6028,11 +6408,14 @@ impl<'a> Fx<'_, 'a, '_> {
                     &[l.addr, left, field],
                 );
             }
-            "writeline" | "readline" => {
+            "writeline" | "readline" | "tee" => {
                 argc(self, 2..=2)?;
                 let (_, f) = self.expr(&args[0], None)?;
                 let l = self.place(&args[1])?;
-                let helper = if name == "writeline" {
+                if name == "tee" {
+                    self.call(rt::rt_line_echo as *const () as usize, &[l.addr]);
+                }
+                let helper = if name != "readline" {
                     rt::rt_writeline as *const () as usize
                 } else {
                     rt::rt_readline as *const () as usize
@@ -7586,9 +7969,33 @@ impl<'a> Fx<'_, 'a, '_> {
                 if p.sig.is_some() || p.konst.is_some() {
                     return self.err(n, &format!("`{}` is not a variable", target.text()));
                 }
-                let (ty, v) = self.expr(&value, Some(&p.ty))?;
-                self.same_size(n, &ty, &p.ty)?;
-                self.store(p.addr, 0, &p.ty, v);
+                let assign = |fx: &mut Self, value: &SyntaxNode| -> R<()> {
+                    let (ty, v) = fx.expr(value, Some(&p.ty))?;
+                    fx.same_size(n, &ty, &p.ty)?;
+                    fx.store(p.addr, 0, &p.ty, v);
+                    Ok(())
+                };
+                if value.kind() != K::CONDITIONAL_EXPR {
+                    return assign(self, &value);
+                }
+                // `v := a when c else b`: values and conditions alternate, as the waveforms
+                // of a conditional signal assignment.
+                let items: Vec<SyntaxNode> = value.children().collect();
+                let end = self.b.create_block();
+                for pair in items.chunks(2) {
+                    if let [value, c] = pair {
+                        let (then, other) = (self.b.create_block(), self.b.create_block());
+                        let c = self.cond(c)?;
+                        self.branch(c, then, other);
+                        self.b.switch_to_block(then);
+                        assign(self, value)?;
+                        self.b.ins().jump(end, &[]);
+                        self.b.switch_to_block(other);
+                    } else {
+                        assign(self, &pair[0])?;
+                    }
+                }
+                self.jump_to_new(end);
                 Ok(())
             }
             K::IF_STMT => {
@@ -7823,13 +8230,25 @@ impl<'a> Fx<'_, 'a, '_> {
                 let ids = last_ident(&head)
                     .map(|t| self.targets(&t))
                     .unwrap_or_default();
-                if ids.first().is_some_and(|d| self.cx.std_name(*d).is_none()) {
+                let ids = self.or_methods(&head, ids);
+                let user: Vec<DeclId> = (ids.iter().copied())
+                    .filter(|d| self.cx.std_name(*d).is_none())
+                    .collect();
+                if !user.is_empty() && user.len() == ids.len() {
                     return self.on_object(&head, |fx| {
                         let Some(candidate) = fx.overload(n, &ids, &elements(&callee))? else {
                             return fx.err(n, "no procedure accepts these arguments");
                         };
                         fx.expand(n, candidate).map(|_| ())
                     });
+                }
+                // A procedure of the packages has the name too (`writeline`): the design's
+                // own when its parameters fit the call.
+                if !user.is_empty()
+                    && let Ok(Some(candidate)) =
+                        self.overload_of(n, &user, &elements(&callee), false, true)
+                {
+                    return self.expand(n, candidate).map(|_| ());
                 }
                 let name = last_ident(&head)
                     .map(|t| identifier_key(t.text()))
@@ -8307,6 +8726,13 @@ pub fn build(
         inst_subs: Default::default(),
         last_inst: None,
         prot_inst: HashMap::new(),
+        scratches: 0,
+        objects: vec![],
+        inline: HashSet::new(),
+        compiling: vec![],
+        deferred: vec![],
+        making: vec![],
+        partial: vec![],
         texts: HashMap::new(),
         apart: vec![],
         given: HashMap::new(),

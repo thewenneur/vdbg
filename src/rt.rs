@@ -88,6 +88,8 @@ pub struct Net {
     pub drivers: Vec<u32>,
     pub waits: Vec<u32>,
     pub resolved: bool,
+    /// Of a record: the bytes that are std_ulogic elements, resolved though the net is not.
+    pub logic: Vec<bool>,
     /// The elements that a resolution function of the design computes from their drivers.
     pub user: Vec<Resolve>,
     dirty: bool,
@@ -538,6 +540,7 @@ impl Kernel {
             drivers: vec![],
             waits: vec![],
             resolved,
+            logic: vec![],
             user: vec![],
             dirty: false,
             watch: false,
@@ -1604,7 +1607,7 @@ impl Kernel {
                             let (v, i) = (drv.val[b - drv.base], b - lo);
                             if owner[i] == NONE {
                                 new[i] = v;
-                            } else if net.resolved {
+                            } else if net.resolved || net.logic.get(b) == Some(&true) {
                                 new[i] = RESOLVE[new[i] as usize * 9 + v as usize];
                             } else if d < owner[i] {
                                 new[i] = v;

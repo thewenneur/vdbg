@@ -19,6 +19,8 @@
 -- Compiling architecture a
 -- Compiling entity rs5
 -- Compiling architecture a
+-- Compiling entity rs6
+-- Compiling architecture a
 # Loading rs1
 # ** Note: start, done=3
 #    Time: 0 ns  Iteration: 0  Process: /rs1/p1 File: <tests>/resolution.vhd(33)
@@ -88,3 +90,8 @@
 #    Time: 63 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)
 # ** Note: clk '1' 65 ns
 #    Time: 65 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)
+# Loading rs6
+# ** Note: 'X'014
+#    Time: 1 ns  Iteration: 0  Process: /rs6/line__243 File: <tests>/resolution.vhd(246)
+# ** Note: '0'Z14
+#    Time: 2 ns  Iteration: 0  Process: /rs6/line__243 File: <tests>/resolution.vhd(249)

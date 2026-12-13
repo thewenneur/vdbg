@@ -3565,12 +3565,19 @@ pub extern "C" fn rt_vl_msg(kind: i64, p: i64, len: i64, signed: i64, plain: i64
         b'c' => decode(v, false)
             .map_or('?', |n| n as u8 as char)
             .to_string(),
-        b's' => v
-            .chunks(8)
-            .filter_map(|c| decode(c, false))
-            .filter(|&n| n != 0)
-            .map(|n| n as u8 as char)
-            .collect(),
+        b's' => {
+            // `signed`: a vector that is no `string`, whose zeros at the left are spaces.
+            let chars: Vec<u8> = (v.rchunks(8).rev())
+                .map(|c| decode(c, false).unwrap_or(0) as u8)
+                .collect();
+            let lead = chars.iter().take_while(|&&c| c == 0).count();
+            let pad = if signed != 0 { lead } else { 0 };
+            let rest = chars[lead..]
+                .iter()
+                .filter(|&&c| c != 0)
+                .map(|&c| c as char);
+            " ".repeat(pad) + &rest.collect::<String>()
+        }
         b't' => {
             // A time, in the precision of `timescale.
             let t = decode(v, false).map_or("x".into(), |n| {
@@ -3635,6 +3642,183 @@ pub extern "C" fn rt_vl_print(newline: i64, to: i64) -> i64 {
         lines.split('\n').for_each(|line| crate::out!("# {line}"));
     }
     *k.line.borrow_mut() = open.to_string();
+    0
+}
+
+/// The functions of Verilog on real numbers, by their place here.
+pub const REAL_FNS: [&str; 20] = [
+    "$sqrt", "$ln", "$log10", "$exp", "$floor", "$ceil", "$sin", "$cos", "$tan", "$asin", "$acos",
+    "$atan", "$sinh", "$cosh", "$tanh", "$pow", "$atan2", "$hypot", "$asinh", "$acosh",
+];
+
+pub fn real_fn(code: i64, a: f64, b: f64) -> f64 {
+    match code {
+        0 => a.sqrt(),
+        1 => a.ln(),
+        2 => a.log10(),
+        3 => a.exp(),
+        4 => a.floor(),
+        5 => a.ceil(),
+        6 => a.sin(),
+        7 => a.cos(),
+        8 => a.tan(),
+        9 => a.asin(),
+        10 => a.acos(),
+        11 => a.atan(),
+        12 => a.sinh(),
+        13 => a.cosh(),
+        14 => a.tanh(),
+        15 => a.powf(b),
+        16 => a.atan2(b),
+        17 => a.hypot(b),
+        18 => a.asinh(),
+        _ => a.acosh(),
+    }
+}
+
+/// `op`: 0 + 1 - 2 * 3 / 4 ** 5 %.
+pub fn real_op(op: i64, a: f64, b: f64) -> f64 {
+    match op {
+        0 => a + b,
+        1 => a - b,
+        2 => a * b,
+        3 => a / b,
+        4 => a.powf(b),
+        _ => a % b,
+    }
+}
+
+/// `code`: == != < <= > >= === !==.
+pub fn real_compare(code: i64, a: f64, b: f64) -> bool {
+    match code {
+        0 | 6 => a == b,
+        1 | 7 => a != b,
+        2 => a < b,
+        3 => a <= b,
+        4 => a > b,
+        _ => a >= b,
+    }
+}
+
+fn real(bits: i64) -> f64 {
+    f64::from_bits(bits as u64)
+}
+
+pub extern "C" fn rt_vl_rbin(op: i64, a: i64, b: i64) -> i64 {
+    real_op(op, real(a), real(b)).to_bits() as i64
+}
+
+pub extern "C" fn rt_vl_rfn(code: i64, a: i64, b: i64) -> i64 {
+    real_fn(code, real(a), real(b)).to_bits() as i64
+}
+
+pub extern "C" fn rt_vl_rcmp(code: i64, a: i64, b: i64) -> i64 {
+    real_compare(code, real(a), real(b)) as i64
+}
+
+/// `c` as `rt_vl_cond` gives it: `a` when true.
+pub extern "C" fn rt_vl_rsel(c: i64, a: i64, b: i64) -> i64 {
+    if c == 1 { a } else { b }
+}
+
+/// A vector as a real number. `how`: 0 an unsigned integer, 1 a signed one, 2 the 64 bits
+/// of a real number. Unknown bits give 0.
+pub extern "C" fn rt_vl_to_real(src: i64, len: i64, how: i64) -> i64 {
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    let v = decode(unsafe { bytes(src, len) }, how == 1);
+    match how {
+        2 => v.unwrap_or(0) as i64,
+        _ => (v.unwrap_or(0) as f64).to_bits() as i64,
+    }
+}
+
+/// A real number into a vector. `how`: 0 rounded, 1 cut towards zero, 2 its 64 bits.
+pub extern "C" fn rt_vl_from_real(dst: i64, dlen: i64, x: i64, how: i64) -> i64 {
+    let v = match how {
+        0 => real(x).round() as i128,
+        1 => real(x).trunc() as i128,
+        _ => x as u64 as i128,
+    };
+    // SAFETY: compiled code passes a buffer of `dlen` bytes.
+    encode(unsafe { bytes_mut(dst, dlen) }, v);
+    0
+}
+
+/// `$realtime`: the time in the unit of `timescale, with its fraction.
+pub extern "C" fn rt_vl_realtime() -> i64 {
+    let k = k();
+    (k.now as f64 / k.vl_scale.0.max(1) as f64).to_bits() as i64
+}
+
+/// A delay that is a real number of units, in femtoseconds.
+pub extern "C" fn rt_vl_rdelay(x: i64, unit: i64) -> i64 {
+    (real(x) * unit as f64).round().max(0.0) as i64
+}
+
+/// `%e` as C prints it: `1.500000e+00`.
+fn c_exp(x: f64, digits: usize) -> String {
+    let text = format!("{x:.digits$e}");
+    let (mantissa, exp) = text.split_once('e').unwrap_or((&text, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    format!(
+        "{mantissa}e{}{:02}",
+        if exp < 0 { '-' } else { '+' },
+        exp.abs()
+    )
+}
+
+/// `%f`, `%e` and `%g` of a real number, as C prints them. `digits`: -1 for the usual 6.
+pub fn c_real(kind: u8, x: f64, wide: usize, digits: i64) -> String {
+    let p = if digits < 0 { 6 } else { digits as usize };
+    let text = match kind {
+        b'f' => format!("{x:.p$}"),
+        b'e' => c_exp(x, p),
+        _ => {
+            // The shorter of the two, without the zeros at the end.
+            let p = p.max(1);
+            let exp: i32 = c_exp(x, p - 1)
+                .rsplit('e')
+                .next()
+                .and_then(|e| e.parse().ok())
+                .unwrap_or(0);
+            let trim = |t: &str| match t.contains('.') {
+                true => t.trim_end_matches('0').trim_end_matches('.').to_string(),
+                false => t.to_string(),
+            };
+            if x == 0.0 {
+                "0".to_string()
+            } else if exp < -4 || exp >= p as i32 {
+                let e = c_exp(x, p - 1);
+                let (mantissa, exp) = e.split_once('e').unwrap_or((&e, ""));
+                format!("{}e{exp}", trim(mantissa))
+            } else {
+                trim(&format!("{x:.*}", (p as i32 - 1 - exp).max(0) as usize))
+            }
+        }
+    };
+    format!("{text:>wide$}")
+}
+
+/// `$sformatf`: what was added to the message since `mark`, as a text at the right of the
+/// `len` bits at `dst`, with zeros before it.
+pub extern "C" fn rt_vl_msg_bits(mark: i64, dst: i64, len: i64) -> i64 {
+    let text = k().msg.split_off(mark as usize);
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    let dst = unsafe { bytes_mut(dst, len) };
+    dst.fill(2);
+    let bits = text
+        .chars()
+        .flat_map(|c| (0..8).rev().map(move |i| 2 + ((c as u8 >> i) & 1)));
+    let bits: Vec<u8> = bits.collect();
+    let n = bits.len().min(dst.len());
+    let at = dst.len() - n;
+    dst[at..].copy_from_slice(&bits[bits.len() - n..]);
+    0
+}
+
+pub extern "C" fn rt_vl_msg_real(kind: i64, x: i64, wide: i64, digits: i64) -> i64 {
+    k().msg
+        .push_str(&c_real(kind as u8, real(x), wide.max(0) as usize, digits));
     0
 }
 

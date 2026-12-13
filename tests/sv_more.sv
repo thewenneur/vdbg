@@ -1,5 +1,5 @@
 // `fork` with `join`, `join_any` and `join_none`, `assert`, supply nets, wires that are
-// not declared. `fork_tb` prints the same lines as Icarus Verilog 12.
+// not declared, strings. `fork_tb` and `string_tb` print the same lines as Icarus Verilog 12.
 
 module more_parity (input [3:0] a, output o);
   assign o = ^a;
@@ -68,5 +68,21 @@ module assert_tb;
     $error("e %h", a);
     #1 $fatal(1, "f %0d", a);
     $display("never");
+  end
+endmodule
+
+module string_tb;
+  string s, u = "init"; string name = "abc"; int n = 5; real r = 2.5; logic [8*6-1:0] old;
+  function string tag(input string a, input int i); tag = $sformatf("%s[%0d]", a, i); endfunction
+  initial begin
+    s = "hello"; $display("%s|%s|%s", s, u, name); $display(s);
+    s = $sformatf("%s-%0d-%0.1f-%h", name, n, r, 8'hab); $display("%s", s);
+    if (s == "abc-5-2.5-ab") $display("eq"); if (name != "abd") $display("ne");
+    u = s; $display("%s", u);
+    $sformat(s, "n=%0d", n + 1); $display("%s", s);
+    $swrite(old, "x%0d", n); $display("%s|", old);
+    $display("%s %s", tag("sig", 3), tag(name, n));
+    u = ""; if (u == "") $display("empty");
+    $display("[%s]", $sformatf("%0d%%", 50));
   end
 endmodule

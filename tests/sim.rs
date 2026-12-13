@@ -523,11 +523,18 @@ fn verilog_more() {
     }
 }
 
+/// Real numbers in Verilog: the lines of Icarus Verilog 12.
+#[test]
+fn verilog_real() {
+    check_verilog("verilog_real", "real_tb", false);
+}
+
 /// `fork` and `join`, `assert`, `$error` and its kin, supply nets, implicit wires.
 #[test]
 fn systemverilog_more() {
     check_verilog("sv_more", "fork_tb", false);
     check_verilog("sv_more", "assert_tb", false);
+    check_verilog("sv_more", "string_tb", false);
 }
 
 /// SystemVerilog for RTL (packages, `typedef`, `enum`, packed structs, casts, `inside`,

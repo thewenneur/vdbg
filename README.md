@@ -118,7 +118,9 @@ written for ModelSim still runs.
   processes and assignments too (**Data flow**). A double click on a block
   goes into it. **-** and **+**, or Ctrl and the wheel, change the scale
   of the drawing, and **Fit** shows it whole. The theme, the short names,
-  that scale and the detached panes are kept for the next time. The value of a signal at the cursor is beside its name on its wire, and in
+  that scale and the detached panes are kept for the next time. The arrow at
+  the left goes up to the scope that holds the one shown, and a view the
+  scope does not have (no instance, or no process) is greyed. The value of a signal at the cursor is beside its name on its wire, and in
   the text under the pointer on its name or its port; a click there adds
   the signal to the waves. The diagrams are placed by vfl-doc from the source, VHDL
   or Verilog.

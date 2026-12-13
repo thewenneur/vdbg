@@ -1,0 +1,23 @@
+# vsim -c -do do <tests>/generic_packages.do <tests>
+-- Compiling package gp
+-- Compiling package body gp
+-- Compiling package gp8
+-- Compiling package gp4
+-- Compiling entity gp1
+-- Compiling architecture a
+-- Compiling package gq
+-- Compiling package body gq
+-- Compiling package q8
+-- Compiling package q3
+-- Compiling entity gq1
+-- Compiling architecture a
+# Loading gp1
+# ** Note: 255 8 15 15 3
+#    Time: 0 ns  Iteration: 0  Process: /gp1/line__18 File: <tests>/generic_packages.vhd(19)
+# Loading gq1
+# ** Note: 44 6 8 3
+#    Time: 0 ns  Iteration: 0  Process: /gq1/line__56 File: <tests>/generic_packages.vhd(60)
+# ** Note: eight8'0' q3'Z' 1 2 255
+#    Time: 0 ns  Iteration: 0  Process: /gq1/line__56 File: <tests>/generic_packages.vhd(61)
+# ** Note: 1 0 255 8
+#    Time: 1 ns  Iteration: 0  Process: /gq1/line__56 File: <tests>/generic_packages.vhd(63)

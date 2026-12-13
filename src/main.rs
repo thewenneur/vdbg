@@ -385,10 +385,23 @@ fn design_units(text: &str, std: Standard) -> Vec<(String, std::ops::Range<usize
 
 /// The bodies of the packages of ieee that vdbg compiles as it does a design (IEEE's own
 /// text, Apache 2.0): see `SOURCED` in the code generator.
-const BODIES: [(&str, &str); 1] = [(
-    "math_complex",
-    include_str!("../ieee/math_complex-body.vhdl"),
-)];
+const BODIES: [(&str, &[&str], &str); 3] = [
+    (
+        "math_complex",
+        &["math_complex"],
+        include_str!("../ieee/math_complex-body.vhdl"),
+    ),
+    (
+        "float_generic_pkg",
+        &["float_pkg", "float_generic_pkg"],
+        include_str!("../ieee/float_generic_pkg-body.vhdl"),
+    ),
+    (
+        "fixed_generic_pkg",
+        &["fixed_pkg", "fixed_generic_pkg"],
+        include_str!("../ieee/fixed_generic_pkg-body.vhdl"),
+    ),
+];
 
 fn analyze(
     files: &[(String, Standard, PathBuf)],
@@ -454,9 +467,11 @@ fn analyze(
     }
     // The packages of ieee that come as VHDL: a design that names one gets its body, unless
     // it compiled its own.
-    for (name, text) in BODIES {
+    for (name, words, text) in BODIES {
         let named = |t: &str| {
-            (t.as_bytes().windows(name.len())).any(|w| w.eq_ignore_ascii_case(name.as_bytes()))
+            words.iter().any(|word| {
+                (t.as_bytes().windows(word.len())).any(|w| w.eq_ignore_ascii_case(word.as_bytes()))
+            })
         };
         let own = format!("package body {name}");
         if inputs.iter().any(|i| named(&i.text)) && !units.iter().flatten().any(|u| u.0 == own) {

@@ -231,7 +231,14 @@ enum Cls {
 
 /// The packages of ieee that are compiled from their own bodies, as those of a design are:
 /// nothing of them is built in.
-const SOURCED: [&str; 1] = ["math_complex"];
+const SOURCED: [&str; 6] = [
+    "math_complex",
+    "fixed_float_types",
+    "fixed_generic_pkg",
+    "fixed_pkg",
+    "float_generic_pkg",
+    "float_pkg",
+];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
@@ -277,7 +284,19 @@ struct Cx<'a> {
     funcs: Vec<(FuncId, u32)>,
     enum_tables: HashMap<DeclId, u32>,
     /// Package constants, computed at their first use.
-    globals: HashMap<DeclId, Obj>,
+    /// The objects of packages; those of a generic package are kept for each instance.
+    globals: HashMap<(Option<DeclId>, DeclId), Obj>,
+    /// The generic packages: the unit of each, by the file and place of its declaration
+    /// and of its body.
+    generic_pkgs: HashMap<(FileId, usize), UnitId>,
+    /// The body of each subprogram that was looked for.
+    bodies: std::cell::RefCell<HashMap<DeclId, R<(FileId, SyntaxNode)>>>,
+    /// The instance whose code is being compiled, for each generic package.
+    cur_inst: HashMap<UnitId, DeclId>,
+    /// What the generic map of an instance of a package gives.
+    inst_maps: HashMap<DeclId, Rc<HashMap<String, Obj>>>,
+    /// The instances of the generic packages, found once.
+    instances: Option<Rc<Vec<(DeclId, UnitId)>>>,
     /// Objects in memory whose value is only known when the simulation runs.
     vars: HashSet<DeclId>,
     /// While code that must run at elaboration is compiled: what it declares itself, and
@@ -477,12 +496,12 @@ fn elements(call: &SyntaxNode) -> Vec<SyntaxNode> {
 
 /// A subprogram specification, to match a declaration with its body.
 fn spec_key(subprogram: &SyntaxNode) -> String {
-    let spec = subprogram
-        .children()
-        .next()
-        .map(|s| s.text().to_string())
-        .unwrap_or_default();
-    spec.to_ascii_lowercase().split_whitespace().collect()
+    // Its words without the comments, which a body need not repeat.
+    let words = (subprogram.children().next().into_iter())
+        .flat_map(|s| s.descendants_with_tokens())
+        .filter_map(|e| e.into_token())
+        .filter(|t| !t.kind().is_trivia());
+    words.map(|t| t.text().to_ascii_lowercase()).collect()
 }
 
 /// Expressions whose type comes from where they are used.
@@ -721,6 +740,29 @@ impl<'a> Cx<'a> {
     }
 
     /// The entity, architecture, ... node of a design unit.
+    /// The generic package that declares `d`, in its declaration or in its body.
+    fn generic_of(&self, d: DeclId) -> Option<UnitId> {
+        if self.generic_pkgs.is_empty() {
+            return None;
+        }
+        let u = self.an.units().get(d.unit as usize)?;
+        self.generic_pkgs.get(&(u.file, u.index)).copied()
+    }
+
+    fn global(&self, d: DeclId) -> Option<&Obj> {
+        let inst = self
+            .generic_of(d)
+            .and_then(|g| self.cur_inst.get(&g).copied());
+        self.globals.get(&(inst, d))
+    }
+
+    fn set_global(&mut self, d: DeclId, obj: Obj) {
+        let inst = self
+            .generic_of(d)
+            .and_then(|g| self.cur_inst.get(&g).copied());
+        self.globals.insert((inst, d), obj);
+    }
+
     fn unit_node(&self, unit: UnitId) -> R<SyntaxNode> {
         let info = &self.an.units()[unit as usize];
         let mut units = self.roots[info.file as usize]
@@ -1480,6 +1522,69 @@ impl<'a> Fx<'_, 'a, '_> {
         self.b.ins().brif(c, then, &[], other, &[]);
     }
 
+    /// The type of an expression where it stands, with code that never runs: it goes to
+    /// a block that nothing jumps to, so it may use the values of the code around.
+    fn type_of(&mut self, n: &SyntaxNode, want: Option<&Ty>) -> R<Ty> {
+        if let (None, Some(ty)) = (want, self.result_ty(n)) {
+            return Ok(ty);
+        }
+        let (next, aside) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(aside);
+        let (reads, temps, dead, frames) =
+            (self.reads.len(), self.temps, self.dead, self.frames.len());
+        let ty = self.expr(n, want).map(|(ty, _)| ty);
+        self.reads.truncate(reads);
+        self.frames.truncate(frames);
+        (self.temps, self.dead) = (temps, dead);
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.ins().return_(&[zero]);
+        self.b.switch_to_block(next);
+        ty
+    }
+
+    /// The type that a call of a function or operator of the design returns, from its
+    /// declaration alone: its body is not compiled for that. The bounds are not known.
+    fn result_ty(&mut self, n: &SyntaxNode) -> Option<Ty> {
+        let user = |fx: &Self, t: &SyntaxToken| -> Option<Vec<DeclId>> {
+            let ids = fx.targets(t);
+            let all = !ids.is_empty()
+                && ids.iter().all(|d| {
+                    fx.cx.std_name(*d).is_none()
+                        && (fx.cx.an.decl(*d)).is_some_and(|x| x.kind == DeclKind::Function)
+                });
+            all.then_some(ids)
+        };
+        let candidate = match n.kind() {
+            K::PAREN_EXPR => return self.result_ty(&n.children().next()?),
+            K::CALL_EXPR => {
+                let head = n.children().next()?;
+                let ids = user(self, &last_ident(&head)?)?;
+                self.overload(n, &ids, &elements(n)).ok()??
+            }
+            K::BINARY_EXPR | K::UNARY_EXPR => {
+                let ids = user(self, &tokens(n).next()?)?;
+                let operands: Vec<SyntaxNode> = n.children().collect();
+                self.overload_of(n, &ids, &operands, true, false).ok()??
+            }
+            _ => return None,
+        };
+        let (file, body) = (candidate.0, candidate.1);
+        let mark = after(&body.children().next()?, K::RETURN_KW)?;
+        let inst = self.callee_instance(n, file, &body).ok()?;
+        let outer = inst.map(|(g, inst)| (g, self.cx.cur_inst.insert(g, inst)));
+        let ty = self.in_file(file, |fx| match fx.target(&mark) {
+            Some((d, _)) => fx.mark(d),
+            None => Err("no type".into()),
+        });
+        match outer {
+            Some((g, Some(o))) => self.cx.cur_inst.insert(g, o),
+            Some((g, None)) => self.cx.cur_inst.remove(&g),
+            None => None,
+        };
+        ty.ok()
+    }
+
     fn jump_to_new(&mut self, target: Block) {
         self.b.ins().jump(target, &[]);
         self.b.switch_to_block(target);
@@ -1492,6 +1597,22 @@ impl<'a> Fx<'_, 'a, '_> {
     }
 
     /// The type a type mark denotes.
+    /// `mark` for the type that the name `n` means: one of a generic package is that of
+    /// the instance.
+    fn mark_at(&mut self, n: &SyntaxNode, d: DeclId) -> R<Ty> {
+        let Some(g) = self.cx.generic_of(d) else {
+            return self.mark(d);
+        };
+        let inst = self.instance_for(n, g)?;
+        let outer = self.cx.cur_inst.insert(g, inst);
+        let ty = self.mark(d);
+        match outer {
+            Some(o) => self.cx.cur_inst.insert(g, o),
+            None => self.cx.cur_inst.remove(&g),
+        };
+        ty
+    }
+
     fn mark(&mut self, d: DeclId) -> R<Ty> {
         let decl = self.cx.decl(d)?;
         let node = self.decl_node(decl, &[K::TYPE_DECL, K::SUBTYPE_DECL, K::ALIAS_DECL])?;
@@ -1628,7 +1749,7 @@ impl<'a> Fx<'_, 'a, '_> {
         let Some((d, _)) = self.target(&mark) else {
             return self.err(&mark, "unknown type");
         };
-        let mut ty = self.mark(d)?;
+        let mut ty = self.mark_at(&mark, d)?;
         if let [first, rest @ ..] = constraints.as_slice() {
             ty = self.constrain(&ty, first.as_ref(), rest)?;
         }
@@ -1722,7 +1843,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     DeclKind::Type | DeclKind::IncompleteType | DeclKind::Subtype
                 ) && n.kind() != K::CALL_EXPR =>
             {
-                self.mark(d)
+                self.mark_at(n, d)
             }
             _ => {
                 // The type of an object is known whatever its value is.
@@ -2060,8 +2181,26 @@ impl<'a> Fx<'_, 'a, '_> {
                     fixed: (0, ty.extent()),
                     frozen: false,
                 };
-                let obj = match self.cx.scope.get(&d).or(self.cx.globals.get(&d)).cloned() {
+                if let Some(g) = self.cx.generic_of(d) {
+                    // Something of a generic package: that of the instance the name means.
+                    let inst = self.instance_for(n, g)?;
+                    if self.cx.cur_inst.get(&g) != Some(&inst) {
+                        let outer = self.cx.cur_inst.insert(g, inst);
+                        let place = self.place(n);
+                        match outer {
+                            Some(o) => self.cx.cur_inst.insert(g, o),
+                            None => self.cx.cur_inst.remove(&g),
+                        };
+                        return place;
+                    }
+                }
+                let obj = match self.cx.scope.get(&d).or(self.cx.global(d)).cloned() {
                     Some(obj) => obj,
+                    None if matches!(decl.kind, DeclKind::Generic { .. })
+                        && self.cx.generic_of(d).is_some() =>
+                    {
+                        self.package_generic(n, d, decl)?
+                    }
                     None if decl.kind == DeclKind::Constant => {
                         // A package constant: computed once, at its first use.
                         let mut node = self.decl_node(decl, &[K::CONSTANT_DECL])?;
@@ -2091,7 +2230,7 @@ impl<'a> Fx<'_, 'a, '_> {
                             let ty = fx.subtype(&ind)?;
                             fx.eager(Some(&ty), &init)
                         })?;
-                        self.cx.globals.insert(d, obj.clone());
+                        self.cx.set_global(d, obj.clone());
                         obj
                     }
                     None if self.cx.std_name(d) == Some("output") => Obj::Const(-1, Ty::File),
@@ -2265,10 +2404,14 @@ impl<'a> Fx<'_, 'a, '_> {
                             self.ibin(Op::Sub, i, left)
                         };
                         let pos = match (pos, len) {
-                            (V::K(k), V::K(len)) if k < 0 || k >= len => {
+                            // In a subprogram the code may never run (a test of the
+                            // length before it): the check is left to the run.
+                            (V::K(k), V::K(len))
+                                if (k < 0 || k >= len) && self.frames.is_empty() =>
+                            {
                                 return self.err(n, "index out of the array's range");
                             }
-                            (V::K(_), V::K(_)) => pos,
+                            (V::K(k), V::K(len)) if k >= 0 && k < len => pos,
                             _ => self.call(
                                 rt::rt_index as *const () as usize,
                                 &[pos, len, V::K(self.loc)],
@@ -2486,7 +2629,7 @@ impl<'a> Fx<'_, 'a, '_> {
                             DeclKind::Type | DeclKind::IncompleteType | DeclKind::Subtype
                         ) =>
                     {
-                        let to = self.mark(d)?;
+                        let to = self.mark_at(&head, d)?;
                         let [arg] = args(n).try_into().map_err(|_| {
                             self.loc_text(n) + ": a type conversion takes one value"
                         })?;
@@ -2912,7 +3055,7 @@ impl<'a> Fx<'_, 'a, '_> {
         if user.is_empty() {
             return Ok(None);
         }
-        match self.overload_of(n, &user, operands, true) {
+        match self.overload_of(n, &user, operands, true, false) {
             Ok(Some(candidate)) => self.expand(n, candidate),
             _ => Ok(None),
         }
@@ -4073,11 +4216,12 @@ impl<'a> Fx<'_, 'a, '_> {
                 argc(self, 1)?;
                 let (ty, v) = self.expr(&args[0], None)?;
                 let signed = vector(self, &ty)?;
+                let size = self.size_v(&ty);
                 Ok((
                     Ty::Int(i64::MIN),
                     self.call(
                         rt::rt_num_to_int as *const () as usize,
-                        &[v, V::K(ty.size() as i64), V::K(signed)],
+                        &[v, size, V::K(signed)],
                     ),
                 ))
             }
@@ -4112,7 +4256,8 @@ impl<'a> Fx<'_, 'a, '_> {
                 let (ty, v) = self.expr(&args[0], None)?;
                 let signed = vector(self, &ty)?;
                 let (_, count) = self.expr(&args[1], None)?;
-                let out = self.temp(ty.size());
+                let size = self.size_v(&ty);
+                let out = self.temp_v(size);
                 let right = V::K(
                     ["shift_left", "shift_right", "rotate_left", "rotate_right"]
                         .iter()
@@ -4121,7 +4266,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 );
                 self.call(
                     rt::rt_num_shift as *const () as usize,
-                    &[right, out, v, V::K(ty.size() as i64), V::K(signed), count],
+                    &[right, out, v, size, V::K(signed), count],
                 );
                 Ok((ty, out))
             }
@@ -4203,14 +4348,15 @@ impl<'a> Fx<'_, 'a, '_> {
                     rt::rt_num_to_int as *const () as usize,
                     &[count, csize, V::K(0)],
                 );
-                let out = self.temp(ty.size());
+                let size = self.size_v(&ty);
+                let out = self.temp_v(size);
                 self.call(
                     rt::rt_num_shift as *const () as usize,
                     &[
                         V::K((name == "shr") as i64),
                         out,
                         v,
-                        V::K(ty.size() as i64),
+                        size,
                         V::K(signed),
                         count,
                     ],
@@ -4254,7 +4400,7 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             Ok(Obj::Mem(at as usize, ty))
         })?;
-        self.cx.globals.insert(d, obj.clone());
+        self.cx.set_global(d, obj.clone());
         self.cx.vars.insert(d);
         Ok(obj)
     }
@@ -4321,7 +4467,7 @@ impl<'a> Fx<'_, 'a, '_> {
         let Some((d, decl)) = self.target(n) else {
             return Ok(None);
         };
-        let known = self.cx.scope.get(&d).or(self.cx.globals.get(&d)).cloned();
+        let known = self.cx.scope.get(&d).or(self.cx.global(d)).cloned();
         let obj = match known {
             Some(obj) => obj,
             None if decl.kind == DeclKind::Variable => self.package_variable(d, decl)?,
@@ -4433,7 +4579,9 @@ impl<'a> Fx<'_, 'a, '_> {
         if let Some(at) = std.iter().position(|d| self.takes(*d, given)) {
             std.swap(0, at);
         }
-        match self.overload(n, &user, &call.map(elements).unwrap_or_default()) {
+        // With a function of the packages of the same name, the types decide.
+        let elements = call.map(elements).unwrap_or_default();
+        match self.overload_of(n, &user, &elements, false, !std.is_empty()) {
             Ok(Some(candidate)) => {
                 let result = self.expand(n, candidate)?;
                 result.ok_or_else(|| {
@@ -4457,6 +4605,16 @@ impl<'a> Fx<'_, 'a, '_> {
 
     /// The body of a subprogram, and its file.
     fn body_of(&self, d: DeclId) -> R<(FileId, SyntaxNode)> {
+        // Found once: a package body is searched for the specification of each.
+        if let Some(found) = self.cx.bodies.borrow().get(&d) {
+            return found.clone();
+        }
+        let found = self.find_body(d);
+        self.cx.bodies.borrow_mut().insert(d, found.clone());
+        found
+    }
+
+    fn find_body(&self, d: DeclId) -> R<(FileId, SyntaxNode)> {
         let decl = self.cx.decl(d)?;
         let node = self.decl_node(decl, &[K::SUBPROGRAM_BODY, K::SUBPROGRAM_DECL])?;
         if node.kind() == K::SUBPROGRAM_BODY {
@@ -4486,6 +4644,164 @@ impl<'a> Fx<'_, 'a, '_> {
         found.ok_or_else(|| format!("no body found for the subprogram `{}`", decl.name))
     }
 
+    /// The instance of the generic package `g` that the name `n` means: the one written
+    /// before it (`inst.name`), else the one whose code is being compiled, else the only
+    /// one, or the only one that a `use` clause of this file names.
+    // shortcut: vfl gives a name of an instance the declaration of the generic package,
+    // not the instance it came through; ask vfl for that when two instances of one
+    // package are used without their names in one file.
+    fn instance_for(&mut self, n: &SyntaxNode, g: UnitId) -> R<DeclId> {
+        let all = match &self.cx.instances {
+            Some(all) => all.clone(),
+            None => {
+                let mut all = vec![];
+                for (id, decl) in self.cx.an.decls() {
+                    if decl.kind != DeclKind::PackageInstance {
+                        continue;
+                    }
+                    let Ok(node) = self.decl_node(decl, &[K::PACKAGE_INSTANTIATION_DECL]) else {
+                        continue;
+                    };
+                    let of = (node.children())
+                        .find(|c| matches!(c.kind(), K::NAME | K::SELECTED_NAME))
+                        .and_then(|name| idents(&name).last());
+                    let saved = std::mem::replace(&mut self.cx.file, decl.file);
+                    let units = of.map(|t| self.targets(&t)).unwrap_or_default();
+                    self.cx.file = saved;
+                    all.extend(
+                        units
+                            .iter()
+                            .filter_map(|u| Some((id, self.cx.generic_of(*u)?))),
+                    );
+                }
+                let all = Rc::new(all);
+                self.cx.instances = Some(all.clone());
+                all
+            }
+        };
+        let of_g = |d: &DeclId| all.iter().any(|(i, u)| i == d && *u == g);
+        let named = |fx: &Self, node: &SyntaxNode| -> Vec<DeclId> {
+            let tokens = node
+                .descendants_with_tokens()
+                .filter_map(|e| e.into_token());
+            let mut found: Vec<DeclId> = tokens
+                .filter(|t| t.kind() == K::IDENT)
+                .flat_map(|t| fx.targets(&t))
+                .filter(of_g)
+                .collect();
+            found.dedup();
+            found
+        };
+        if let Some(inst) = named(self, n).first() {
+            return Ok(*inst);
+        }
+        if let Some(inst) = self.cx.cur_inst.get(&g) {
+            return Ok(*inst);
+        }
+        let mut of: Vec<DeclId> = all.iter().filter(|(_, u)| *u == g).map(|x| x.0).collect();
+        if of.len() > 1 {
+            let root = self.cx.roots[self.cx.file as usize].clone();
+            let mut used: Vec<DeclId> = (root.descendants())
+                .filter(|c| c.kind() == K::USE_CLAUSE)
+                .flat_map(|c| named(self, &c))
+                .collect();
+            used.sort();
+            used.dedup();
+            of = used;
+        }
+        match of[..] {
+            [inst] => Ok(inst),
+            [] => self.err(n, "this is of a generic package: it takes an instance of the package (`package p is new ...`)"),
+            _ => self.unsupported(n, "a name that several instances of a generic package give: write it with the instance (`instance.name`)"),
+        }
+    }
+
+    /// For a call `n` of the subprogram with this body in a generic package: the package
+    /// and the instance that the call means.
+    fn callee_instance(
+        &mut self,
+        n: &SyntaxNode,
+        file: FileId,
+        body: &SyntaxNode,
+    ) -> R<Option<(UnitId, DeclId)>> {
+        if self.cx.generic_pkgs.is_empty() {
+            return Ok(None);
+        }
+        let unit = (body.ancestors().find(|a| a.kind() == K::DESIGN_UNIT)).map(|du| {
+            let units = du.parent().into_iter().flat_map(|p| p.children());
+            let units = units.filter(|s| s.kind() == K::DESIGN_UNIT);
+            units
+                .take_while(|s| s.text_range() != du.text_range())
+                .count()
+        });
+        let Some(g) = unit.and_then(|at| self.cx.generic_pkgs.get(&(file, at)).copied()) else {
+            return Ok(None);
+        };
+        // The name called, without the arguments.
+        let mut head = n.clone();
+        while let Some(first) = head.children().next().filter(|_| {
+            !matches!(
+                head.kind(),
+                K::NAME | K::SELECTED_NAME | K::BINARY_EXPR | K::UNARY_EXPR
+            )
+        }) {
+            head = first;
+        }
+        Ok(Some((g, self.instance_for(&head, g)?)))
+    }
+
+    /// The value of a generic of a package, for the instance being compiled.
+    fn package_generic(&mut self, n: &SyntaxNode, d: DeclId, decl: &Decl) -> R<Obj> {
+        let g = self
+            .cx
+            .generic_of(d)
+            .ok_or("internal: not a generic package")?;
+        let Some(inst) = self.cx.cur_inst.get(&g).copied() else {
+            return self.err(n, "a generic of a package without an instance");
+        };
+        let map = match self.cx.inst_maps.get(&inst) {
+            Some(map) => map.clone(),
+            None => {
+                let idecl = self.cx.decl(inst)?;
+                let node = self.decl_node(idecl, &[K::PACKAGE_INSTANTIATION_DECL])?;
+                let package = self.cx.unit_node(g)?;
+                let pfile = self.cx.an.units()[g as usize].file;
+                let name = idecl.name.clone();
+                // The actuals are read where the instance is written, outside the package.
+                let outer = self.cx.cur_inst.remove(&g);
+                let maps =
+                    self.in_file(idecl.file, |fx| fx.associate(&node, &package, pfile, &name));
+                self.cx.cur_inst.extend(outer.map(|o| (g, o)));
+                let map = Rc::new(maps?[0].clone());
+                self.cx.inst_maps.insert(inst, map.clone());
+                map
+            }
+        };
+        let obj = match map.get(&*identifier_key(&decl.name)) {
+            Some(obj) => obj.clone(),
+            None => {
+                let node = self.decl_node(decl, &[K::INTERFACE_OBJECT_DECL])?;
+                let Some(init) = after(&node, K::COLON_EQ) else {
+                    return self.err(
+                        n,
+                        &format!(
+                            "the instance of the package gives no value to the generic `{}`",
+                            decl.name
+                        ),
+                    );
+                };
+                self.in_file(decl.file, |fx| {
+                    let ind = child(&node, K::SUBTYPE_INDICATION)
+                        .ok_or("internal: generic without a subtype")?;
+                    let ty = fx.subtype(&ind)?;
+                    fx.eager(Some(&ty), &init)
+                })?
+            }
+        };
+        self.cx.set_global(d, obj.clone());
+        Ok(obj)
+    }
+
     /// The body of the package that declares `d`, and its file.
     fn package_body(&self, d: DeclId) -> Option<(FileId, SyntaxNode)> {
         let units = self.cx.an.units();
@@ -4502,7 +4818,10 @@ impl<'a> Fx<'_, 'a, '_> {
     fn compatible(&self, formal: &Ty, actual: &Ty) -> bool {
         match (formal, actual) {
             (Ty::Arr(f), Ty::Arr(a)) => {
-                f.elem == a.elem && (f.base == a.base || self.cx.cls(formal) == self.cx.cls(actual))
+                // Two array types of a design are two types, also with the same elements
+                // (`ufixed` and `sfixed`); those of the packages go by what they are.
+                let same = |c: Cls| c != Cls::Arr && c == self.cx.cls(actual);
+                f.elem == a.elem && (f.base == a.base || same(self.cx.cls(formal)))
             }
             (Ty::Int(_), Ty::Int(_)) => true,
             _ => formal == actual,
@@ -4516,7 +4835,7 @@ impl<'a> Fx<'_, 'a, '_> {
         ids: &[DeclId],
         elements: &[SyntaxNode],
     ) -> R<Option<Candidate>> {
-        self.overload_of(n, ids, elements, false)
+        self.overload_of(n, ids, elements, false, false)
     }
 
     /// `operands`: the elements are the operands of an operator, not associations, and
@@ -4527,6 +4846,7 @@ impl<'a> Fx<'_, 'a, '_> {
         ids: &[DeclId],
         elements: &[SyntaxNode],
         operands: bool,
+        strict: bool,
     ) -> R<Option<Candidate>> {
         let mut bodies: Vec<(FileId, SyntaxNode)> = vec![];
         let mut missing = None;
@@ -4587,29 +4907,41 @@ impl<'a> Fx<'_, 'a, '_> {
                 continue;
             };
             let mut types = vec![];
+            // The types of the parameters are those of the instance, in a generic package.
+            let inst = self.callee_instance(n, file, &body)?;
+            let outer = inst.map(|(g, inst)| (g, self.cx.cur_inst.insert(g, inst)));
             for (_, decl) in &formals {
                 let ind = child(decl, K::SUBTYPE_INDICATION)
                     .ok_or("internal: parameter without a subtype")?;
-                types.push(self.in_file(file, |fx| fx.subtype(&ind))?);
+                types.push(self.in_file(file, |fx| fx.subtype(&ind)));
             }
+            match outer {
+                Some((g, Some(o))) => self.cx.cur_inst.insert(g, o),
+                Some((g, None)) => self.cx.cur_inst.remove(&g),
+                None => None,
+            };
+            let types = types.into_iter().collect::<R<Vec<Ty>>>()?;
             candidates.push((file, body, formals, actuals, types));
         }
-        if candidates.len() > 1 || operands {
+        if candidates.len() > 1 || operands || strict {
             // Overloads: keep those whose parameter types accept the actuals that have a type of their own.
             let mut fits = vec![];
+            // The type of each actual, found once for all the candidates.
+            let mut typed: HashMap<vfl_syntax::TextRange, R<Ty>> = HashMap::new();
             for (_, _, _, actuals, types) in &candidates {
                 let mut ok = true;
                 for (a, fty) in actuals.iter().zip(types) {
                     if let Some(a) = a.as_ref().filter(|a| operands && needs_ctx(a)) {
                         // A literal or an aggregate: it must be one of the parameter's type.
-                        let typed = scratch(self.cx, |fx| Ok((fx.expr(a, Some(fty))?.0, false)));
+                        let typed = self.type_of(a, Some(fty));
                         ok &= typed.is_ok_and(|aty| self.compatible(fty, &aty));
                     } else if let Some(a) = a.as_ref().filter(|a| !needs_ctx(a)) {
                         if self.dynamic_text(a) {
                             ok &= self.cx.cls(fty) == Cls::Str;
                             continue;
                         }
-                        let aty = scratch(self.cx, |fx| Ok((fx.expr(a, None)?.0, false)))?;
+                        let found = typed.entry(a.text_range());
+                        let aty = found.or_insert_with(|| self.type_of(a, None)).clone()?;
                         ok &= self.compatible(fty, &aty);
                     }
                 }
@@ -4639,6 +4971,18 @@ impl<'a> Fx<'_, 'a, '_> {
     ) -> R<Option<(Ty, V)>> {
         if self.frames.len() > 64 {
             return self.err(n, "subprogram calls nested too deep");
+        }
+        // A subprogram of a generic package: compiled for the instance the call means.
+        if let Some((g, inst)) = self.callee_instance(n, file, &body)?
+            && self.cx.cur_inst.get(&g) != Some(&inst)
+        {
+            let outer = self.cx.cur_inst.insert(g, inst);
+            let done = self.expand(n, (file, body, formals, actuals, types));
+            match outer {
+                Some(o) => self.cx.cur_inst.insert(g, o),
+                None => self.cx.cur_inst.remove(&g),
+            };
+            return done;
         }
 
         let mut bound = vec![];
@@ -4727,7 +5071,7 @@ impl<'a> Fx<'_, 'a, '_> {
                             if ty.composite() && !self.cx.vars.contains(&d) =>
                         {
                             matches!(
-                                self.cx.scope.get(&d).or(self.cx.globals.get(&d)),
+                                self.cx.scope.get(&d).or(self.cx.global(d)),
                                 Some(Obj::Mem(..))
                             )
                             .then_some(addr as usize)
@@ -5319,7 +5663,7 @@ impl<'a> Fx<'_, 'a, '_> {
     }
 
     /// Whether the length of the string `n` is only known when the simulation runs.
-    fn dynamic_text(&self, n: &SyntaxNode) -> bool {
+    fn dynamic_text(&mut self, n: &SyntaxNode) -> bool {
         n.descendants().any(|d| {
             let head = d.children().next().filter(|_| d.kind() == K::CALL_EXPR);
             let name = last_ident(head.as_ref().unwrap_or(&d))
@@ -5333,8 +5677,9 @@ impl<'a> Fx<'_, 'a, '_> {
         })
     }
 
-    /// Whether `n` calls a user function declared to return `string`.
-    fn string_fn(&self, n: &SyntaxNode) -> bool {
+    /// Whether `n` calls a user function declared to return `string`: when functions of
+    /// the packages have the name too (`to_string`), if one of the user's takes the call.
+    fn string_fn(&mut self, n: &SyntaxNode) -> bool {
         let head = if n.kind() == K::CALL_EXPR {
             n.children().next()
         } else {
@@ -5349,13 +5694,9 @@ impl<'a> Fx<'_, 'a, '_> {
             .and_then(last_ident)
             .map(|t| self.targets(&t))
             .unwrap_or_default();
-        !ids.is_empty()
-            && ids.iter().all(|d| {
-                let user = self
-                    .cx
-                    .an
-                    .decl(*d)
-                    .is_some_and(|x| x.kind == DeclKind::Function)
+        let user: Vec<DeclId> = (ids.iter().copied())
+            .filter(|d| {
+                let user = (self.cx.an.decl(*d)).is_some_and(|x| x.kind == DeclKind::Function)
                     && self.cx.std_name(*d).is_none();
                 let mark = self
                     .body_of(*d)
@@ -5364,6 +5705,20 @@ impl<'a> Fx<'_, 'a, '_> {
                     .and_then(|(_, body)| after(&body.children().next()?, K::RETURN_KW));
                 mark.is_some_and(|m| identifier_key(&m.text().to_string()) == "string")
             })
+            .collect();
+        if user.is_empty() || user.len() == ids.len() {
+            return !user.is_empty();
+        }
+        let elements = if n.kind() == K::CALL_EXPR {
+            elements(n)
+        } else {
+            vec![]
+        };
+        // A function of the packages has the name too: the types must fit.
+        matches!(
+            self.overload_of(n, &user, &elements, false, true),
+            Ok(Some(_))
+        )
     }
 
     // std.textio.
@@ -5696,6 +6051,7 @@ impl<'a> Fx<'_, 'a, '_> {
             | K::SUBPROGRAM_DECL
             | K::SUBPROGRAM_BODY
             | K::ALIAS_DECL
+            | K::PACKAGE_INSTANTIATION_DECL
             | K::NAME
             | K::SELECTED_NAME => return Ok(()),
             _ => return self.unsupported(n, "this declaration"),
@@ -6350,6 +6706,14 @@ impl<'a> Fx<'_, 'a, '_> {
                 let Some(actual) = el.children().last() else {
                     return self.err(&el, "association without an actual");
                 };
+                // shortcut: a package given to a generic package (`fixed_pkg => ieee.fixed_pkg`)
+                // is not kept: its names go to the instance that `instance_for` finds, which
+                // is this one unless the design has several; keep it when one does.
+                if (self.target(&actual)).is_some_and(|(_, d)| {
+                    matches!(d.kind, DeclKind::Package | DeclKind::PackageInstance)
+                }) {
+                    continue;
+                }
                 // The object a name starts from, through indexes and record elements.
                 let mut base = Some(actual.clone());
                 while let Some(b) = base.clone().filter(|b| {
@@ -7709,6 +8073,11 @@ pub fn build(
         funcs: vec![],
         enum_tables: HashMap::new(),
         globals: HashMap::new(),
+        generic_pkgs: HashMap::new(),
+        bodies: Default::default(),
+        cur_inst: HashMap::new(),
+        inst_maps: HashMap::new(),
+        instances: None,
         texts: HashMap::new(),
         apart: vec![],
         given: HashMap::new(),
@@ -7728,6 +8097,22 @@ pub fn build(
         string: standard("string")?,
         character: standard("character")?,
     };
+    // The generic packages: `package p is generic (...)`, and the body of each.
+    let units = cx.an.units();
+    for (u, info) in units.iter().enumerate() {
+        let generic = info.kind == DeclKind::Package
+            && (cx.unit_node(u as UnitId)).is_ok_and(|n| child(&n, K::GENERIC_CLAUSE).is_some());
+        if generic {
+            cx.generic_pkgs.insert((info.file, info.index), u as UnitId);
+            let body = units.iter().find(|b| {
+                b.kind == DeclKind::PackageBody
+                    && b.primary.as_deref() == Some(info.name.as_str())
+                    && b.library == info.library
+            });
+            cx.generic_pkgs
+                .extend(body.map(|b| ((b.file, b.index), u as UnitId)));
+        }
+    }
     cx.k.debug = debug;
 
     cx.vl.plusargs = plusargs.to_vec();

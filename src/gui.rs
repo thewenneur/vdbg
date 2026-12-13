@@ -289,6 +289,7 @@ enum Icon {
     ZoomIn,
     ZoomOut,
     Fit,
+    Up,
     /// The change of a signal before the cursor (`false`) or after it.
     Edge(bool),
     /// The difference with the other run before the cursor or after it.
@@ -381,6 +382,10 @@ fn icon(ui: &mut egui::Ui, icon: Icon, what: &str) -> egui::Response {
             line(&[(-0.2, -0.55), (-0.2, 0.15)]);
         }
         Icon::ZoomOut => glass(),
+        Icon::Up => {
+            line(&[(0.0, 0.9), (0.0, -0.2)]);
+            full(&[(0.0, -1.0), (-0.8, 0.0), (0.8, 0.0)]);
+        }
         Icon::Fit => {
             line(&[(-1.0, -0.8), (-1.0, 0.8)]);
             line(&[(1.0, -0.8), (1.0, 0.8)]);
@@ -1964,9 +1969,27 @@ impl App {
                 .send(format!("quietly architecture {{{scope}}}\n"));
         }
         ui.horizontal(|ui| {
+            let parent = scope.rsplit_once('/').map(|(up, _)| up.to_string());
+            let parent = parent.and_then(|up| self.scopes.iter().position(|s| s.path == up));
+            let up = ui.add_enabled_ui(parent.is_some(), |ui| {
+                icon(ui, Icon::Up, "Up: the scope that holds this one")
+            });
+            if let (true, Some(parent)) = (up.inner.clicked(), parent) {
+                self.select_scope(parent);
+            }
             ui.strong(&scope);
-            ui.selectable_value(&mut self.flow, false, "Blocks");
-            ui.selectable_value(&mut self.flow, true, "Data flow");
+            // A view the scope does not have cannot be chosen: its button says why.
+            let made = self.blocks.as_ref().filter(|(of, _)| *of == scope);
+            let has = |flow: bool| made.is_none_or(|(_, both)| both[flow as usize].is_some());
+            let (blocks, flows) = (has(false), has(true));
+            ui.add_enabled_ui(blocks, |ui| {
+                ui.selectable_value(&mut self.flow, false, "Blocks")
+                    .on_disabled_hover_text("No instance in this scope: nothing to show as blocks")
+            });
+            ui.add_enabled_ui(flows, |ui| {
+                ui.selectable_value(&mut self.flow, true, "Data flow")
+                    .on_disabled_hover_text("No process or assignment in this scope")
+            });
             ui.separator();
             if ui
                 .button("-")
@@ -2243,11 +2266,9 @@ impl App {
                 .scopes
                 .iter()
                 .position(|s| s.path.eq_ignore_ascii_case(&inside));
-            match found {
-                Some(found) => self.select_scope(found),
-                None => self
-                    .lines
-                    .push(format!("# No scope `{inside}` in the design tree")),
+            // A process or an assignment of the data flow has no scope: nothing to enter.
+            if let Some(found) = found {
+                self.select_scope(found);
             }
         }
     }

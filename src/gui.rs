@@ -246,7 +246,8 @@ struct Shared {
     code: Option<u8>,
 }
 
-#[derive(PartialEq)]
+/// A pane of the window: one of the tabs at the bottom, or one of the three above them.
+#[derive(PartialEq, Clone, Copy, Debug)]
 enum Tab {
     Shell,
     Script,
@@ -257,6 +258,27 @@ enum Tab {
     Locals,
     Memory,
     Architecture,
+    Design,
+    Objects,
+    Waves,
+}
+
+/// The tabs at the bottom, in their order, with their titles.
+const TABS: [(Tab, &str); 9] = [
+    (Tab::Shell, "Tcl shell"),
+    (Tab::Script, "Script"),
+    (Tab::Source, "Source"),
+    (Tab::List, "List"),
+    (Tab::Fsm, "FSM"),
+    (Tab::Library, "Library"),
+    (Tab::Locals, "Locals"),
+    (Tab::Memory, "Memory"),
+    (Tab::Architecture, "Architecture"),
+];
+
+/// The window of a detached pane.
+fn pane_window(tab: Tab) -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(("pane", tab as u8))
 }
 
 /// What the FSM tab shows of an enumeration signal: how often it went from a value to
@@ -291,6 +313,8 @@ struct App {
     /// They must be read again; the reading is going on.
     mem_stale: bool,
     mem_wait: bool,
+    /// The panes that are in a window of their own.
+    detached: Vec<Tab>,
     /// The element being changed in the Memory tab: its index and the text typed.
     mem_edit: Option<(String, String)>,
     /// A compilation changed the libraries since the list was read.
@@ -1304,7 +1328,10 @@ impl App {
 
     /// The tree of the design: a click on a scope lists its signals in Objects.
     fn design(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Design");
+        ui.horizontal(|ui| {
+            ui.heading("Design");
+            self.detach(Tab::Design, ui);
+        });
         // The scopes that show: those inside a closed one do not.
         let (mut shown, mut closed) = (vec![], None);
         for (i, scope) in self.scopes.iter().enumerate() {
@@ -1363,7 +1390,10 @@ impl App {
     /// The signals of the scope that is selected, or with a filter those of the whole
     /// design whose path has it, with their value at the cursor.
     fn objects(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Objects");
+        ui.horizontal(|ui| {
+            ui.heading("Objects");
+            self.detach(Tab::Objects, ui);
+        });
         let filter = egui::TextEdit::singleline(&mut self.filter);
         ui.add(filter.hint_text("Find in the whole design"));
         let Some(store) = self.store.clone() else {
@@ -2270,41 +2300,77 @@ impl App {
         }
     }
 
+    /// The button that moves a pane to a window of its own, or back into the main one.
+    fn detach(&mut self, tab: Tab, ui: &mut egui::Ui) {
+        let out = self.detached.contains(&tab);
+        let (label, what) = match out {
+            true => ("Attach", "Back into the main window"),
+            false => ("Detach", "Into a window of its own"),
+        };
+        if ui.small_button(label).on_hover_text(what).clicked() {
+            match out {
+                true => self.detached.retain(|t| *t != tab),
+                false => self.detached.push(tab),
+            }
+        }
+    }
+
+    /// The tabs at the bottom: those that are not in a window of their own.
     fn shell(&mut self, ui: &mut egui::Ui) {
+        let here = |tab: &Tab, detached: &[Tab]| !detached.contains(tab);
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Shell, "Tcl shell");
-            ui.selectable_value(&mut self.tab, Tab::Script, "Script");
-            ui.selectable_value(&mut self.tab, Tab::Source, "Source");
-            ui.selectable_value(&mut self.tab, Tab::List, "List");
-            ui.selectable_value(&mut self.tab, Tab::Fsm, "FSM");
-            ui.selectable_value(&mut self.tab, Tab::Library, "Library");
-            ui.selectable_value(&mut self.tab, Tab::Locals, "Locals");
-            ui.selectable_value(&mut self.tab, Tab::Memory, "Memory");
-            ui.selectable_value(&mut self.tab, Tab::Architecture, "Architecture");
+            for (tab, title) in TABS {
+                if here(&tab, &self.detached) {
+                    ui.selectable_value(&mut self.tab, tab, title);
+                }
+            }
+            ui.separator();
+            self.detach(self.tab, ui);
         });
         ui.separator();
-        if self.tab == Tab::List {
+        // Something asked for a tab that has its own window (a link to a source line,
+        // the answer of a command): that window comes forward.
+        if !here(&self.tab, &self.detached) {
+            let forward = egui::ViewportCommand::Focus;
+            ui.ctx()
+                .send_viewport_cmd_to(pane_window(self.tab), forward);
+            let left = TABS.iter().find(|(tab, _)| here(tab, &self.detached));
+            self.tab = left.map_or(self.tab, |(tab, _)| *tab);
+        }
+        // Always drawn: the panel would shrink to the tabs.
+        self.pane(self.tab, ui);
+    }
+
+    /// What a pane shows, in the main window or in its own.
+    fn pane(&mut self, tab: Tab, ui: &mut egui::Ui) {
+        match tab {
+            Tab::Design => return self.design(ui),
+            Tab::Objects => return self.objects(ui),
+            Tab::Waves => return self.wave_view(ui),
+            _ => {}
+        }
+        if tab == Tab::List {
             return self.list(ui);
         }
-        if self.tab == Tab::Fsm {
+        if tab == Tab::Fsm {
             return self.fsm(ui);
         }
-        if self.tab == Tab::Library {
+        if tab == Tab::Library {
             return self.library(ui);
         }
-        if self.tab == Tab::Locals {
+        if tab == Tab::Locals {
             return self.locals(ui);
         }
-        if self.tab == Tab::Memory {
+        if tab == Tab::Memory {
             return self.memory(ui);
         }
-        if self.tab == Tab::Architecture {
+        if tab == Tab::Architecture {
             return self.architecture(ui);
         }
-        if self.tab == Tab::Source {
+        if tab == Tab::Source {
             return self.source_view(ui);
         }
-        if self.tab == Tab::Script {
+        if tab == Tab::Script {
             ui.horizontal(|ui| {
                 if ui.button("Run the script").clicked() {
                     let script = self.script.clone();
@@ -2426,7 +2492,12 @@ impl App {
                 ui.toggle_value(&mut self.short, "short names")
                     .on_hover_text("Signal names without their path");
             });
-            cell(ui, VALUES, egui::Label::new("Value"));
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(egui::vec2(VALUES, ROW), layout, |ui| {
+                ui.set_min_size(egui::vec2(VALUES, ROW));
+                ui.label("Value");
+                self.detach(Tab::Waves, ui);
+            });
             let size = egui::vec2(ui.available_width(), ROW);
             let (ruler, painter) = ui.allocate_painter(size, egui::Sense::click_and_drag());
             self.traces = Some(ruler.rect.width());
@@ -3073,19 +3144,63 @@ impl eframe::App for App {
             self.kept = kept;
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
-        let shell = egui::Panel::bottom("shell")
-            .resizable(true)
-            .default_size(260.0);
-        shell.show(ui, |ui| self.shell(ui));
-        let objects = egui::Panel::left("objects")
-            .resizable(true)
-            .default_size(260.0);
-        objects.show(ui, |ui| {
-            let design = egui::Panel::top("design").resizable(true);
-            design.default_size(240.0).show(ui, |ui| self.design(ui));
-            self.objects(ui)
+        // A pane in a window of its own leaves its room to the others.
+        let here = |app: &Self, tab: Tab| !app.detached.contains(&tab);
+        if TABS.iter().any(|(tab, _)| here(self, *tab)) {
+            let shell = egui::Panel::bottom("shell")
+                .resizable(true)
+                .default_size(260.0);
+            shell.show(ui, |ui| self.shell(ui));
+        }
+        let (design, objects) = (here(self, Tab::Design), here(self, Tab::Objects));
+        if design || objects {
+            let side = egui::Panel::left("objects")
+                .resizable(true)
+                .default_size(260.0);
+            side.show(ui, |ui| match (design, objects) {
+                (true, true) => {
+                    let design = egui::Panel::top("design").resizable(true);
+                    design.default_size(240.0).show(ui, |ui| self.design(ui));
+                    self.objects(ui)
+                }
+                (true, false) => self.design(ui),
+                _ => self.objects(ui),
+            });
+        }
+        egui::CentralPanel::default().show(ui, |ui| match here(self, Tab::Waves) {
+            true => self.wave_view(ui),
+            false => {
+                ui.horizontal(|ui| {
+                    ui.weak("The waves are in a window of their own.");
+                    self.detach(Tab::Waves, ui);
+                });
+            }
         });
-        egui::CentralPanel::default().show(ui, |ui| self.wave_view(ui));
+        for tab in self.detached.clone() {
+            let title = TABS.iter().find(|(t, _)| *t == tab);
+            let title = title.map_or(format!("{tab:?}"), |(_, title)| title.to_string());
+            let window = egui::ViewportBuilder::default()
+                .with_title(format!("vdbg - {title}"))
+                .with_inner_size([900.0, 500.0]);
+            let ctx = ui.ctx().clone();
+            ctx.show_viewport_immediate(pane_window(tab), window, |ui, _| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    // The three panes above the tabs have the button in their title.
+                    if TABS.iter().any(|(t, _)| *t == tab) {
+                        ui.horizontal(|ui| {
+                            ui.strong(&title);
+                            self.detach(tab, ui);
+                        });
+                        ui.separator();
+                    }
+                    self.pane(tab, ui);
+                });
+                // Closed as a window: the pane goes back where it was.
+                if ui.input(|i| i.viewport().close_requested()) {
+                    self.detached.retain(|t| *t != tab);
+                }
+            });
+        }
         self.save_setup();
     }
 }
@@ -3189,6 +3304,7 @@ pub fn run(
             cells: vec![],
             mem_stale: false,
             mem_wait: false,
+            detached: vec![],
             mem_edit: None,
             reference: None,
             differ: HashMap::new(),

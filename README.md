@@ -108,6 +108,9 @@ written for ModelSim still runs.
   of the menu, a shade of them such as `OrangeRed`, or `#rrggbb`), gives a
   signal its own colour; unknown and high-impedance values keep theirs.
   Faint lines behind the waves continue the ticks of the time scale.
+  **Detach** on a pane (each tab at the bottom, Design, Objects, the waves)
+  moves it into a window of its own, for a second screen; **Attach** there,
+  or closing that window, puts it back.
   **short names** beside the `Signal` title shows the names without their
   path; the path stays in the text under the pointer.
   The **Architecture** tab draws the scope selected in the design tree: its

@@ -1,0 +1,59 @@
+# vsim -c -do do <tests>/osvvm_ways.do <tests>
+-- Compiling package ways_pk
+-- Compiling package body ways_pk
+-- Compiling entity ways_tb
+-- Compiling architecture test
+-- Compiling package pk
+-- Compiling package body pk
+-- Compiling entity pv1
+-- Compiling architecture a
+-- Compiling package lp
+-- Compiling package body lp
+-- Compiling package rp
+-- Compiling package body rp
+-- Compiling entity lv1
+-- Compiling architecture a
+-- Compiling entity lv2
+-- Compiling architecture a
+# Loading ways_tb
+# alias of a procedure
+#    7|ab  |
+# true opt_default, true true, false false 3
+# pick 12
+# seed 23
+# mod 234 rem 34
+# limit 1 fs
+# pad...end
+# unit ns ps ns
+# name :ways_tb(test):main:seed
+# node 1
+#   node 2
+#     node 3
+#       node 4
+#         node 5
+#           node 6
+# total 30
+# open "line"
+# 
+# next
+# 
+# 
+# end of line
+# to the file and the transcript
+# Loading pv1
+# ** Note: 8
+#    Time: 0 ns  Iteration: 0  Process: /pv1/line__225 File: <tests>/osvvm_ways.vhd(228)
+# ** Note: alert hello 3
+#    Time: 0 ns  Iteration: 0  Process: /pv1/line__225 File: <tests>/osvvm_ways.vhd(180)
+# Loading lv1
+# ** Note: 3
+#    Time: 0 ns  Iteration: 0  Process: /lv1/line__284 File: <tests>/osvvm_ways.vhd(286)
+# ** Note: 15
+#    Time: 0 ns  Iteration: 0  Process: /lv1/line__284 File: <tests>/osvvm_ways.vhd(287)
+# Loading lv2
+# ** Note: 7
+#    Time: 0 ns  Iteration: 0  Process: /lv2/line__301 File: <tests>/osvvm_ways.vhd(305)
+# ** Note: 3
+#    Time: 0 ns  Iteration: 0  Process: /lv2/line__301 File: <tests>/osvvm_ways.vhd(306)
+# ** Note: 15
+#    Time: 0 ns  Iteration: 0  Process: /lv2/line__301 File: <tests>/osvvm_ways.vhd(307)

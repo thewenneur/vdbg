@@ -312,12 +312,18 @@ the design.
   for`; concurrent, conditional and sequential signal assignments, with
   `after`, `transport` and several waveform elements; concurrent assertions.
 - `if`, `case`, `for` and `while` loops, `exit`, `next`, variables, `assert`,
-  `report`, `std.env.finish` and `stop`.
+  `report`, `std.env.finish` and `stop`, `v := a when c else b`.
 - User functions and procedures, in packages (with package bodies),
   architectures and processes: overloading, default and named parameters,
   unconstrained array parameters, signal and `inout` parameters, `wait` inside
   procedures. A call in a constant or in a bound (`clog2(DEPTH) - 1 downto 0`)
-  is run at elaboration.
+  is run at elaboration. An alias names a subprogram (`alias say is put [string]`), a
+  procedure of a design may have the name of one of `textio` (`writeline(l)`), and
+  a literal that two enumerations have (`true`) is the one of the parameter's type.
+- OSVVM: its packages compile, and its three demonstration test benches
+  (`AlertLog_Demo_Global`, `AlertLog_Demo_Hierarchy`, `Demo_Rand`) print what GHDL 4.1
+  prints, random values included. Compile them in the order of its `osvvm.pro`,
+  into the library `osvvm` (`vcom -2008 -work osvvm ...`).
 - Packages with generics (`package p is generic (...)`) and their instances
   (`package q is new work.p generic map (...)`), as design units and in a
   declarative part: each instance has its own constants, types and variables.
@@ -346,7 +352,8 @@ the design.
 - `std.textio`: a `line` is a pointer to a string (`new string'(...)`, `l.all`,
   `l'length`, `l(i)`, `deallocate`); text files (`file_open`, `file_close`, `endfile`, `readline`,
   `writeline`, also to `output`), `write`, `hwrite`, `read`, `hread` for
-  characters, strings, integers, booleans, times, bits and vectors.
+  characters, strings, integers, booleans, times, bits and vectors; `tee`, `justify`,
+  `write(f, text)` straight to a text file, a file declared in a package.
 - Instances: generics and ports by name or position, expressions and literals
   as actuals, a port associated piece by piece (`d(7 downto 0) => a, d(8) => b`),
   ports connected to an element of a record or of an array.
@@ -508,8 +515,7 @@ nothing is silently ignored. The main gaps, in the order planned:
    record elements of an unconstrained type, `new` of an array with a descending
    range that the type leaves open.
 2. In a subprogram that calls itself to a depth that only the running code
-   decides: a `wait`, signal parameters, parameters of a size that the code
-   computes.
+   decides: a `wait`, signal parameters.
 3. A protected object declared
    in a subprogram is one object for all its calls.
 4. In generic packages: a type or a subprogram given to a generic by position (by
@@ -522,9 +528,12 @@ nothing is silently ignored. The main gaps, in the order planned:
 Known shortcuts are marked `shortcut:` in the code, each with the condition
 under which it must be replaced. The ones a user can meet:
 
-- A subprogram's body is compiled at each call, which is fast to run. Only
-  one that calls itself to a depth decided by the running code is compiled
-  apart and called; the depth is limited by 4 MB of stack.
+- A subprogram's body is compiled at each call, which is fast to run. One
+  that calls itself to a depth decided by the running code is compiled
+  apart and called; the depth is limited by 4 MB of stack. So are the calls of a
+  process once it has grown past 20 000 instructions, when the subprogram does not
+  wait, takes no signal and gives no array of open bounds: a design with deep call
+  trees, as OSVVM, loads in seconds and not minutes.
 - The `std_logic` elements of a record signal are not resolved between several
   drivers. Memories (arrays of more than 64 vectors) are not in the VCD file.
 - `integer` is 32 bits wide for its default value, but arithmetic is done on

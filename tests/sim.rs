@@ -435,6 +435,17 @@ fn package_generics() {
     transcript("package_generics", 0);
 }
 
+/// What OSVVM writes: a procedure named as one of textio, `tee`, `justify`, a file of a
+/// package, an alias of a procedure, a literal that two types have, recursion with a
+/// longer text at each level, a protected object built by its own methods, and one
+/// declared in a method of another.
+#[test]
+fn osvvm_ways() {
+    let dir = transcript("osvvm_ways", 0);
+    let log = std::fs::read_to_string(dir.join("ways_log.txt")).unwrap();
+    assert_eq!(log, "to the file and the transcript\n");
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

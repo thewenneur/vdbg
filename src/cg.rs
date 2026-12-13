@@ -3833,7 +3833,7 @@ impl<'a> Fx<'_, 'a, '_> {
             len: UNCONSTRAINED,
             dynamic: 0,
         };
-        let string = Some(&string).filter(|_| l.0 == character && r.0 == character);
+        let string = (l.0 == character && r.0 == character).then_some(&string);
         let Some(a) = known.copied().or(want.and_then(|w| w.arr())).or(string) else {
             return self.err(n, "cannot tell the type of this concatenation");
         };
@@ -5580,6 +5580,8 @@ impl<'a> Fx<'_, 'a, '_> {
                 }
             }
         }
+        let large = self.b.func.dfg.num_insts() > BUDGET;
+        let plain = large && self.plain_result(file, &body);
         let mut inside = self
             .frames
             .iter()
@@ -5610,13 +5612,17 @@ impl<'a> Fx<'_, 'a, '_> {
         });
         // A process that grows without end, each call expanded in the one before, takes
         // minutes to compile: past a size, a call is one of a function, when it can be.
-        let heavy = self.b.func.dfg.num_insts() > BUDGET
-            && !self.cx.inline.contains(&(key, owner.clone()));
+        let heavy = plain && !self.cx.inline.contains(&(key, owner.clone()));
         let recursive = inside.any(|f| f.facts == facts);
         if apart.is_some() || recursive || heavy {
             let made = match apart {
                 Some(i) => Ok(self.cx.apart[i].clone()),
-                None => self.apart(n, key, facts.clone(), &bound, &body, formals.len(), &owner),
+                // shortcut: a text of run-time length bound by name has no value to pass.
+                None if formals.len() != bound.len() => self.unsupported(
+                    n,
+                    "a text of run-time length given to a recursive subprogram",
+                ),
+                None => self.apart(n, key, facts.clone(), &bound, &body, &owner),
             };
             match made {
                 Ok(apart) => return self.call_apart(&apart, bound),
@@ -5727,6 +5733,27 @@ impl<'a> Fx<'_, 'a, '_> {
         Ok(())
     }
 
+    /// Whether a function compiled apart gives the same result type as one expanded in
+    /// place: a procedure, a scalar, a string or an array of declared bounds.
+    // shortcut: an array of any bounds comes back from a function with the direction of
+    // its type, not of the value; carry the direction with the bounds to lift this.
+    fn plain_result(&mut self, file: FileId, body: &SyntaxNode) -> bool {
+        let mark = body
+            .children()
+            .next()
+            .and_then(|spec| after(&spec, K::RETURN_KW));
+        let Some(mark) = mark else {
+            return true;
+        };
+        match self.in_file(file, |fx| fx.prefix_ty(&mark)) {
+            Ok(Ty::Arr(a)) => {
+                a.base == self.cx.string || (a.len != UNCONSTRAINED && a.dynamic == 0)
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
     /// Compiles a subprogram as a function of its own. `bound` gives what the call that
     /// asks for it knows of the parameters; their values come in memory at each call.
     fn apart(
@@ -5736,16 +5763,9 @@ impl<'a> Fx<'_, 'a, '_> {
         facts: Vec<(Option<Ty>, Option<i64>)>,
         bound: &[(DeclId, Obj, bool)],
         body: &SyntaxNode,
-        formals: usize,
         owner: &Owner,
     ) -> R<Apart> {
         let file = key.1;
-        if formals != bound.len() {
-            return self.unsupported(
-                n,
-                "a text of run-time length given to a recursive subprogram",
-            );
-        }
         let mut slots = vec![];
         let mut objs = vec![];
         // The arrays whose length each call gives: where their address comes, and their type.

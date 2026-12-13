@@ -230,3 +230,23 @@ begin
   process begin wait for 17 ns; baud <= 12 ns; wait for 40 ns; baud <= 4 ns; wait; end process;
   process (clk) begin report "clk " & bit'image(clk) & " " & time'image(now); end process;
 end;
+
+-- The std_logic elements of a record signal are resolved between its drivers; an
+-- element that is not has one driver.
+library ieee; use ieee.std_logic_1164.all;
+entity rs6 is end;
+architecture a of rs6 is
+  type r_t is record a : std_logic; n : integer; v : std_logic_vector(1 downto 0); end record;
+  signal r : r_t;
+begin
+  r.a <= '0'; r.v <= "Z1"; r.n <= 4;
+  process begin
+    r.a <= '1'; r.v <= "0Z";
+    wait for 1 ns;
+    report std_logic'image(r.a) & to_string(r.v) & integer'image(r.n);
+    r.a <= 'Z'; r.v <= "ZZ";
+    wait for 1 ns;
+    report std_logic'image(r.a) & to_string(r.v) & integer'image(r.n);
+    wait;
+  end process;
+end;

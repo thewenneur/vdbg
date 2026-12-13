@@ -13,4 +13,6 @@ vsim -c rs4
 run 10 ns
 vsim -c rs5
 run 66 ns
+vsim -c rs6
+run 5 ns
 quit

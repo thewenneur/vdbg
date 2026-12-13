@@ -544,8 +544,7 @@ under which it must be replaced. The ones a user can meet:
   process once it has grown past 20 000 instructions, when the subprogram does not
   wait, takes no signal and gives no array of open bounds: a design with deep call
   trees, as OSVVM, loads in seconds and not minutes.
-- The `std_logic` elements of a record signal are not resolved between several
-  drivers. Memories (arrays of more than 64 vectors) are not in the VCD file.
+- Memories (arrays of more than 64 vectors) are not in the VCD file.
 - `integer` is 32 bits wide for its default value, but arithmetic is done on
   64 bits without an overflow check.
 - A port associated piece by piece is copied through a delta cycle.

@@ -726,15 +726,40 @@ impl<'a> Cx<'a> {
         }
         // shortcut: every std_ulogic based net is resolved, also an unresolved std_ulogic one;
         // carry the subtype's resolution when multiple-driver errors on std_ulogic are wanted.
-        // The std_ulogic elements of a record are not resolved.
         let net = self
             .k
             .add_net(ty.size() as usize, self.cls(scalar) == Cls::Logic);
+        // Of a record, the std_ulogic elements are: byte by byte.
+        if let Ty::Rec(_) = scalar {
+            let mut logic = vec![false; ty.size() as usize];
+            self.logic_bytes(ty, 0, &mut logic);
+            if logic.contains(&true) {
+                self.k.nets[net as usize].logic = logic;
+            }
+        }
         let n = &self.k.nets[net as usize];
         // SAFETY: `cur` was just allocated with this length.
         ty.default_init(unsafe { std::slice::from_raw_parts_mut(n.cur, n.len) });
         self.probe(name, net, 0, ty)?;
         Ok(net)
+    }
+
+    /// Marks the bytes of a value of type `ty` at `off` that are std_ulogic elements.
+    fn logic_bytes(&self, ty: &Ty, off: usize, out: &mut [bool]) {
+        match ty {
+            Ty::Arr(a) if a.len != UNCONSTRAINED && a.dynamic == 0 => {
+                for i in 0..a.len as usize {
+                    self.logic_bytes(&a.elem, off + i * a.elem.size() as usize, out);
+                }
+            }
+            Ty::Rec(r) => {
+                for (_, foff, fty) in &r.fields {
+                    self.logic_bytes(fty, off + *foff as usize, out);
+                }
+            }
+            _ if self.cls(ty) == Cls::Logic => out[off] = true,
+            _ => {}
+        }
     }
 
     /// Names a signal, or part of one, for the waveform file. Records and

@@ -321,6 +321,8 @@ the design.
 - Packages with generics (`package p is generic (...)`) and their instances
   (`package q is new work.p generic map (...)`), as design units and in a
   declarative part: each instance has its own constants, types and variables.
+  A generic may be a type (`type element`) or a subprogram (`function match(...)
+  return boolean`, also with `is <>`), given a user's or a built-in one.
 - Types: enumerations, integers, `time`, `real`, records, arrays (of scalars,
   arrays or records, also indexed by an enumeration type);
   `std_logic_1164` (resolution with several drivers, logical operators,
@@ -510,8 +512,9 @@ nothing is silently ignored. The main gaps, in the order planned:
    computes.
 3. A protected object declared
    in a subprogram is one object for all its calls.
-4. In generic packages: generics that are types or subprograms; a name that
-   two instances of one package give, in a file that uses both, must be written
+4. In generic packages: a type or a subprogram given to a generic by position (by
+   name works); an operator given as `"="` where no function of that name is declared; a
+   name that two instances of one package give, in a file that uses both, must be written
    with the instance (`inst.name`).
 5. The rest of Verilog and SystemVerilog (see "Verilog").
 6. The window: waveform files to open later, a tree of scopes.

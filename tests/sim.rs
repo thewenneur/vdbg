@@ -429,6 +429,12 @@ fn lines() {
     transcript("lines", 0);
 }
 
+/// Generics of a package that are types and subprograms.
+#[test]
+fn package_generics() {
+    transcript("package_generics", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

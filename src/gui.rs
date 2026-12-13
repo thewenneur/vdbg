@@ -2003,11 +2003,18 @@ impl App {
                         colors.weak,
                     );
                     pick(ui, name, &w.net, &mut add);
-                    // Its value at the cursor under the wire, when short enough for the room.
+                    // Its value at the cursor after its name, when short enough for the room:
+                    // under the wire is where the name of the next wire goes.
                     let one = signal(&w.net).filter(|parts| parts.len() == 1);
                     if let Some((_, _, value)) = one.map(|p| &p[0]).filter(|p| p.2.len() <= 10) {
-                        let under = at(fx + 4.0, fy + 2.0);
-                        painter.text(under, Align2::LEFT_TOP, value, small.clone(), colors.known);
+                        let after = name.right_bottom() + egui::vec2(5.0 * z, 0.0);
+                        painter.text(
+                            after,
+                            Align2::LEFT_BOTTOM,
+                            value,
+                            small.clone(),
+                            colors.known,
+                        );
                     }
                 }
             }

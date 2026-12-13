@@ -614,6 +614,14 @@ fn preferences(text: &str) -> (&str, bool, f32) {
     (theme, short, scale)
 }
 
+/// The panes that the file of preferences leaves in a window of their own: `out <pane>`.
+fn detached(text: &str) -> Vec<Tab> {
+    let tabs = TABS.iter().map(|(tab, _)| *tab);
+    let all = tabs.chain([Tab::Design, Tab::Objects, Tab::Waves]);
+    let out = |tab: &Tab| text.lines().any(|l| l.trim() == format!("out {tab:?}"));
+    all.filter(out).collect()
+}
+
 /// Where the preferences are kept, for every project of the user.
 fn theme_file() -> Option<std::path::PathBuf> {
     let home = || std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"));
@@ -3134,7 +3142,10 @@ impl eframe::App for App {
             egui::ThemePreference::System => "system",
         };
         let short = if self.short { "short\n" } else { "" };
-        let kept = format!("{theme}\n{short}scale {:.2}\n", self.enlarged);
+        let out: String = (self.detached.iter())
+            .map(|tab| format!("out {tab:?}\n"))
+            .collect();
+        let kept = format!("{theme}\n{short}scale {:.2}\n{out}", self.enlarged);
         // Not while the pointer changes the scale: one write when it is done.
         if kept != self.kept && !ui.input(|i| i.pointer.any_down() || i.modifiers.command) {
             if let Some(file) = theme_file() {
@@ -3304,7 +3315,7 @@ pub fn run(
             cells: vec![],
             mem_stale: false,
             mem_wait: false,
-            detached: vec![],
+            detached: detached(saved.as_deref().unwrap_or_default()),
             mem_edit: None,
             reference: None,
             differ: HashMap::new(),
@@ -3497,6 +3508,8 @@ mod tests {
             ("light", true, 0.51)
         );
         assert_eq!(preferences(""), ("", false, 1.0));
+        let out = detached("dark\nscale 1.00\nout Waves\nout Source\n");
+        assert_eq!(out, [Tab::Source, Tab::Waves]);
         let driver = "#    Driver /tb/dut/count /src/a b.vhd(14)";
         assert_eq!(source_line(driver), Some(("/src/a b.vhd", 14)));
         assert_eq!(source_line("   Process /tb/always@3"), None);

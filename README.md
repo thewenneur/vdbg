@@ -328,9 +328,11 @@ the design.
   (all of it, `uniform` with the arithmetic of the package), `math_complex`
   (all of it: vdbg compiles the body that IEEE publishes, kept in `ieee/`,
   with a design that names the package), `fixed_pkg` and `float_pkg` the same
-  way (arithmetic, comparisons, conversions, `to_string`), conversions between
+  way (arithmetic, comparisons, conversions, `to_string`, `from_string`,
+  `READ` and `WRITE`), conversions between
   `bit` and `std_ulogic`, constants in packages.
-- `std.textio`: text files (`file_open`, `file_close`, `endfile`, `readline`,
+- `std.textio`: a `line` is a pointer to a string (`new string'(...)`, `l.all`,
+  `l'length`, `l(i)`, `deallocate`); text files (`file_open`, `file_close`, `endfile`, `readline`,
   `writeline`, also to `output`), `write`, `hwrite`, `read`, `hread` for
   characters, strings, integers, booleans, times, bits and vectors.
 - Instances: generics and ports by name or position, expressions and literals
@@ -467,7 +469,7 @@ nothing is silently ignored. The main gaps, in the order planned:
 1. Aggregates other than `(others => x)`, and signals, on arrays whose
    length is only known when the simulation runs
    (slices, variables, parameters, results, every operator and `&` work, inside
-   subprograms); `l.all` of a `line` outside of a message, binary files,
+   subprograms); binary files,
    record elements of an unconstrained type, `new` of an array with a descending
    range that the type leaves open.
 2. In a subprogram that calls itself to a depth that only the running code
@@ -475,11 +477,9 @@ nothing is silently ignored. The main gaps, in the order planned:
    computes.
 3. A protected object declared
    in a subprogram is one object for all its calls.
-4. In the fixed and floating point packages of IEEE, what goes through a `line`:
-   `READ`, `WRITE`, `from_string` and their kin (a `line` is not yet a pointer
-   to a string). In generic packages: generics that are types or subprograms; a
-   name that two instances of one package give, in a file that uses both, must
-   be written with the instance (`inst.name`).
+4. In generic packages: generics that are types or subprograms; a name that
+   two instances of one package give, in a file that uses both, must be written
+   with the instance (`inst.name`).
 5. The rest of Verilog and SystemVerilog (see "Verilog").
 6. The window: waveform files to open later, a tree of scopes.
 

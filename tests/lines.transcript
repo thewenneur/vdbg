@@ -1,0 +1,53 @@
+# vsim -c -do do <tests>/lines.do <tests>
+-- Compiling entity ln1
+-- Compiling architecture a
+-- Compiling entity ag1
+-- Compiling architecture a
+-- Compiling entity ft1
+-- Compiling architecture a
+# Loading ln1
+# ** Note: true
+#    Time: 0 ns  Iteration: 0  Process: /ln1/line__13 File: <tests>/lines.vhd(17)
+# ** Note: hello world 42|14 14 h2 2
+#    Time: 0 ns  Iteration: 0  Process: /ln1/line__13 File: <tests>/lines.vhd(19)
+# ** Note: hel|lo world 42|11
+#    Time: 0 ns  Iteration: 0  Process: /ln1/line__13 File: <tests>/lines.vhd(20)
+# ** Note: otrue 9
+#    Time: 0 ns  Iteration: 0  Process: /ln1/line__13 File: <tests>/lines.vhd(21)
+# ** Note: 42 0false
+#    Time: 0 ns  Iteration: 0  Process: /ln1/line__13 File: <tests>/lines.vhd(23)
+# ** Note: abc74
+#    Time: 0 ns  Iteration: 0  Process: /ln1/line__13 File: <tests>/lines.vhd(24)
+# ** Note: abc7!
+#    Time: 0 ns  Iteration: 0  Process: /ln1/line__13 File: <tests>/lines.vhd(25)
+# ** Note: true
+#    Time: 0 ns  Iteration: 0  Process: /ln1/line__13 File: <tests>/lines.vhd(26)
+# ** Note: 1  1010
+#    Time: 0 ns  Iteration: 0  Process: /ln1/line__13 File: <tests>/lines.vhd(27)
+# 1  1010
+# ** Note: 0
+#    Time: 0 ns  Iteration: 0  Process: /ln1/line__13 File: <tests>/lines.vhd(28)
+# Loading ag1
+# ** Note: UUU1
+#    Time: 0 ns  Iteration: 0  Process: /ag1/line__42 File: <tests>/lines.vhd(45)
+# ** Note: ZZZ
+#    Time: 0 ns  Iteration: 0  Process: /ag1/line__42 File: <tests>/lines.vhd(45)
+# Loading ft1
+# ** Note: 0011.0100
+#    Time: 0 ns  Iteration: 0  Process: /ft1/line__54 File: <tests>/lines.vhd(58)
+# ** Note: 1010.1000
+#    Time: 0 ns  Iteration: 0  Process: /ft1/line__54 File: <tests>/lines.vhd(59)
+# ** Error: :ieee:fixed_generic_pkg:from_ostring: Bad string 12.4
+#    Time: 0 ns  Iteration: 0  Process: /ft1/line__54 File: <vdbg>/ieee/fixed_generic_pkg-body.vhdl(6110)
+# ** Note: UUUU.UUUU
+#    Time: 0 ns  Iteration: 0  Process: /ft1/line__54 File: <tests>/lines.vhd(60)
+# ** Note: 1010.0101 0110.1000true
+#    Time: 0 ns  Iteration: 0  Process: /ft1/line__54 File: <tests>/lines.vhd(62)
+# ** Note: false
+#    Time: 0 ns  Iteration: 0  Process: /ft1/line__54 File: <tests>/lines.vhd(63)
+# ** Note: 1010.0101 X.X 72.24
+#    Time: 0 ns  Iteration: 0  Process: /ft1/line__54 File: <tests>/lines.vhd(65)
+# ** Note: 1:10000001:10100000000000000000000
+#    Time: 0 ns  Iteration: 0  Process: /ft1/line__54 File: <tests>/lines.vhd(67)
+# ** Note: 40A00000
+#    Time: 0 ns  Iteration: 0  Process: /ft1/line__54 File: <tests>/lines.vhd(68)

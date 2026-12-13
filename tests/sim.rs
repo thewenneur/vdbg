@@ -417,6 +417,12 @@ fn fixed_float() {
     transcript("fixed_float", 0);
 }
 
+/// A `line` is a pointer to a string; text of the fixed and float packages.
+#[test]
+fn lines() {
+    transcript("lines", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

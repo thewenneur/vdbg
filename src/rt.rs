@@ -289,8 +289,6 @@ pub struct Kernel {
     stack_base: usize,
     /// How much of the last of them is in use: they are filled one after the other.
     tmp_used: usize,
-    /// The text of `line` variables; a variable holds its index plus one, or 0 before its first use.
-    lines: Vec<String>,
     /// Open text files; a file object holds its index plus one, 0 when closed, -1 for `output`.
     files: Vec<Option<TextFile>>,
     /// Whether the last textio `read` found a value.
@@ -2792,15 +2790,33 @@ pub extern "C" fn rt_num_shift(op: i64, dst: i64, a: i64, len: i64, signed: i64,
 
 // std.textio. Characters are Latin-1 in VHDL; a line keeps them as `char`s.
 
-/// The text of the `line` variable at `var`, allocated at its first use.
-fn line(k: &mut Kernel, var: i64) -> &mut String {
-    // SAFETY: compiled code passes the address of a line variable, 8 bytes.
-    let slot = unsafe { &mut *(var as *mut i64) };
-    if *slot == 0 {
-        k.lines.push(String::new());
-        *slot = k.lines.len() as i64;
+/// The text that the `line` variable at `var` points to: a `line` is a pointer to a
+/// string, kept as `new string` keeps one, after its left bound and its length.
+fn line_text(var: i64) -> String {
+    // SAFETY: compiled code passes the address of a line variable, 8 bytes, which holds
+    // null or a block of `rt_new` with 16 bytes of bounds before the characters.
+    unsafe {
+        let block = *(var as *const i64);
+        if block == 0 {
+            return String::new();
+        }
+        let len = *((block + 8) as *const i64);
+        bytes(block + 16, len).iter().map(|&b| b as char).collect()
     }
-    &mut k.lines[*slot as usize - 1]
+}
+
+/// Makes the `line` variable at `var` point to a new string, and frees the old one.
+fn line_put(var: i64, text: &str) {
+    let raw: Vec<u8> = text.chars().map(|c| c as u8).collect();
+    let block = rt_new(16 + raw.len() as i64);
+    // SAFETY: as in `line_text`; the new block has room for the bounds and the text.
+    unsafe {
+        *(block as *mut i64) = 1;
+        *((block + 8) as *mut i64) = raw.len() as i64;
+        bytes_mut(block + 16, raw.len() as i64).copy_from_slice(&raw);
+        rt_free(*(var as *const i64));
+        *(var as *mut i64) = block;
+    }
 }
 
 /// The enumeration literal as textio writes it: a character without its quotes.
@@ -2830,14 +2846,18 @@ pub extern "C" fn rt_msg_chars(p: i64, len: i64, table: i64) -> i64 {
 /// `l.all` in a message.
 pub extern "C" fn rt_msg_line(var: i64) -> i64 {
     let k = k();
-    let text = line(k, var).clone();
+    let text = line_text(var);
     k.msg += &text;
     0
 }
 
 /// `deallocate(l)`: the line is empty again.
 pub extern "C" fn rt_line_clear(var: i64) -> i64 {
-    line(k(), var).clear();
+    // SAFETY: compiled code passes the address of a line variable.
+    unsafe {
+        rt_free(*(var as *const i64));
+        *(var as *mut i64) = 0;
+    }
     0
 }
 
@@ -2846,14 +2866,15 @@ pub extern "C" fn rt_line_write(var: i64, left: i64, field: i64) -> i64 {
     let k = k();
     let text = std::mem::take(&mut k.msg);
     let pad = " ".repeat((field.max(0) as usize).saturating_sub(text.chars().count()));
-    let l = line(k, var);
-    if left != 0 {
-        *l += &text;
-        *l += &pad;
-    } else {
-        *l += &pad;
-        *l += &text;
-    }
+    let l = line_text(var);
+    line_put(
+        var,
+        &if left != 0 {
+            l + &text + &pad
+        } else {
+            l + &pad + &text
+        },
+    );
     0
 }
 
@@ -2926,13 +2947,14 @@ pub extern "C" fn rt_readline(file: i64, var: i64, loc: i64) -> i64 {
     while raw.last().is_some_and(|b| matches!(b, b'\n' | b'\r')) {
         raw.pop();
     }
-    *line(k, var) = raw.iter().map(|&b| b as char).collect();
+    line_put(var, &raw.iter().map(|&b| b as char).collect::<String>());
     0
 }
 
 pub extern "C" fn rt_writeline(file: i64, var: i64, loc: i64) -> i64 {
     let k = k();
-    let text = std::mem::take(line(k, var));
+    let text = line_text(var);
+    line_put(var, "");
     match k.files.get_mut((file - 1) as usize) {
         _ if file == -1 => k.transcript(if text.is_empty() { " " } else { &text }),
         Some(Some(TextFile::Write(f))) => {
@@ -2954,7 +2976,7 @@ pub extern "C" fn rt_writeline(file: i64, var: i64, loc: i64) -> i64 {
 /// `rt_read_ok` tells whether a value was there.
 pub extern "C" fn rt_line_read(var: i64, kind: i64, table: i64) -> i64 {
     let k = k();
-    let l = std::mem::take(line(k, var));
+    let l = line_text(var);
     let rest = if kind == 0 {
         l.as_str()
     } else {
@@ -2999,7 +3021,7 @@ pub extern "C" fn rt_line_read(var: i64, kind: i64, table: i64) -> i64 {
     } else {
         l.clone()
     };
-    *line(k, var) = left;
+    line_put(var, &left);
     value.unwrap_or(0)
 }
 
@@ -3007,7 +3029,7 @@ pub extern "C" fn rt_line_read(var: i64, kind: i64, table: i64) -> i64 {
 /// enumeration `table`; with `hex`, four elements per hexadecimal digit.
 pub extern "C" fn rt_line_read_vec(var: i64, dst: i64, len: i64, table: i64, hex: i64) -> i64 {
     let k = k();
-    let l = std::mem::take(line(k, var));
+    let l = line_text(var);
     // SAFETY: compiled code passes a buffer of `len` bytes.
     let dst = unsafe { bytes_mut(dst, len) };
     let names = &k.enums[table as usize];
@@ -3055,7 +3077,7 @@ pub extern "C" fn rt_line_read_vec(var: i64, dst: i64, len: i64, table: i64, hex
     } else {
         l.clone()
     };
-    *line(k, var) = left;
+    line_put(var, &left);
     0
 }
 

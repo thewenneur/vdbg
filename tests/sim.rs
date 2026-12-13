@@ -363,6 +363,12 @@ fn recompile() {
     transcript("recompile", 0);
 }
 
+/// A unit that the top does not use and that is out of date does not stop the load.
+#[test]
+fn stale_unit() {
+    transcript("stale", 0);
+}
+
 /// `-g` and `-G` on generics below the top.
 #[test]
 fn given() {

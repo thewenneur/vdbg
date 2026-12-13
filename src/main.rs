@@ -262,7 +262,7 @@ fn units(only: Option<&str>) -> Result<Vec<[String; 3]>, String> {
     let libs: Vec<(String, PathBuf)> = (libraries().into_iter())
         .filter(|(name, _)| only.is_none_or(|o| o.eq_ignore_ascii_case(name)))
         .collect();
-    let (analysis, _) = analyze(&library_files(&[]), |_| false)?;
+    let (analysis, _) = analyze(&library_files(&[]), |_| false, None)?;
     let mut found = vec![];
     for (lib, dir) in &libs {
         for unit in analysis.units().iter().filter(|u| u.library == *lib) {
@@ -403,9 +403,67 @@ const BODIES: [(&str, &[&str], &str); 3] = [
     ),
 ];
 
+/// The lines of each file that hold the design units `top` needs: those that answer to its
+/// name, to a name they write, and so on (an architecture and a package body answer to the
+/// name of their entity and package). More than it needs, as any word counts, and never
+/// less. None when no entity or configuration here is `top`.
+fn needed(
+    texts: &[&str],
+    units: &[Vec<(String, std::ops::Range<usize>)>],
+    top: &str,
+) -> Option<Vec<Vec<(usize, usize)>>> {
+    let answers_to = |key: &str| {
+        let words: Vec<&str> = key.split(' ').collect();
+        match words.as_slice() {
+            ["architecture", .., entity] => entity.to_string(),
+            ["package", "body", name, ..] => name.to_string(),
+            [_, name, ..] => name.to_string(),
+            _ => String::new(),
+        }
+    };
+    let top = top.to_ascii_lowercase();
+    let is_top = |key: &str| {
+        key == format!("entity {top}") || key.starts_with(&format!("configuration {top} "))
+    };
+    if !units.iter().flatten().any(|u| is_top(&u.0)) {
+        return None;
+    }
+    let mut wanted = std::collections::HashSet::from([top.clone()]);
+    let mut taken: Vec<Vec<bool>> = units.iter().map(|u| vec![false; u.len()]).collect();
+    loop {
+        let before = wanted.len();
+        for (f, file) in units.iter().enumerate() {
+            for (u, (key, range)) in file.iter().enumerate() {
+                if !taken[f][u] && wanted.contains(&answers_to(key)) {
+                    taken[f][u] = true;
+                    let text = texts[f][range.clone()].to_ascii_lowercase();
+                    let word = |c: char| c.is_alphanumeric() || c == '_';
+                    wanted.extend(text.split(|c| !word(c)).map(str::to_string));
+                }
+            }
+        }
+        if wanted.len() == before {
+            break;
+        }
+    }
+    let line = |f: usize, at: usize| texts[f][..at].matches('\n').count();
+    let lines = |f: usize| {
+        let of = |u: usize| (line(f, units[f][u].1.start), line(f, units[f][u].1.end));
+        (0..units[f].len())
+            .filter(|u| taken[f][*u])
+            .map(of)
+            .collect()
+    };
+    Some((0..units.len()).map(lines).collect())
+}
+
+/// Analyzes `files`. Counts and prints the errors of the files that `report` accepts and,
+/// with a `top`, only those of the design units that it needs: a unit that nothing uses
+/// may be out of date, as when a package it uses was compiled again from another file.
 fn analyze(
     files: &[(String, Standard, PathBuf)],
     report: impl Fn(&Path) -> bool,
+    top: Option<&str>,
 ) -> Result<(Analysis, usize), String> {
     let mut read: Vec<(Vec<String>, Standard, &PathBuf, String)> = vec![];
     for (lib, std, path) in files {
@@ -426,6 +484,17 @@ fn analyze(
         .iter()
         .map(|(_, std, _, text)| design_units(text, *std))
         .collect();
+    let texts: Vec<&str> = read.iter().map(|r| r.3.as_str()).collect();
+    let needed = top.and_then(|top| needed(&texts, &units, top));
+    let paths: Vec<PathBuf> = read.iter().map(|r| r.2.clone()).collect();
+    // Whether an error at this line (from 0) of this file counts.
+    let counts = |path: &Path, line: usize| {
+        let file = paths.iter().position(|p| p == path);
+        match (&needed, file) {
+            (Some(needed), Some(f)) => needed[f].iter().any(|r| r.0 <= line && line <= r.1),
+            _ => true,
+        }
+    };
     for i in 0..read.len() {
         for (key, range) in &units[i] {
             let later = |lib: &String| {
@@ -448,7 +517,9 @@ fn analyze(
         let parsed = parse(&text, std);
         if report(path) {
             let lines = vfl_syntax::LineIndex::new(&text);
-            for e in parsed.errors() {
+            let here =
+                |e: &&vfl_syntax::SyntaxError| counts(path, lines.line(e.range.start()) as usize);
+            for e in parsed.errors().iter().filter(here) {
                 out!(
                     "** Error: {}({}): {}",
                     path.display(),
@@ -499,7 +570,8 @@ fn analyze(
         .filter(|d| fatal.contains(&d.code))
     {
         let file = &analysis.files()[d.file as usize];
-        if report(&file.path) {
+        let line = file.line_index.line(d.range.start()) as usize;
+        if report(&file.path) && counts(&file.path, line) {
             out!(
                 "** Error: {}({}): {}",
                 file.path.display(),
@@ -536,7 +608,30 @@ fn vcom(args: &[String]) -> Result<u8, String> {
         .iter()
         .map(|p| (lib.clone(), std, p.clone()))
         .collect();
-    let (analysis, errors) = analyze(&library_files(&new), |p| files.iter().any(|f| f == p))?;
+    // Each file is checked against what was compiled before it, as when one command compiles
+    // each: a later file may compile a package again that an earlier one used as it was.
+    let keys = |p: &PathBuf| {
+        let text = std::fs::read(p).unwrap_or_default();
+        design_units(&String::from_utf8_lossy(&text), std)
+    };
+    let all: Vec<String> = files.iter().flat_map(keys).map(|u| u.0).collect();
+    let again = (1..all.len()).any(|i| all[..i].contains(&all[i]));
+    let (mut analysis, mut errors) = (None, 0);
+    for upto in if again {
+        1..files.len() + 1
+    } else {
+        files.len()..files.len() + 1
+    } {
+        let checked = |p: &Path| match again {
+            true => files[upto - 1] == p,
+            false => files.iter().any(|f| f == p),
+        };
+        let (done, found) = analyze(&library_files(&new[..upto]), checked, None)?;
+        (analysis, errors) = (Some(done), errors + found);
+    }
+    let Some(analysis) = analysis else {
+        return Ok(0);
+    };
     for unit in analysis.units() {
         if files.contains(&analysis.files()[unit.file as usize].path) {
             out!("-- Compiling {} {}", unit.kind.describe(), unit.name);
@@ -988,7 +1083,8 @@ impl Session {
         generics: &[(String, String)],
         plusargs: &[String],
     ) -> Result<(), String> {
-        let (analysis, errors) = analyze(files, |_| true)?;
+        // With Verilog, what an entity needs is not all in the text of VHDL.
+        let (analysis, errors) = analyze(files, |_| true, verilog.is_empty().then_some(top))?;
         if errors > 0 {
             return Err("vsim: the design has errors".into());
         }

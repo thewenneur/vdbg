@@ -1,0 +1,9 @@
+# vsim -c -do do <tests>/stale.do <tests>
+-- Compiling entity stale_user
+-- Compiling architecture a
+-- Compiling package stale_pk
+-- Compiling entity stale_tb
+-- Compiling architecture a
+# Loading stale_tb
+# ** Note: 2
+#    Time: 0 ns  Iteration: 0  Process: /stale_tb/line__8 File: <tests>/stale_b.vhd(8)

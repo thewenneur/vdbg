@@ -326,12 +326,10 @@ the design.
   its packages into the library `osvvm` in the order of its `osvvm.pro` and runs the
   three: `cargo install --path .` (or `VDBG=target/release/vdbg`), then
   `sh docs/osvvm-demos.sh`. Each demo takes 3 to 5 seconds to load.
-  Of the ten test benches of OSVVM's UART verification component, five (`SendGet1`,
-  `SendGet2`, `Checkers1`, `Checkers2`, `Overload1`) pass and write the transcript file
-  that GHDL writes; `Options1` and `Options2` pass, with other times than GHDL's after a
-  change of the baud rate (vdbg wakes `clk <= not clk after baud / 2` when `baud`
-  changes, as the LRM says; GHDL does not); `Scoreboard1`, `UartX1_1` and
-  `UartX1_2` stop on a subprogram generic that is not supported yet. The test bench
+  The ten test benches of OSVVM's UART verification component pass. Eight write the
+  transcript file that GHDL writes; `Options1` and `Options2` have other times than
+  GHDL's after a change of the baud rate (vdbg wakes `clk <= not clk after baud / 2`
+  when `baud` changes, as the LRM says; GHDL does not). The test bench
   takes about 15 seconds to load.
 - Packages with generics (`package p is generic (...)`) and their instances
   (`package q is new work.p generic map (...)`), as design units and in a

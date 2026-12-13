@@ -394,6 +394,8 @@ struct App {
     blocks_shown: Option<(String, bool)>,
     /// The scale the diagrams are drawn at: Ctrl and the wheel, or the buttons.
     enlarged: f32,
+    /// Asked by the Fit button: the scale at which the whole diagram is in view.
+    fit: bool,
     /// How the diagram was last seen: its scale, where it was scrolled to and the size of
     /// the view, so that a change of scale keeps the middle of the view in place.
     viewed: (f32, egui::Vec2, egui::Vec2),
@@ -411,7 +413,8 @@ struct App {
     fitted: bool,
     /// The colours of the theme shown, and the choice of theme as it was last saved.
     colors: Palette,
-    theme: egui::ThemePreference,
+    /// The preferences as last written to their file.
+    kept: String,
 }
 
 /// A widget at the left of a cell of the wave view.
@@ -570,7 +573,22 @@ fn visuals(dark: bool) -> egui::Visuals {
     v
 }
 
-/// Where the choice of a theme is kept, for every project of the user.
+/// What the file of preferences holds: the theme on its first line (all of it, once), then
+/// `short` when names are shown without their path and `scale <n>` for the diagrams.
+fn preferences(text: &str) -> (&str, bool, f32) {
+    let mut lines = text.lines().map(str::trim);
+    let theme = lines.next().unwrap_or_default();
+    let (mut short, mut scale) = (false, 1.0);
+    for line in lines {
+        match line.split_once(' ') {
+            Some(("scale", n)) => scale = n.parse().unwrap_or(1.0),
+            _ => short |= line == "short",
+        }
+    }
+    (theme, short, scale)
+}
+
+/// Where the preferences are kept, for every project of the user.
 fn theme_file() -> Option<std::path::PathBuf> {
     let home = || std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"));
     let dir = std::env::var_os("XDG_CONFIG_HOME").or(std::env::var_os("APPDATA"));
@@ -592,6 +610,9 @@ fn level(value: f64, (low, high): (f64, f64), (top, bottom): (f32, f32)) -> f32 
 const DIVIDER: usize = 1 << 40;
 const NAMES: f32 = 220.0;
 const VALUES: f32 = 110.0;
+
+/// Room around the blocks of a diagram for the labels at the ends of the stubs.
+const MARGIN: f32 = 150.0;
 
 impl App {
     fn send(&mut self, command: &str) {
@@ -1108,7 +1129,7 @@ impl App {
             }
             ui.separator();
             // The theme: as the system has it, or one of the two.
-            let mut theme = self.theme;
+            let mut theme = ui.ctx().options(|o| o.theme_preference);
             egui::ComboBox::from_id_salt("theme")
                 .width(60.0)
                 .selected_text(format!("{theme:?}"))
@@ -1779,12 +1800,14 @@ impl App {
             {
                 self.enlarged *= 1.25;
             }
+            self.fit = ui
+                .button("Fit")
+                .on_hover_text("The whole diagram")
+                .clicked();
         });
         if ui.rect_contains_pointer(ui.available_rect_before_wrap()) {
             self.enlarged *= ui.input(|i| i.zoom_delta());
         }
-        self.enlarged = self.enlarged.clamp(0.3, 2.0);
-        let z = self.enlarged;
         let made = self.blocks.as_ref().filter(|(of, _)| *of == scope);
         // A scope with one of the two only shows that one.
         if let Some((_, both)) = made
@@ -1803,6 +1826,17 @@ impl App {
             ui.allocate_space(ui.available_size());
             return;
         };
+        let ends = |b: &Block| ((b.x + b.w) as f32, (b.y + b.h) as f32);
+        let (right, bottom) = (diagram.blocks.iter().map(ends))
+            .fold((0f32, 0f32), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+        if self.fit {
+            // The margins around the drawing do not scale.
+            let room = self.viewed.2 - egui::vec2(2.0 * MARGIN, 40.0);
+            self.enlarged = (room.x / right.max(1.0)).min(room.y / bottom.max(1.0));
+        }
+        // Under 10% nothing is left to see: a diagram that large is moved through.
+        self.enlarged = self.enlarged.clamp(0.1, 2.0);
+        let z = self.enlarged;
         let colors = self.colors;
         // The signals of the scope by their name, each with its value at the cursor; a
         // record is its elements (`r.count`, `r.busy`), which are signals of their own.
@@ -1838,11 +1872,11 @@ impl App {
                 }
             }
         };
-        // Room around the blocks for the labels at the ends of the stubs.
-        const MARGIN: f32 = 150.0;
         let mut area = egui::ScrollArea::both().id_salt("architecture");
         let shown = Some((scope.clone(), self.flow));
-        if self.blocks_shown != shown {
+        if self.fit {
+            area = area.scroll_offset(egui::Vec2::ZERO);
+        } else if self.blocks_shown != shown {
             self.blocks_shown = shown;
             // The top of the leftmost block with a title: a large diagram is mostly room.
             let titled = diagram.blocks.iter().filter(|b| b.title.is_some());
@@ -1858,9 +1892,6 @@ impl App {
             area = area.scroll_offset(offset.max(egui::Vec2::ZERO));
         }
         let seen = area.auto_shrink(false).show(ui, |ui| {
-            let ends = |b: &Block| ((b.x + b.w) as f32, (b.y + b.h) as f32);
-            let (right, bottom) = (diagram.blocks.iter().map(ends))
-                .fold((0f32, 0f32), |a, b| (a.0.max(b.0), a.1.max(b.1)));
             let size = egui::vec2(right * z + 2.0 * MARGIN, bottom * z + 40.0);
             let (space, painter) = ui.allocate_painter(size, egui::Sense::hover());
             let origin = space.rect.min + egui::vec2(MARGIN, 20.0);
@@ -2984,19 +3015,21 @@ impl eframe::App for App {
         self.take_notes(ui.ctx());
         self.keys(ui.ctx());
         self.colors = palette(ui.visuals().dark_mode);
-        // The switch of the toolbar changed the theme: kept for the next time.
-        let theme = ui.ctx().options(|o| o.theme_preference);
-        if theme != self.theme {
-            self.theme = theme;
-            let name = match theme {
-                egui::ThemePreference::Dark => "dark",
-                egui::ThemePreference::Light => "light",
-                egui::ThemePreference::System => "system",
-            };
+        // A preference changed: kept for the next time.
+        let theme = match ui.ctx().options(|o| o.theme_preference) {
+            egui::ThemePreference::Dark => "dark",
+            egui::ThemePreference::Light => "light",
+            egui::ThemePreference::System => "system",
+        };
+        let short = if self.short { "short\n" } else { "" };
+        let kept = format!("{theme}\n{short}scale {:.2}\n", self.enlarged);
+        // Not while the pointer changes the scale: one write when it is done.
+        if kept != self.kept && !ui.input(|i| i.pointer.any_down() || i.modifiers.command) {
             if let Some(file) = theme_file() {
                 let _ = file.parent().map(std::fs::create_dir_all);
-                let _ = std::fs::write(file, name);
+                let _ = std::fs::write(file, &kept);
             }
+            self.kept = kept;
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         let shell = egui::Panel::bottom("shell")
@@ -3067,9 +3100,10 @@ pub fn run(
             style.spacing.button_padding = egui::vec2(7.0, 3.0);
         });
         let saved = theme_file().and_then(|f| std::fs::read_to_string(f).ok());
-        let theme = match saved.as_deref().map(str::trim) {
-            Some("dark") => egui::ThemePreference::Dark,
-            Some("light") => egui::ThemePreference::Light,
+        let (theme, short, scale) = preferences(saved.as_deref().unwrap_or_default());
+        let theme = match theme {
+            "dark" => egui::ThemePreference::Dark,
+            "light" => egui::ThemePreference::Light,
             _ => egui::ThemePreference::System,
         };
         cc.egui_ctx.set_theme(theme);
@@ -3147,17 +3181,18 @@ pub fn run(
             blocks: None,
             blocks_asked: None,
             blocks_shown: None,
-            enlarged: 1.0,
+            enlarged: scale,
+            fit: false,
             viewed: (1.0, egui::Vec2::ZERO, egui::Vec2::ZERO),
             flow: false,
-            short: false,
+            short,
             tints: HashMap::new(),
             now: 0,
             busy: true,
             traces: None,
             fitted: false,
             colors: palette(true),
-            theme,
+            kept: saved.unwrap_or_default(),
         };
         Ok(Box::new(app) as Box<dyn eframe::App>)
     };
@@ -3298,6 +3333,12 @@ mod tests {
         let note = "#    Time: 216 ns  Iteration: 0  Process: /tb/stim File: /src/a b.vhd(62)";
         assert_eq!(source_line(note), Some(("/src/a b.vhd", 62)));
         assert_eq!(source_line("# ** Note: count = 4"), None);
+        assert_eq!(preferences("dark\n"), ("dark", false, 1.0));
+        assert_eq!(
+            preferences("light\nshort\nscale 0.51\n"),
+            ("light", true, 0.51)
+        );
+        assert_eq!(preferences(""), ("", false, 1.0));
         let driver = "#    Driver /tb/dut/count /src/a b.vhd(14)";
         assert_eq!(source_line(driver), Some(("/src/a b.vhd", 14)));
         assert_eq!(source_line("   Process /tb/always@3"), None);

@@ -446,6 +446,14 @@ fn osvvm_ways() {
     assert_eq!(log, "to the file and the transcript\n");
 }
 
+/// Resolution functions of the design with one driver or several, alone and as elements
+/// of a record through a port; aggregate targets, functions told apart by their result,
+/// an alias with a signature, local arrays of records of a computed length, paths of units.
+#[test]
+fn resolution() {
+    transcript("resolution", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

@@ -405,6 +405,18 @@ fn math_complex() {
     transcript("math_complex", 0);
 }
 
+/// Packages with generics, and their instances.
+#[test]
+fn generic_packages() {
+    transcript("generic_packages", 0);
+}
+
+/// fixed_pkg and float_pkg, from the bodies of IEEE.
+#[test]
+fn fixed_float() {
+    transcript("fixed_float", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

@@ -1,0 +1,63 @@
+# vsim -c -do do <tests>/fixed_float.do <tests>
+-- Compiling entity fx1
+-- Compiling architecture a
+-- Compiling entity fl1
+-- Compiling architecture a
+# Loading fx1
+# ** Note: 0010.1100 1110.1000
+#    Time: 0 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(21)
+# ** Note: 11101.0000 -3
+#    Time: 0 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(22)
+# ** Note: 275 -150
+#    Time: 0 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(23)
+# ** Note: 00101.1000
+#    Time: 0 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(24)
+# ** Note: 00000111.10010000 756
+#    Time: 0 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(25)
+# ** Note: 00000010.01000000
+#    Time: 0 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(26)
+# ** Note: 11111110.00000000 -2000
+#    Time: 0 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(27)
+# ** Note: 11011.1000
+#    Time: 0 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(28)
+# ** Note: 00001.1000 00001.1000
+#    Time: 0 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(29)
+# ** Note: truetruetruetrue
+#    Time: 0 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(30)
+# ** Note: 1111.1111
+#    Time: 0 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(31)
+# ** Note: 0101.0110
+#    Time: 0 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(32)
+# ** Note: 1011.0000 11
+#    Time: 0 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(33)
+# ** Note: 1010.1000 A.8 72.40
+#    Time: 0 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(34)
+# ** Note: 11 -6
+#    Time: 0 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(35)
+# ** Note: 0110.0000 1110.1010
+#    Time: 0 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(36)
+# ** Note: 1110.1010 11101010
+#    Time: 0 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(37)
+# ** Note: 11111011.00000000 -500
+#    Time: 42 ns  Iteration: 0  Process: /fx1/line__13 File: <tests>/fixed_float.vhd(38)
+# Loading fl1
+# ** Note: 0:10000000:01100000000000000000000 BFC00000
+#    Time: 0 ns  Iteration: 0  Process: /fl1/line__47 File: <tests>/fixed_float.vhd(52)
+# ** Note: 0:01111111:01000000000000000000000 125
+#    Time: 0 ns  Iteration: 0  Process: /fl1/line__47 File: <tests>/fixed_float.vhd(53)
+# ** Note: C0840000 -33
+#    Time: 0 ns  Iteration: 0  Process: /fl1/line__47 File: <tests>/fixed_float.vhd(54)
+# ** Note: BFEAAAAB -1833
+#    Time: 0 ns  Iteration: 0  Process: /fl1/line__47 File: <tests>/fixed_float.vhd(55)
+# ** Note: 40880000 4
+#    Time: 0 ns  Iteration: 0  Process: /fl1/line__47 File: <tests>/fixed_float.vhd(56)
+# ** Note: truetruetruefalse
+#    Time: 0 ns  Iteration: 0  Process: /fl1/line__47 File: <tests>/fixed_float.vhd(57)
+# ** Note: 40E00000
+#    Time: 0 ns  Iteration: 0  Process: /fl1/line__47 File: <tests>/fixed_float.vhd(58)
+# ** Note: 3FB504F3 14142
+#    Time: 0 ns  Iteration: 0  Process: /fl1/line__47 File: <tests>/fixed_float.vhd(59)
+# ** Note: BFC00000
+#    Time: 0 ns  Iteration: 0  Process: /fl1/line__47 File: <tests>/fixed_float.vhd(60)
+# ** Note: BFC00000
+#    Time: 0 ns  Iteration: 0  Process: /fl1/line__47 File: <tests>/fixed_float.vhd(60)

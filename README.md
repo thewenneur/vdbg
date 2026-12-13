@@ -305,6 +305,9 @@ the design.
   unconstrained array parameters, signal and `inout` parameters, `wait` inside
   procedures. A call in a constant or in a bound (`clog2(DEPTH) - 1 downto 0`)
   is run at elaboration.
+- Packages with generics (`package p is generic (...)`) and their instances
+  (`package q is new work.p generic map (...)`), as design units and in a
+  declarative part: each instance has its own constants, types and variables.
 - Types: enumerations, integers, `time`, `real`, records, arrays (of scalars,
   arrays or records, also indexed by an enumeration type);
   `std_logic_1164` (resolution with several drivers, logical operators,
@@ -321,7 +324,8 @@ the design.
   matching `?= ?/= ?< ?<= ?> ?>=`; `minimum`, `maximum`), `math_real`
   (all of it, `uniform` with the arithmetic of the package), `math_complex`
   (all of it: vdbg compiles the body that IEEE publishes, kept in `ieee/`,
-  with a design that names the package), conversions between
+  with a design that names the package), `fixed_pkg` and `float_pkg` the same
+  way (arithmetic, comparisons, conversions, `to_string`), conversions between
   `bit` and `std_ulogic`, constants in packages.
 - `std.textio`: text files (`file_open`, `file_close`, `endfile`, `readline`,
   `writeline`, also to `output`), `write`, `hwrite`, `read`, `hread` for
@@ -468,7 +472,11 @@ nothing is silently ignored. The main gaps, in the order planned:
    computes.
 3. A protected object declared
    in a subprogram is one object for all its calls.
-4. The fixed and floating point packages of IEEE.
+4. In the fixed and floating point packages of IEEE, what goes through a `line`:
+   `READ`, `WRITE`, `from_string` and their kin (a `line` is not yet a pointer
+   to a string). In generic packages: generics that are types or subprograms; a
+   name that two instances of one package give, in a file that uses both, must
+   be written with the instance (`inst.name`).
 5. The rest of Verilog and SystemVerilog (see "Verilog").
 6. The window: waveform files to open later, a tree of scopes.
 

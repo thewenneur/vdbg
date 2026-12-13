@@ -117,7 +117,11 @@ impl Ty {
     }
 
     fn constrained(&self) -> bool {
-        self.arr().is_none_or(|a| a.len != UNCONSTRAINED)
+        match self {
+            Ty::Arr(a) => a.len != UNCONSTRAINED,
+            Ty::Rec(r) => r.fields.iter().all(|(_, _, t)| t.constrained()),
+            _ => true,
+        }
     }
 
     fn default_init(&self, buf: &mut [u8]) {
@@ -280,6 +284,11 @@ struct Cx<'a> {
     /// For 'instance_name: `entity(architecture)` of each instance, by its path.
     insts: HashMap<String, String>,
     funcs: Vec<(FuncId, u32)>,
+    /// The compiled resolution functions of the design, by declaration: the function and
+    /// the kernel memory it exchanges values through.
+    resolver_fns: HashMap<DeclId, (FuncId, usize)>,
+    /// The elements they resolve: function, net, byte offset, size, memory.
+    resolvers: Vec<(FuncId, u32, usize, usize, usize)>,
     enum_tables: HashMap<DeclId, u32>,
     /// Package constants, computed at their first use.
     /// The objects of packages; those of a generic package are kept for each instance.
@@ -316,6 +325,8 @@ struct Cx<'a> {
     /// code of those that wait for the others of their depth.
     compiling: Vec<usize>,
     deferred: Vec<(usize, FuncId, cranelift_codegen::Context)>,
+    /// The result type that the context of the function call being resolved wants.
+    wanted: Option<Ty>,
     making: Vec<(DeclId, usize)>,
     partial: Vec<Vec<(DeclId, Obj)>>,
     /// Objects in memory whose value is only known when the simulation runs.
@@ -452,6 +463,8 @@ struct Fx<'c, 'a, 'b> {
     frames: Vec<Frame>,
     /// The call whose string result goes to the message buffer.
     text_call: Option<vfl_syntax::TextRange>,
+    /// The object the first parameter of the next expanded call is, instead of its actual.
+    passed: Option<Obj>,
     /// In `new t(1 to n)`: the bounds may be computed by the code anywhere.
     heap: bool,
 }
@@ -944,6 +957,7 @@ fn function_at<T>(
         frames: vec![],
         chain_id: None,
         text_call: None,
+        passed: None,
         heap: false,
         temps: false,
         dead: false,
@@ -1660,6 +1674,179 @@ impl<'a> Fx<'_, 'a, '_> {
     }
 
     /// Two arrays must have the same length: checked now, or by the code.
+    /// The scalar elements of a signal of subtype `ind` (type `ty`, at byte `off`) that a
+    /// resolution function of the design resolves: offset, size and function.
+    /// shortcut: signals declared in the design only, and a function for a scalar; add
+    /// ports left open and functions that resolve a whole array when a design has them.
+    fn resolutions(
+        &mut self,
+        ind: &SyntaxNode,
+        ty: &Ty,
+        off: u32,
+        out: &mut Vec<(u32, u32, DeclId)>,
+    ) -> R<()> {
+        if let Some(res) = child(ind, K::RESOLUTION_INDICATION) {
+            let name = (res.descendants_with_tokens())
+                .filter_map(|e| e.into_token())
+                .find(|t| matches!(t.kind(), K::IDENT | K::EXT_IDENT));
+            let ids = name.map(|t| self.targets(&t)).unwrap_or_default();
+            let (elem, count) = match ty {
+                Ty::Arr(a) if a.len != UNCONSTRAINED && a.dynamic == 0 => (&a.elem, a.len),
+                _ => (ty, 1),
+            };
+            // `resolved` of std_logic_1164 is the kernel's own. Of overloads
+            // (`resolved_max` of OSVVM), the one that returns the element's type.
+            let own: Vec<DeclId> = (ids.into_iter())
+                .filter(|d| self.cx.std_name(*d).is_none())
+                .collect();
+            let first = own.first().copied();
+            let fitting = own.into_iter().find(|d| {
+                let ret =
+                    (self.body_of(*d).ok()).and_then(|(file, b)| self.returned(ind, file, &b));
+                ret.is_some_and(|r| self.compatible(elem, &r))
+            });
+            let Some(f) = fitting.or(first) else {
+                return Ok(());
+            };
+            if elem.composite() {
+                return self.unsupported(ind, "a resolution function for a composite value");
+            }
+            out.extend((0..count).map(|i| (off + i * elem.size(), elem.size(), f)));
+            return Ok(());
+        }
+        let mark = ind.children().find(|c| c.kind() != K::RANGE_CONSTRAINT);
+        let mut mark = mark.ok_or("internal: missing type mark")?;
+        while mark.kind() == K::CALL_EXPR {
+            mark = mark.children().next().unwrap_or(mark.clone());
+        }
+        let Some((_, decl)) = self.target(&mark) else {
+            return Ok(());
+        };
+        if !matches!(decl.kind, DeclKind::Type | DeclKind::Subtype) {
+            return Ok(());
+        }
+        let node = self.decl_node(decl, &[K::SUBTYPE_DECL, K::TYPE_DECL])?;
+        self.in_file(decl.file, |fx| {
+            if let Some(inner) = child(&node, K::SUBTYPE_INDICATION) {
+                return fx.resolutions(&inner, ty, off, out);
+            }
+            let def = node.children().find(|c| c.kind() != K::LABEL);
+            match (def, ty) {
+                (Some(def), Ty::Arr(a)) if def.kind() == K::ARRAY_TYPE_DEF => {
+                    let elem = (def.children())
+                        .filter(|c| c.kind() == K::SUBTYPE_INDICATION)
+                        .last()
+                        .ok_or("internal: array without element type")?;
+                    if a.len == UNCONSTRAINED || a.dynamic != 0 {
+                        return Ok(());
+                    }
+                    let mut one = vec![];
+                    fx.resolutions(&elem, &a.elem, 0, &mut one)?;
+                    for i in 0..a.len * !one.is_empty() as u32 {
+                        let at = off + i * a.elem.size();
+                        out.extend(one.iter().map(|(o, size, f)| (at + o, *size, *f)));
+                    }
+                }
+                (Some(def), Ty::Rec(r)) if def.kind() == K::RECORD_TYPE_DEF => {
+                    for el in def.children().filter(|c| c.kind() == K::ELEMENT_DECL) {
+                        let Some(ind) = child(&el, K::SUBTYPE_INDICATION) else {
+                            continue;
+                        };
+                        for id in child(&el, K::IDENT_LIST).iter().flat_map(idents) {
+                            let key = identifier_key(id.text());
+                            if let Some(f) = r.fields.iter().find(|f| f.0 == *key) {
+                                fx.resolutions(&ind, &f.2, off + f.1, out)?;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+
+    /// The resolution function `f` compiled for the kernel to call: it reads the number
+    /// of drivers and the address of their values at the memory returned with it, and
+    /// writes the resolved value after them.
+    fn resolver(&mut self, n: &SyntaxNode, f: DeclId) -> R<(FuncId, usize)> {
+        if let Some(made) = self.cx.resolver_fns.get(&f) {
+            return Ok(*made);
+        }
+        let buf = self.cx.k.alloc(24) as usize;
+        let (_, id) = function(self.cx, NONE, |fx| {
+            // `n` stands for the one actual: the drivers' values, passed below.
+            let Some(c) = fx.overload(n, &[f], std::slice::from_ref(n))? else {
+                return fx.err(n, "a resolution function takes one parameter");
+            };
+            let Some(Ty::Arr(a)) = c.4.first().cloned() else {
+                return fx.err(n, "a resolution function takes an array of values");
+            };
+            let count = fx.load_at(V::K(buf as i64), &Ty::Int(0));
+            let values = fx.load_at(V::K(buf as i64 + 8), &Ty::Int(0));
+            let ty = fx.sized(&a, V::K(0), false, count);
+            fx.passed = Some(Obj::At(values, ty));
+            let Some((ty, v)) = fx.expand(n, c)? else {
+                return fx.err(n, "a resolution function returns a value");
+            };
+            fx.store(V::K(buf as i64 + 16), 0, &ty, v);
+            let zero = fx.b.ins().iconst(I64, 0);
+            fx.b.ins().return_(&[zero]);
+            Ok(((), true))
+        })?;
+        let made = (id.ok_or("internal: no resolution function")?, buf);
+        self.cx.resolver_fns.insert(f, made);
+        Ok(made)
+    }
+
+    /// `(a, b) := v`: the variables of the aggregate take the value's elements in order,
+    /// a vector taking as many elements as it has.
+    /// shortcut: positional targets of a known size, variables only; add choices, signals
+    /// and run-time sizes when a design needs them.
+    fn spread(&mut self, n: &SyntaxNode, target: &SyntaxNode, value: &SyntaxNode) -> R<()> {
+        let mut places = vec![];
+        for assoc in (target.children()).filter(|c| c.kind() == K::ELEMENT_ASSOCIATION) {
+            let named = child(&assoc, K::CHOICES).is_some();
+            let Some(el) = assoc.children().last().filter(|_| !named) else {
+                return self.unsupported(n, "an aggregate target with choices");
+            };
+            let p = self.place(&el)?;
+            if p.sig.is_some() || p.konst.is_some() {
+                return self.err(n, &format!("`{}` is not a variable", el.text()));
+            }
+            if p.ty.dynamic() || !p.ty.constrained() {
+                return self.unsupported(n, "an aggregate target of a size the code computes");
+            }
+            places.push(p);
+        }
+        let (ty, v) = self.expr(value, None)?;
+        // The value first: it may be made of the targets (`(a, b) := (b, a)`).
+        let size = self.size_v(&ty);
+        let copy = self.temp_v(size);
+        self.store(copy, 0, &ty, v);
+        let total: u32 = places.iter().map(|p| p.ty.size()).sum();
+        match &ty {
+            Ty::Arr(a) => {
+                let whole = a.with(0, false, total / a.elem.size().max(1));
+                self.same_size(n, &ty, &whole)?;
+            }
+            Ty::Rec(r) if r.fields.len() == places.len() => {}
+            _ => return self.err(n, "value of the wrong type for this aggregate"),
+        }
+        let mut off = 0;
+        for p in places {
+            let at = self.ibin(Op::Add, copy, V::K(off));
+            let v = if p.ty.composite() {
+                at
+            } else {
+                self.load_at(at, &p.ty)
+            };
+            self.store(p.addr, 0, &p.ty, v);
+            off += p.ty.size() as i64;
+        }
+        Ok(())
+    }
+
     fn same_size(&mut self, n: &SyntaxNode, a: &Ty, b: &Ty) -> R<()> {
         let dynamic = |t: &Ty| t.arr().is_some_and(|a| a.dynamic != 0);
         if !dynamic(a) && !dynamic(b) {
@@ -1761,9 +1948,13 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             _ => return None,
         };
-        let (file, body) = (candidate.0, candidate.1);
+        self.returned(n, candidate.0, &candidate.1)
+    }
+
+    /// The type that the function of this body returns, called at `n`.
+    fn returned(&mut self, n: &SyntaxNode, file: FileId, body: &SyntaxNode) -> Option<Ty> {
         let mark = after(&body.children().next()?, K::RETURN_KW)?;
-        let inst = self.callee_instance(n, file, &body).ok()?;
+        let inst = self.callee_instance(n, file, body).ok()?;
         let outer = inst.map(|(g, inst)| (g, self.cx.cur_inst.insert(g, inst)));
         let ty = self.in_file(file, |fx| match fx.target(&mark) {
             Some((d, _)) => fx.mark(d),
@@ -1929,13 +2120,13 @@ impl<'a> Fx<'_, 'a, '_> {
                         let ind = child(&el, K::SUBTYPE_INDICATION)
                             .ok_or("internal: element without a subtype")?;
                         let ty = fx.subtype(&ind)?;
-                        if !ty.constrained() {
-                            return fx
-                                .unsupported(&el, "a record element of an unconstrained type");
-                        }
                         for id in child(&el, K::IDENT_LIST).iter().flat_map(idents) {
                             fields.push((identifier_key(id.text()).to_string(), off, ty.clone()));
-                            off += ty.size();
+                            // An element of any length has no size until a subtype or
+                            // an actual gives one: the offsets are those of that type.
+                            if ty.constrained() {
+                                off += ty.size();
+                            }
                         }
                     }
                     Ok(Ty::Rec(Rc::new(Rec { base: d, fields })))
@@ -1978,6 +2169,34 @@ impl<'a> Fx<'_, 'a, '_> {
             return self.err(&mark, "unknown type");
         };
         let mut ty = self.mark_at(&mark, d)?;
+        if let Ty::Rec(r) = &ty {
+            // `rec(a(7 downto 0), b(0 to 3))`: a constraint for each named element.
+            let (mut fields, mut off) = (r.fields.clone(), 0);
+            for c in constraints.iter().flatten() {
+                let name = c.children().next().map(|n| n.text().to_string());
+                let key = name
+                    .as_deref()
+                    .map(|n| identifier_key(n.trim()).to_string());
+                let Some(f) = fields.iter_mut().find(|f| Some(&f.0) == key.as_ref()) else {
+                    return self.err(c, "constraint on what is not an element of the record");
+                };
+                let ranges: Vec<_> = args(c).into_iter().map(Some).collect();
+                let [first, rest @ ..] = ranges.as_slice() else {
+                    return self.err(c, "missing constraint");
+                };
+                f.2 = self.constrain(&f.2.clone(), first.as_ref(), rest)?;
+            }
+            for f in &mut fields {
+                f.1 = off;
+                if f.2.constrained() {
+                    off += f.2.size();
+                }
+            }
+            return Ok(Ty::Rec(Rc::new(Rec {
+                base: r.base,
+                fields,
+            })));
+        }
         if let [first, rest @ ..] = constraints.as_slice() {
             ty = self.constrain(&ty, first.as_ref(), rest)?;
         }
@@ -2449,7 +2668,11 @@ impl<'a> Fx<'_, 'a, '_> {
                         return place;
                     }
                 }
-                let obj = match self.cx.scope.get(&d).or(self.cx.global(d)).cloned() {
+                let known = self.cx.scope.get(&d).or(self.cx.global(d)).cloned();
+                // What is made now is not the memory of a call of the subprogram being
+                // compiled apart, if any: see `Kernel::set_frame`.
+                let (first, lazy) = (self.cx.k.allocated(), known.is_none());
+                let obj = match known {
                     Some(obj) => obj,
                     None if matches!(decl.kind, DeclKind::Generic { .. })
                         && self.cx.generic_of(d).is_some() =>
@@ -2500,8 +2723,14 @@ impl<'a> Fx<'_, 'a, '_> {
                             .unsupported(n, &format!("`{}` ({})", n.text(), decl.kind.describe()));
                     }
                 };
+                if lazy {
+                    let made = (first, self.cx.k.allocated());
+                    self.cx.k.lasting.push(made);
+                }
+                // A file is open or not as the simulation goes, wherever it was first used.
+                let is_file = matches!(&obj, Obj::Mem(_, Ty::File));
                 let run_time = matches!(obj, Obj::Sig { .. } | Obj::At(..))
-                    || matches!(obj, Obj::Mem(..)) && self.cx.vars.contains(&d);
+                    || matches!(obj, Obj::Mem(..)) && (is_file || self.cx.vars.contains(&d));
                 if let Some((local, tainted)) = &mut self.cx.probe {
                     *tainted |= run_time && !local.contains(&d);
                     // Its address is a value of the code around, which the code tried here cannot use.
@@ -2516,7 +2745,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         ..at(0, &ty)
                     }),
                     Obj::Mem(addr, ty) => Ok(Place {
-                        frozen: !self.cx.vars.contains(&d),
+                        frozen: !is_file && !self.cx.vars.contains(&d),
                         ..at(addr, &ty)
                     }),
                     Obj::At(addr, ty) => Ok(Place { addr, ..at(0, &ty) }),
@@ -2871,7 +3100,7 @@ impl<'a> Fx<'_, 'a, '_> {
                                 .is_some_and(|d| d.kind == DeclKind::Function)
                         }) =>
                     {
-                        self.call_fn(n, &ids, None)
+                        self.call_fn(n, &ids, None, want)
                     }
                     _ => {
                         let p = self.place(n)?;
@@ -2900,7 +3129,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         .decl(*d)
                         .is_some_and(|d| d.kind == DeclKind::Function)
                 }) {
-                    return self.call_fn(n, &ids, Some(n));
+                    return self.call_fn(n, &ids, Some(n), want);
                 }
                 match self.target(&head).filter(|_| named) {
                     Some((d, decl))
@@ -4082,6 +4311,8 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                     // shortcut: a subtype of real answers with the bounds of real, as a
                     // type keeps no range of reals; keep one when a design reads them.
+                    (Ty::Time, "left" | "low") => Ok((ty, V::K(i64::MIN))),
+                    (Ty::Time, "right" | "high") => Ok((ty, V::K(i64::MAX))),
                     (Ty::Real, "left" | "low") => Ok((ty, V::K(f64::MIN.to_bits() as i64))),
                     (Ty::Real, "right" | "high") => Ok((ty, V::K(f64::MAX.to_bits() as i64))),
                     _ => self.unsupported(n, &format!("'{attr} of this type")),
@@ -4242,7 +4473,13 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                     text.extend(labels.into_iter().rev());
                     text.push(':');
-                    text += &name;
+                    // The entity or architecture itself is the instance: nothing after it.
+                    let unit = self.target(&prefix).is_some_and(|(_, x)| {
+                        matches!(x.kind, DeclKind::Entity | DeclKind::Architecture)
+                    });
+                    if !unit {
+                        text += &name;
+                    }
                 } else {
                     text += &name;
                 }
@@ -4384,12 +4621,31 @@ impl<'a> Fx<'_, 'a, '_> {
                 }
             }
             "to_01" if !args.is_empty() => {
-                let (ty, v) = self.expr(&args[0], None)?;
-                vector(self, &ty)?;
+                // A character literal has the type that this overload returns.
+                let el = self.cx.roots[decl.file as usize].covering_element(decl.full_range);
+                let spec = el.as_node().cloned().or_else(|| el.parent());
+                let want = match args[0].kind() {
+                    K::LITERAL => spec.and_then(|s| self.returned(n, decl.file, &s)),
+                    _ => None,
+                };
+                let (ty, v) = self.expr(&args[0], want.as_ref())?;
+                let el = ty.arr().map_or(&ty, |a| &a.elem).clone();
                 let xmap = match args.get(1) {
-                    Some(x) => self.expr(x, None)?.1,
+                    Some(x) => self.expr(x, Some(&el))?.1,
                     None => V::K(2),
                 };
+                if let Ty::Enum(_) = ty {
+                    // std_logic_1164: one element, by the same rule.
+                    let (at, out) = (self.addr_of(&ty, v), self.temp_v(V::K(1)));
+                    self.call(
+                        rt::rt_to_01 as *const () as usize,
+                        &[out, at, V::K(1), xmap],
+                    );
+                    return Ok((ty.clone(), self.load_at(out, &ty)));
+                }
+                if ty.arr().is_none() {
+                    return self.err(n, "`to_01` expects a vector or an element of one");
+                }
                 let len = self.size_v(&ty);
                 let out = self.temp_v(len);
                 self.call(rt::rt_to_01 as *const () as usize, &[out, v, len, xmap]);
@@ -4442,6 +4698,25 @@ impl<'a> Fx<'_, 'a, '_> {
                 };
                 let code = rt::R_MATH + rt::MATH.iter().position(|f| *f == name).unwrap() as i64;
                 Ok((Ty::Real, self.real(code, vals[0], vals[1])))
+            }
+            // Of the elements of one array of scalars.
+            "maximum" | "minimum" if args.len() == 1 => {
+                let (ty, v) = self.expr(&args[0], None)?;
+                let Some(elem) = ty.arr().map(|a| a.elem.clone()).filter(|e| !e.composite()) else {
+                    return self.err(
+                        n,
+                        &format!("`{name}` of one value expects an array of scalars"),
+                    );
+                };
+                let len = self.size_v(&ty);
+                let real = V::K((elem == Ty::Real) as i64);
+                let larger = V::K((name == "maximum") as i64);
+                let size = V::K(elem.size() as i64);
+                let v = self.call(
+                    rt::rt_extreme as *const () as usize,
+                    &[v, len, size, real, larger],
+                );
+                Ok((elem, v))
             }
             "maximum" | "minimum" => {
                 argc(self, 2)?;
@@ -4695,13 +4970,20 @@ impl<'a> Fx<'_, 'a, '_> {
     }
 
     /// A function call: the user's function that accepts the arguments, else one of `std` or `ieee`.
-    fn call_fn(&mut self, n: &SyntaxNode, ids: &[DeclId], call: Option<&SyntaxNode>) -> R<(Ty, V)> {
+    fn call_fn(
+        &mut self,
+        n: &SyntaxNode,
+        ids: &[DeclId],
+        call: Option<&SyntaxNode>,
+        want: Option<&Ty>,
+    ) -> R<(Ty, V)> {
         let head = call.and_then(|c| c.children().next()).unwrap_or(n.clone());
-        self.on_object(&head, |fx| fx.call_function(n, ids, call))
+        self.on_object(&head, |fx| fx.call_function(n, ids, call, want))
     }
 
     /// The variable of a package, made when it is first used: a shared variable.
     fn package_variable(&mut self, d: DeclId, decl: &Decl) -> R<Obj> {
+        let first = self.cx.k.allocated();
         // Asked for by its own initial values (a function called there reaches the object
         // through its package): what it holds so far.
         if let Some((_, level)) = self.cx.making.iter().find(|m| m.0 == d) {
@@ -4735,6 +5017,9 @@ impl<'a> Fx<'_, 'a, '_> {
         });
         self.cx.making.pop();
         let obj = obj?;
+        // Not the memory of a call of the subprogram being compiled apart, if any.
+        let made = (first, self.cx.k.allocated());
+        self.cx.k.lasting.push(made);
         self.cx.set_global(d, obj.clone());
         self.cx.vars.insert(d);
         Ok(obj)
@@ -4915,15 +5200,60 @@ impl<'a> Fx<'_, 'a, '_> {
                 Target::Decl(d) => Some(*d),
                 _ => None,
             });
-            Some(found.collect::<Vec<_>>())
+            // With a signature, `[string, boolean return integer]`: the subprograms whose
+            // parameters have these type marks, by name.
+            let mut marks: Vec<String> = vec![];
+            let mut signed = false;
+            let mut fresh = true;
+            for t in (node.descendants_with_tokens()).filter_map(|e| e.into_token()) {
+                match t.kind() {
+                    K::LBRACKET => signed = true,
+                    K::RETURN_KW | K::RBRACKET if signed => break,
+                    K::COMMA if signed => fresh = true,
+                    K::IDENT | K::EXT_IDENT if signed => {
+                        // A selected mark, `ieee.std_logic_1164.std_logic`: its last name.
+                        if !std::mem::take(&mut fresh) {
+                            marks.pop();
+                        }
+                        marks.push(identifier_key(t.text()).to_string());
+                    }
+                    _ => {}
+                }
+            }
+            let profile = |d: &DeclId| -> Option<Vec<String>> {
+                let decl = self.cx.an.decl(*d)?;
+                let node = self.decl_node(decl, &[K::SUBPROGRAM_BODY, K::SUBPROGRAM_DECL]);
+                let spec = node.ok()?;
+                let mut marks = vec![];
+                for p in (spec.descendants()).filter(|c| c.kind() == K::INTERFACE_OBJECT_DECL) {
+                    // Not the parameters of a subprogram declared inside this one.
+                    let inner = p
+                        .ancestors()
+                        .filter(|a| matches!(a.kind(), K::SUBPROGRAM_BODY | K::SUBPROGRAM_DECL));
+                    if inner.count() > 1 && spec.kind() == K::SUBPROGRAM_BODY {
+                        continue;
+                    }
+                    let mark = child(&p, K::SUBTYPE_INDICATION)
+                        .and_then(|i| i.children().find(|c| c.kind() != K::RESOLUTION_INDICATION))
+                        .and_then(|m| last_ident(&m))?;
+                    let count = child(&p, K::IDENT_LIST).iter().flat_map(idents).count();
+                    marks.extend(vec![identifier_key(mark.text()).to_string(); count]);
+                }
+                Some(marks)
+            };
+            let found: Vec<DeclId> = found.collect();
+            let fits: Vec<DeclId> = (found.iter().copied())
+                .filter(|d| signed && profile(d).is_some_and(|p| p == marks))
+                .collect();
+            Some(if fits.is_empty() { found } else { fits })
         });
         let subprogram = |t: &DeclId| {
             (self.cx.an.decl(*t))
                 .is_some_and(|x| matches!(x.kind, DeclKind::Function | DeclKind::Procedure))
         };
-        named
-            .filter(|found| !found.is_empty() && found.iter().all(subprogram))
-            .unwrap_or(vec![d])
+        // An enumeration literal of the same name (`Send`) is not what a call means.
+        let named = named.map(|found| found.into_iter().filter(subprogram).collect::<Vec<_>>());
+        named.filter(|found| !found.is_empty()).unwrap_or(vec![d])
     }
 
     /// Whether the function `d` can be called with `given` arguments.
@@ -4956,6 +5286,7 @@ impl<'a> Fx<'_, 'a, '_> {
         n: &SyntaxNode,
         ids: &[DeclId],
         call: Option<&SyntaxNode>,
+        want: Option<&Ty>,
     ) -> R<(Ty, V)> {
         let is_fn = |d: &&DeclId| {
             self.cx
@@ -4976,6 +5307,8 @@ impl<'a> Fx<'_, 'a, '_> {
         }
         // With a function of the packages of the same name, the types decide.
         let elements = call.map(elements).unwrap_or_default();
+        // A call in a text is one of a function that returns a string: see `msg`.
+        self.cx.wanted = want.cloned().or(self.cx.wanted.take());
         match self.overload_of(n, &user, &elements, false, !std.is_empty()) {
             Ok(Some(candidate)) => {
                 let result = self.expand(n, candidate)?;
@@ -5219,6 +5552,8 @@ impl<'a> Fx<'_, 'a, '_> {
                 f.elem == a.elem && (f.base == a.base || same(self.cx.cls(formal)))
             }
             (Ty::Int(_), Ty::Int(_)) => true,
+            // One record type, whatever the lengths its elements were given.
+            (Ty::Rec(f), Ty::Rec(a)) => f.base == a.base,
             _ => formal == actual,
         }
     }
@@ -5265,6 +5600,7 @@ impl<'a> Fx<'_, 'a, '_> {
         operands: bool,
         strict: bool,
     ) -> R<Option<Candidate>> {
+        let wanted = self.cx.wanted.take();
         let mut bodies: Vec<(FileId, SyntaxNode)> = vec![];
         let mut missing = None;
         for d in ids.iter().flat_map(|d| self.aliased(*d)) {
@@ -5325,7 +5661,15 @@ impl<'a> Fx<'_, 'a, '_> {
             };
             let mut types = vec![];
             // The types of the parameters are those of the instance, in a generic package.
-            let inst = self.callee_instance(n, file, &body)?;
+            // shortcut: an overload of a generic package whose instance the call does not
+            // tell is left out when others are there; needs vfl to say the instance.
+            let inst = match self.callee_instance(n, file, &body) {
+                Ok(inst) => inst,
+                Err(e) => {
+                    missing = Some(e);
+                    continue;
+                }
+            };
             let outer = inst.map(|(g, inst)| (g, self.cx.cur_inst.insert(g, inst)));
             for (_, decl) in &formals {
                 let ind = child(decl, K::SUBTYPE_INDICATION)
@@ -5352,6 +5696,20 @@ impl<'a> Fx<'_, 'a, '_> {
                         // A literal or an aggregate: it must be one of the parameter's type.
                         let typed = self.type_of(a, Some(fty));
                         ok &= typed.is_ok_and(|aty| self.compatible(fty, &aty));
+                    } else if let Some(kind) = (a.as_ref())
+                        .filter(|a| a.kind() == K::LITERAL)
+                        .and_then(|a| tokens(a).next().map(|t| t.kind()))
+                        .filter(|k| {
+                            let texts = [K::STRING_LITERAL, K::BIT_STRING_LITERAL, K::CHAR_LITERAL];
+                            texts.contains(k)
+                        })
+                    {
+                        // A string is an array of characters of some kind, a character is
+                        // one of them: never a record or a number.
+                        ok &= match kind {
+                            K::CHAR_LITERAL => matches!(fty, Ty::Enum(_)),
+                            _ => matches!(fty.arr().map(|a| &a.elem), Some(Ty::Enum(_))),
+                        };
                     } else if let Some(a) = a.as_ref().filter(|a| self.shared_literal(a)) {
                         // `true` of two enumerations: the one of the parameter's type, if any.
                         let typed = self.type_of(a, Some(fty));
@@ -5384,6 +5742,18 @@ impl<'a> Fx<'_, 'a, '_> {
                 .min()
             {
                 candidates = vec![candidates.swap_remove(inner.1)];
+            }
+        }
+        // Functions that differ by their result only: the one of the type the context wants.
+        if let (true, Some(w)) = (candidates.len() > 1, &wanted) {
+            let mut fits = vec![];
+            for c in &candidates {
+                let ty = self.returned(n, c.0, &c.1);
+                fits.push(ty.is_some_and(|ty| self.compatible(w, &ty)));
+            }
+            if fits.iter().filter(|f| **f).count() == 1 {
+                let mut fits = fits.into_iter();
+                candidates.retain(|_| fits.next().unwrap());
             }
         }
         if candidates.len() > 1 {
@@ -5441,6 +5811,7 @@ impl<'a> Fx<'_, 'a, '_> {
             };
             let mut aliased = false;
             let obj = match actual {
+                _ if self.passed.is_some() => self.passed.take().unwrap(),
                 None => {
                     let init = after(decl, K::COLON_EQ).ok_or("internal: no default")?;
                     self.in_file(file, |fx| fx.constant_inline(Some(fty), &init))?
@@ -6183,7 +6554,16 @@ impl<'a> Fx<'_, 'a, '_> {
             // shortcut: the function writes its result straight into the message, whatever its
             // length; a report inside such a function would mix with it. Needs dynamic strings.
             self.text_call = Some(n.text_range());
+            self.cx.wanted = Some(Ty::Arr(Rc::new(Arr {
+                base: self.cx.string,
+                elem: Ty::Enum(self.cx.character),
+                left: 1,
+                down: false,
+                len: UNCONSTRAINED,
+                dynamic: 0,
+            })));
             let done = self.expr(n, None);
+            self.cx.wanted = None;
             // A function compiled apart, as it calls itself, gives its result as a value.
             if self.text_call.take().is_some() {
                 let (ty, v) = done?;
@@ -6678,6 +7058,13 @@ impl<'a> Fx<'_, 'a, '_> {
                     if let Some(init) = &init {
                         self.init_net(net, &ty, init)?;
                     }
+                    let mut found = vec![];
+                    self.resolutions(&ind, &ty, 0, &mut found)?;
+                    for (off, size, f) in found {
+                        let (id, buf) = self.resolver(&ind, f)?;
+                        let part = (id, net, off as usize, size as usize, buf);
+                        self.cx.resolvers.push(part);
+                    }
                     Obj::Sig {
                         net,
                         off: 0,
@@ -6686,18 +7073,30 @@ impl<'a> Fx<'_, 'a, '_> {
                 }
                 _ if ty.arr().is_some_and(|a| a.dynamic != 0) => {
                     let a = ty.arr().unwrap();
-                    if !matches!(a.elem, Ty::Enum(_)) {
+                    if a.elem.dynamic() || !a.elem.constrained() {
                         return self.unsupported(
                             n,
                             "an array of this type with bounds only known when the simulation runs",
                         );
                     }
-                    // Zeroed: the first literal of the element type, its default value.
+                    // Zeroed: the first literal of an enumeration, its default value.
                     // shortcut: the memory lasts until the statement that called the subprogram
                     // ends, and its address does not survive a wait in a procedure.
                     let size = self.size_v(&ty);
                     self.temps = true;
                     let addr = self.call(rt::rt_tmp as *const () as usize, &[size]);
+                    if !matches!(a.elem, Ty::Enum(_)) {
+                        // Each element starts from the default value of its type.
+                        let one = a.elem.size() as usize;
+                        let blank = self.cx.k.alloc(one);
+                        // SAFETY: `blank` was just allocated with this length.
+                        a.elem
+                            .default_init(unsafe { std::slice::from_raw_parts_mut(blank, one) });
+                        self.call(
+                            rt::rt_repeat as *const () as usize,
+                            &[addr, V::K(blank as i64), V::K(one as i64), size],
+                        );
+                    }
                     if let Some(init) = &init {
                         let (t, v) = self.expr(init, Some(&ty))?;
                         self.same_size(init, &t, &ty)?;
@@ -7963,7 +8362,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     return self.err(n, "malformed assignment");
                 };
                 if target.kind() == K::AGGREGATE {
-                    return self.unsupported(n, "an aggregate as assignment target");
+                    return self.spread(n, &target, &value);
                 }
                 let p = self.place(&target)?;
                 if p.sig.is_some() || p.konst.is_some() {
@@ -8465,7 +8864,10 @@ impl<'a> Fx<'_, 'a, '_> {
         let Some(net) = p.sig else {
             return self.err(n, "the target is not a signal");
         };
-        if ty.size() != p.ty.size() || ty.composite() != p.ty.composite() {
+        if ty.dynamic() && !p.ty.dynamic() && p.ty.composite() {
+            // A value whose length the code computes: checked when the simulation runs.
+            self.same_size(n, &ty, &p.ty)?;
+        } else if ty.size() != p.ty.size() || ty.composite() != p.ty.composite() {
             return self.err(n, "the value does not fit the target");
         }
         let k = &mut self.cx.k;
@@ -8479,7 +8881,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 V::K(drv as i64),
                 p.noff,
                 src,
-                V::K(ty.size() as i64),
+                V::K(p.ty.size() as i64),
                 delay,
                 V::K(flags),
             ],
@@ -8716,6 +9118,8 @@ pub fn build(
         insts: HashMap::new(),
         tracks: HashMap::new(),
         funcs: vec![],
+        resolver_fns: HashMap::new(),
+        resolvers: vec![],
         enum_tables: HashMap::new(),
         globals: HashMap::new(),
         generic_pkgs: HashMap::new(),
@@ -8731,6 +9135,7 @@ pub fn build(
         inline: HashSet::new(),
         compiling: vec![],
         deferred: vec![],
+        wanted: None,
         making: vec![],
         partial: vec![],
         texts: HashMap::new(),
@@ -8843,6 +9248,11 @@ fn finish(mut cx: Cx) -> R<Design> {
             NONE => cx.k.inits.push(f),
             p => cx.k.procs[p as usize].func = f,
         }
+    }
+    for (id, net, off, size, buf) in std::mem::take(&mut cx.resolvers) {
+        let f = cx.module.get_finalized_function(id) as usize;
+        let part = rt::Resolve { off, size, buf, f };
+        cx.k.nets[net as usize].user.push(part);
     }
     for (id, reads) in std::mem::take(&mut cx.implied) {
         let f = cx.module.get_finalized_function(id) as usize;

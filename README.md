@@ -326,13 +326,24 @@ the design.
   its packages into the library `osvvm` in the order of its `osvvm.pro` and runs the
   three: `cargo install --path .` (or `VDBG=target/release/vdbg`), then
   `sh docs/osvvm-demos.sh`. Each demo takes 3 to 5 seconds to load.
+  Of the ten test benches of OSVVM's UART verification component, five (`SendGet1`,
+  `SendGet2`, `Checkers1`, `Checkers2`, `Overload1`) pass and write the transcript file
+  that GHDL writes; `Options1` and `Options2` pass, with other times than GHDL's after a
+  change of the baud rate (vdbg wakes `clk <= not clk after baud / 2` when `baud`
+  changes, as the LRM says; GHDL does not); `Scoreboard1`, `UartX1_1` and
+  `UartX1_2` stop on a subprogram generic that is not supported yet. The test bench
+  takes about 15 seconds to load.
 - Packages with generics (`package p is generic (...)`) and their instances
   (`package q is new work.p generic map (...)`), as design units and in a
   declarative part: each instance has its own constants, types and variables.
   A generic may be a type (`type element`) or a subprogram (`function match(...)
   return boolean`, also with `is <>`), given a user's or a built-in one.
 - Types: enumerations, integers, `time`, `real`, records, arrays (of scalars,
-  arrays or records, also indexed by an enumeration type);
+  arrays or records, also indexed by an enumeration type); record elements of an
+  unconstrained type, sized where the record is used (`rec(data(7 downto 0))`);
+  subtypes with a resolution function of the design, on a scalar or on the elements
+  of an array or of a record; an aggregate as the target of a variable assignment
+  (`(a, b) := v`);
   `std_logic_1164` (resolution with several drivers, logical operators,
   `rising_edge`, `falling_edge`), `numeric_std` (`+ - * / rem mod`,
   comparisons, `to_integer`, `to_unsigned`, `to_signed`, `resize`,
@@ -513,8 +524,7 @@ nothing is silently ignored. The main gaps, in the order planned:
 1. Aggregates other than `(others => x)`, and signals, on arrays whose
    length is only known when the simulation runs
    (slices, variables, parameters, results, every operator and `&` work, inside
-   subprograms); binary files,
-   record elements of an unconstrained type, `new` of an array with a descending
+   subprograms); binary files, `new` of an array with a descending
    range that the type leaves open.
 2. In a subprogram that calls itself to a depth that only the running code
    decides: a `wait`, signal parameters.

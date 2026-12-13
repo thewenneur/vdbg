@@ -88,6 +88,8 @@ pub struct Net {
     pub drivers: Vec<u32>,
     pub waits: Vec<u32>,
     pub resolved: bool,
+    /// The elements that a resolution function of the design computes from their drivers.
+    pub user: Vec<Resolve>,
     dirty: bool,
     /// A `when` reads this net: `run` pauses at the end of a cycle that changed it.
     watch: bool,
@@ -122,6 +124,15 @@ pub struct Track {
     /// S'stable(t) or, when the flag is set, S'quiet(t): the driver of a boolean that an
     /// event (a transaction) makes false, and that is true again `t` after the last one.
     calm: Option<(u32, u64, bool)>,
+}
+
+/// A scalar element of a net and the compiled resolution function of its subtype: the
+/// function reads `[count][address of the values]` at `buf` and writes its result after.
+pub struct Resolve {
+    pub off: usize,
+    pub size: usize,
+    pub buf: usize,
+    pub f: usize,
 }
 
 pub struct Driver {
@@ -283,6 +294,9 @@ pub struct Kernel {
     /// The store that the window shows.
     pub waves: Option<std::sync::Arc<crate::wave::Store>>,
     arena: Vec<Box<[u8]>>,
+    /// The parts of the arena, as index ranges, that hold objects of packages made when first
+    /// used: see `set_frame`.
+    pub lasting: Vec<(usize, usize)>,
     /// What `rt_tmp` gave since the last `rt_tmp_free`.
     tmp: Vec<Box<[u8]>>,
     /// For each subprogram compiled apart: the memory of one call (parameters, variables).
@@ -494,10 +508,15 @@ impl Kernel {
     }
 
     /// The frame is `slots`, and all that was allocated from `from` on.
+    /// The memory of a call of a subprogram compiled apart: `slots`, and what was
+    /// allocated from `from` on while it was compiled, but for the objects of packages
+    /// first used there (`lasting`), which are not the call's.
     pub fn set_frame(&mut self, frame: usize, slots: &[(usize, usize)], from: usize) {
-        let later = self.arena[from..]
-            .iter()
-            .map(|m| (m.as_ptr() as usize, m.len()));
+        let lasting =
+            |i: &usize| (self.lasting.iter()).any(|r| r.0 >= from && (r.0..r.1).contains(i));
+        let later = (from..self.arena.len())
+            .filter(|i| !lasting(i))
+            .map(|i| (self.arena[i].as_ptr() as usize, self.arena[i].len()));
         self.frames[frame] = slots.iter().copied().chain(later).collect();
     }
 
@@ -519,6 +538,7 @@ impl Kernel {
             drivers: vec![],
             waits: vec![],
             resolved,
+            user: vec![],
             dirty: false,
             watch: false,
             forced: vec![],
@@ -915,11 +935,21 @@ impl Kernel {
             n.cover.extend(d.spans.iter().map(|s| (s.0, s.1, i as u32)));
         }
         for n in &mut self.nets {
-            if matches!(n.drivers.as_slice(), [d] if self.drivers[*d as usize].full) {
+            let lone = matches!(n.drivers.as_slice(), [d] if self.drivers[*d as usize].full);
+            // A resolution function of the design is called for one driver too.
+            if lone && n.user.is_empty() {
                 n.cover = vec![];
             }
             n.cover.sort();
             n.widest = n.cover.iter().map(|c| c.1 - c.0).max().unwrap_or(0);
+        }
+        // The first value of such a signal is what its function makes of its drivers.
+        for i in (0..self.nets.len()).filter(|i| !self.nets[*i].user.is_empty()) {
+            let (cur, prev) = self.net_bytes(i);
+            let mut new = cur.to_vec();
+            self.user_resolve(i, 0, new.len(), &mut new);
+            cur.copy_from_slice(&new);
+            prev.copy_from_slice(&new);
         }
     }
 
@@ -1520,6 +1550,35 @@ impl Kernel {
         }
     }
 
+    /// Calls the resolution functions of the design for the elements of net `i` within
+    /// `lo..hi`, with the values of the drivers of each; `new` holds those bytes.
+    fn user_resolve(&self, i: usize, lo: usize, hi: usize, new: &mut [u8]) {
+        let net = &self.nets[i];
+        for r in (net.user.iter()).filter(|r| r.off >= lo && r.off + r.size <= hi) {
+            let mut vals = vec![];
+            let mut count = 0i64;
+            for &(from, to, d) in &net.cover {
+                if from <= r.off && r.off + r.size <= to {
+                    let drv = &self.drivers[d as usize];
+                    vals.extend_from_slice(&drv.val[r.off - drv.base..][..r.size]);
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                continue;
+            }
+            // SAFETY: `buf` is 24 bytes of kernel memory set aside for this function,
+            // which reads `count` values of `size` bytes and writes one after them.
+            unsafe {
+                *(r.buf as *mut i64) = count;
+                *((r.buf + 8) as *mut i64) = vals.as_ptr() as i64;
+                std::mem::transmute::<usize, extern "C" fn() -> i64>(r.f)();
+                let out = std::slice::from_raw_parts((r.buf + 16) as *const u8, r.size);
+                new[r.off - lo..][..r.size].copy_from_slice(out);
+            }
+        }
+    }
+
     /// Gives a net the value of its drivers, and of what is forced, over the bytes that are
     /// `touched`; then wakes the processes that wait on what changed.
     fn settle(&mut self, i: usize, stamp: u64) {
@@ -1554,6 +1613,9 @@ impl Kernel {
                         }
                     }
                 }
+            }
+            if !net.user.is_empty() {
+                self.user_resolve(i, lo, hi, &mut new);
             }
             for (off, bytes) in &net.forced {
                 let (from, to) = (lo.max(*off), hi.min(off + bytes.len()));
@@ -1768,18 +1830,31 @@ pub extern "C" fn rt_assign(drv: i64, off: i64, src: i64, len: i64, delay: i64, 
     let k = k();
     let at = k.now + delay.max(0) as u64;
     let d = &mut k.drivers[drv as usize];
-    if flags & 2 == 0 {
-        // shortcut: a pending transaction that overlaps the assigned bytes is dropped whole, and
-        // an inertial assignment rejects every earlier pulse; upgrade with per-element waveforms
-        // and the LRM's same-value rule when a design depends on either.
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    let value = unsafe { bytes(src, len) };
+    if flags & 2 == 0 && !d.pending.is_empty() {
+        // shortcut: a pending transaction that overlaps the assigned bytes is dropped whole;
+        // upgrade with per-element waveforms when a design depends on it.
         let overlaps = |p: &(u64, u32, Vec<u8>)| {
             (p.1 as i64) < off + len && off < p.1 as i64 + p.2.len() as i64
         };
-        d.pending
-            .retain(|p| !overlaps(p) || (flags & 1 != 0 && p.0 < at));
+        d.pending.retain(|p| !overlaps(p) || p.0 < at);
+        if flags & 1 == 0 {
+            // Inertial: the earlier transactions are rejected, but for those that come last
+            // and already give the new value (LRM 10.5.2.2).
+            let mut run = true;
+            for i in (0..d.pending.len()).rev() {
+                let p = &d.pending[i];
+                if !overlaps(p) {
+                    continue;
+                }
+                run &= p.1 as i64 == off && p.2 == value;
+                if !run {
+                    d.pending.remove(i);
+                }
+            }
+        }
     }
-    // SAFETY: compiled code passes a buffer of `len` bytes.
-    let value = unsafe { bytes(src, len) };
     let r = off as usize - d.base..(off + len) as usize - d.base;
     if delay <= 0
         && d.pending.is_empty()
@@ -1967,7 +2042,10 @@ pub extern "C" fn rt_msg_int(v: i64) -> i64 {
 }
 
 pub extern "C" fn rt_msg_time(v: i64) -> i64 {
-    k().msg.push_str(&fmt_time(v as u64));
+    // A time of a design may be negative, the kernel's never is.
+    let sign = if v < 0 { "-" } else { "" };
+    k().msg
+        .push_str(&format!("{sign}{}", fmt_time(v.unsigned_abs())));
     0
 }
 
@@ -2104,6 +2182,36 @@ pub extern "C" fn rt_is_x(p: i64, len: i64) -> i64 {
     unsafe { bytes(p, len) }
         .iter()
         .any(|b| !matches!(b, 2 | 3 | 6 | 7)) as i64
+}
+
+/// `maximum` or `minimum` of an array of scalars of `size` bytes (1 or 8; `real` says
+/// the 8 bytes are a floating point number). Of no element: the lowest or highest value.
+pub extern "C" fn rt_extreme(p: i64, len: i64, size: i64, real: i64, larger: i64) -> i64 {
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    let all = unsafe { bytes(p, len) }.chunks_exact(size as usize);
+    let values = all.map(|c| match c {
+        [b] => *b as i64,
+        _ => i64::from_le_bytes(c.try_into().unwrap()),
+    });
+    let key = |v: &i64| match real {
+        0 => *v as f64,
+        _ => f64::from_bits(*v as u64),
+    };
+    let by = |a: &i64, b: &i64| match real {
+        0 => a.cmp(b),
+        _ => key(a).total_cmp(&key(b)),
+    };
+    let found = if larger != 0 {
+        values.max_by(by)
+    } else {
+        values.min_by(by)
+    };
+    found.unwrap_or(match (larger != 0, size) {
+        (true, 8) => i64::MIN,
+        (false, 8) => i64::MAX,
+        (true, _) => 0,
+        (false, _) => 255,
+    })
 }
 
 /// `find_leftmost` and `find_rightmost` of numeric_std: the index of the first element from
@@ -2309,6 +2417,18 @@ pub extern "C" fn rt_arr_eq(a: i64, alen: i64, b: i64, blen: i64) -> i64 {
 pub extern "C" fn rt_fill(dst: i64, value: i64, len: i64) -> i64 {
     // SAFETY: compiled code passes a buffer of `len` bytes.
     unsafe { std::ptr::write_bytes(dst as *mut u8, value as u8, len.max(0) as usize) };
+    0
+}
+
+/// Fills `len` bytes at `dst` with copies of the `size` bytes at `src`.
+pub extern "C" fn rt_repeat(dst: i64, src: i64, size: i64, len: i64) -> i64 {
+    // SAFETY: compiled code passes a buffer of `len` bytes and one of `size` bytes.
+    let (out, one) = unsafe {
+        let out = std::slice::from_raw_parts_mut(dst as *mut u8, len.max(0) as usize);
+        (out, bytes(src, size))
+    };
+    out.chunks_mut(one.len().max(1))
+        .for_each(|c| c.copy_from_slice(&one[..c.len()]));
     0
 }
 

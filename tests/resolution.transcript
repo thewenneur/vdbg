@@ -1,0 +1,90 @@
+# vsim -c -do do <tests>/resolution.do <tests>
+-- Compiling package bp
+-- Compiling package body bp
+-- Compiling entity rs1
+-- Compiling architecture a
+-- Compiling package tp
+-- Compiling package body tp
+-- Compiling entity rs2_leaf
+-- Compiling architecture a
+-- Compiling entity rs2
+-- Compiling architecture a
+-- Compiling package rs3_pkg
+-- Compiling package body rs3_pkg
+-- Compiling entity rs3
+-- Compiling architecture a
+-- Compiling package rs4_pkg
+-- Compiling package body rs4_pkg
+-- Compiling entity rs4
+-- Compiling architecture a
+-- Compiling entity rs5
+-- Compiling architecture a
+# Loading rs1
+# ** Note: start, done=3
+#    Time: 0 ns  Iteration: 0  Process: /rs1/p1 File: <tests>/resolution.vhd(33)
+# ** Note: p2 before, done=2
+#    Time: 20 ns  Iteration: 0  Process: /rs1/p2 File: <tests>/resolution.vhd(42)
+# ** Note: p1 through, done=3
+#    Time: 30 ns  Iteration: 2  Process: /rs1/p1 File: <tests>/resolution.vhd(36)
+# ** Note: p2 through
+#    Time: 30 ns  Iteration: 2  Process: /rs1/p2 File: <tests>/resolution.vhd(44)
+# ** Note: p3 through
+#    Time: 30 ns  Iteration: 2  Process: /rs1/p3 File: <tests>/resolution.vhd(51)
+# Loading rs2
+# ** Note: model t=0 i=5
+#    Time: 10 ns  Iteration: 1  Process: /rs2/u/line__82 File: <tests>/resolution.vhd(87)
+# ** Note: model t=12000 i=3
+#    Time: 20 ns  Iteration: 1  Process: /rs2/u/line__82 File: <tests>/resolution.vhd(87)
+# ** Note: model t=7 i=9
+#    Time: 20 ns  Iteration: 3  Process: /rs2/u/line__82 File: <tests>/resolution.vhd(87)
+# Loading rs3
+# ** Note: data A5 err 011
+#    Time: 0 ns  Iteration: 0  Process: /rs3/line__167 File: <tests>/resolution.vhd(176)
+# ** Note: to_01 '1''0''1'
+#    Time: 0 ns  Iteration: 0  Process: /rs3/line__167 File: <tests>/resolution.vhd(178)
+# ** Note: find 4 false
+#    Time: 0 ns  Iteration: 0  Process: /rs3/line__167 File: <tests>/resolution.vhd(181)
+# ** Note: send integer 7
+#    Time: 0 ns  Iteration: 0  Process: /rs3/line__167 File: <tests>/resolution.vhd(137)
+# ** Note: ids 10 30
+#    Time: 1 ns  Iteration: 0  Process: /rs3/line__167 File: <tests>/resolution.vhd(186)
+# ** Note: paths :rs3: :rs3: :rs3(a):
+#    Time: 1 ns  Iteration: 0  Process: /rs3/line__167 File: <tests>/resolution.vhd(187)
+# Loading rs4
+# ** Note: 12000 ns 2
+#    Time: 1 ns  Iteration: 0  Process: /rs4/line__211 File: <tests>/resolution.vhd(214)
+# ** Note: -5000 ns
+#    Time: 2 ns  Iteration: 0  Process: /rs4/line__211 File: <tests>/resolution.vhd(217)
+# Loading rs5
+# ** Note: clk '0' 0 ns
+#    Time: 0 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)
+# ** Note: clk '1' 4 ns
+#    Time: 4 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)
+# ** Note: clk '0' 8 ns
+#    Time: 8 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)
+# ** Note: clk '1' 12 ns
+#    Time: 12 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)
+# ** Note: clk '0' 16 ns
+#    Time: 16 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)
+# ** Note: clk '1' 20 ns
+#    Time: 20 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)
+# ** Note: clk '0' 26 ns
+#    Time: 26 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)
+# ** Note: clk '1' 32 ns
+#    Time: 32 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)
+# ** Note: clk '0' 38 ns
+#    Time: 38 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)
+# ** Note: clk '1' 44 ns
+#    Time: 44 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)
+# ** Note: clk '0' 50 ns
+#    Time: 50 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)
+# ** Note: clk '1' 56 ns
+#    Time: 56 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)
+# ** Note: clk '0' 59 ns
+#    Time: 59 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)
+# ** Note: clk '1' 61 ns
+#    Time: 61 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)
+# ** Note: clk '0' 63 ns
+#    Time: 63 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)
+# ** Note: clk '1' 65 ns
+#    Time: 65 ns  Iteration: 0  Process: /rs5/line__231 File: <tests>/resolution.vhd(231)

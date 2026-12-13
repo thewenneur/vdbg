@@ -1,6 +1,6 @@
 # `-g` reaches every generic of that name that no generic map sets, or the one of an
 # instance by its path; `-G` also replaces what a generic map gives. A port sized by the
-# generic follows. As documented for ModelSim; not compared with it. `$1` is the directory
+# generic follows. As documented for ModelSim; not compared with it (the path names match GHDL). `$1` is the directory
 # of the sources.
 vlib work
 vcom -2008 $1/given.vhd

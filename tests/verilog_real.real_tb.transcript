@@ -1,0 +1,23 @@
+# vsim -c -do run -all; quit real_tb
+# Loading real_tb
+# real_tb.u 3.000000 2
+# real_tb.v 1.000000 4
+# 1.500000 4 4.000000e+00 0.50    1.500|
+# 2 3 2
+# 3 3.5
+# -0.75 4 1024 -2
+# neg
+# cmp ok
+# 3000 2.500000
+# 2.5 5 3
+# 7.500000 1
+# 0 4.25 5.25
+# 2.5 4.25
+# 3ff0000000000000 1
+# 1.25
+# 1e-05 1.23457e+08 0.0001 100000
+# 1e+06 2.5e-07
+# 9000
+# ** Note: finish called
+#    Time: 8730 ps  Process: /real_tb/initial__14
+# End time: 8730 ps  Errors: 0

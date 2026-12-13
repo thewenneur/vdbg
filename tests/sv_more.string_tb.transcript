@@ -1,0 +1,13 @@
+# vsim -c -do run -all; quit string_tb
+# Loading string_tb
+# hello|init|abc
+# hello
+# abc-5-2.5-ab
+# eq
+# ne
+# abc-5-2.5-ab
+# n=6
+#     x5|
+# sig[3] abc[5]
+# empty
+# [50%]

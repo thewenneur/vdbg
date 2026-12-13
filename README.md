@@ -386,6 +386,10 @@ generics set by the parameters; a port without a range takes that of its wire.
   vectors, memories (`reg [7:0] mem [0:3]`), vectors and memories of several dimensions
   (`reg [3:0][7:0] p`, `reg [7:0] m [0:1][0:2]`), wires that are not declared but
   connected to an instance;
+- real numbers: `real` and `realtime` variables, memories and parameters, arithmetic and
+  comparisons, `$itor`, `$rtoi`, `$realtobits`, `$bitstoreal`, `$sqrt`, `$pow`, `$ln`,
+  `$floor`, `$ceil`, the trigonometric functions, `$realtime`, delays that are real
+  (`#(PERIOD/2)`), `%f`, `%e` and `%g` with a width and a precision;
 - the gates `and`, `or`, `xor`, `nand`, `nor`, `xnor`, `buf` and `not`, with a delay too;
 - `assign`, also with a delay (`assign #2 y = a;`), `always` with `@(posedge/negedge ...)`,
   `@(a or b)`, `@*`, `#delay`, `always_ff`, `always_comb`, `initial`;
@@ -429,7 +433,9 @@ From SystemVerilog, in `.sv` files, what RTL usually needs:
 - `i++`, `i--`, `a += b` and the like, `for (int i = 0; ...)`, `break`,
   `continue`, `return`;
 - `.*` and `.name` port connections;
-- `assert (condition) ... else ...;`, which reports an error when it has no `else`.
+- `assert (condition) ... else ...;`, which reports an error when it has no `else`;
+- `string` variables, arguments and results of up to 256 characters, compared with `==`,
+  `$sformatf`, `$sformat` and `$swrite`.
 
 Nonblocking assignments take effect once everything that blocking and
 continuous assignments wake has run, as Verilog orders them: a clock made from
@@ -438,8 +444,8 @@ before the edge. In a `.v` file, the initial value of a variable (`reg clk = 0;`
 is an event at time 0; in a `.sv` file it is not.
 
 `tests/verilog.v`, `tests/verilog_gen.v`, `tests/verilog_inc.v`,
-`tests/verilog_hier.v`, `tests/verilog_sys.v`, `tests/verilog_more.v` and `fork_tb` of
-`tests/sv_more.sv` give the same `$display` lines as Icarus Verilog 12.
+`tests/verilog_hier.v`, `tests/verilog_sys.v`, `tests/verilog_more.v`, `tests/verilog_real.v`,
+and `fork_tb` and `string_tb` of `tests/sv_more.sv` give the same `$display` lines as Icarus Verilog 12.
 `tests/sv_basic.sv` gives the same lines as Verilator 5.020 (which has two
 states only: where vdbg prints `x`, Verilator prints 0, and the test avoids it).
 
@@ -467,8 +473,8 @@ needed for the comparison: an `always @*` whose inputs never change after time
 Verilog: Icarus does not run it and the processor traps after 37 cycles; vdbg
 and Verilator run it.
 
-Not yet: interfaces, classes, concurrent assertions (`assert property`), `real`
-numbers, the `string` type and `$sformatf`, files opened to read, unpacked structs,
+Not yet: interfaces, classes, concurrent assertions (`assert property`), the methods of
+a `string` (`len`, `substr`) and the concatenation of two, files opened to read, unpacked structs,
 unions, arrays of structs, variables in a package, `inside` with unknown bits (gives 0
 where the standard gives `x`), recursive tasks and functions, names into VHDL (a signal
 of an entity), arithmetic on a text held by a parameter, a `defparam` deeper than an

@@ -55,6 +55,10 @@ struct Type {
     /// The dimensions after the first, `[7:0]` of `logic [3:0][7:0]`: `range` counts
     /// elements of these.
     inner: &'static [(i64, i64)],
+    /// A real number: its 64 bits.
+    real: bool,
+    /// A `string`.
+    text: bool,
 }
 
 /// How many elements the dimensions hold together.
@@ -79,6 +83,8 @@ impl Type {
             zero: false,
             fields: &[],
             inner: &[],
+            real: false,
+            text: false,
         }
     }
 
@@ -106,6 +112,10 @@ pub(super) struct Sig {
     inner: &'static [(i64, i64)],
     /// The dimensions of a memory after `[aleft:aright]`.
     outer: &'static [(i64, i64)],
+    /// A real number: its 64 bits.
+    real: bool,
+    /// A `string`.
+    text: bool,
 }
 
 impl Sig {
@@ -124,6 +134,8 @@ impl Sig {
             fields: &[],
             inner: &[],
             outer: &[],
+            real: false,
+            text: false,
         }
     }
 
@@ -406,8 +418,174 @@ fn text_of(v: i64) -> Option<String> {
     TEXTS.with_borrow(|t| t.get(usize::try_from(v.checked_sub(TEXT)?).ok()?).cloned())
 }
 
+thread_local! {
+    /// The real numbers that parameters hold, as their texts: `REAL` plus the place here.
+    static REALS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+thread_local! {
+    /// Whether a source of the design may have a real number: when none does, no expression
+    /// is looked at twice to see whether it is one.
+    static ANY_REAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+const REAL: i64 = 0x5245_4100_0000_0000;
+
+/// The constant that stands for a real number.
+fn real_id(x: f64) -> i64 {
+    REALS.with_borrow_mut(|r| {
+        let at = r
+            .iter()
+            .position(|y| y.to_bits() == x.to_bits())
+            .unwrap_or(r.len());
+        if at == r.len() {
+            r.push(x);
+        }
+        REAL + at as i64
+    })
+}
+
+/// The real number that a constant stands for.
+fn real_of(v: i64) -> Option<f64> {
+    REALS.with_borrow(|r| r.get(usize::try_from(v.checked_sub(REAL)?).ok()?).copied())
+}
+
+/// A literal that is a real number: `1.5`, `2e3`.
+fn real_literal(text: &str) -> Option<f64> {
+    let t = text.trim().replace('_', "");
+    let real = t.contains('.') || t.contains(['e', 'E']);
+    (real && !t.contains(['\'', '"']))
+        .then(|| t.parse().ok())
+        .flatten()
+}
+
+/// The bits of a real number, as a vector.
+fn real_bits(x: f64) -> Vec<u8> {
+    (0..64)
+        .rev()
+        .map(|i| 2 + ((x.to_bits() >> i) & 1) as u8)
+        .collect()
+}
+
+/// Both sides as real numbers, when one of them is one and both are constants.
+fn kreal2(sc: &Scope, a: &VNode, b: &VNode) -> Option<(f64, f64)> {
+    let (x, y) = (kreal(sc, a), kreal(sc, b));
+    let int = |n: &VNode| konst(sc, n).ok().map(|v| v as f64);
+    (x.is_some() || y.is_some()).then_some(())?;
+    Some((x.or_else(|| int(a))?, y.or_else(|| int(b))?))
+}
+
+/// A constant expression that is a real number.
+fn kreal(sc: &Scope, n: &VNode) -> Option<f64> {
+    if !ANY_REAL.get() {
+        return None;
+    }
+    let k = kids(n);
+    match n.kind() {
+        VK::LITERAL => real_literal(&n.text().to_string()),
+        VK::NAME_REF => match find(sc, n.text().to_string().trim()) {
+            Some(Sym::Param(v)) => real_of(v),
+            _ => None,
+        },
+        VK::PAREN_EXPR if k.len() == 1 => kreal(sc, &k[0]),
+        VK::UNARY_EXPR if k.len() == 1 => match op_of(n).as_str() {
+            "-" => kreal(sc, &k[0]).map(|x| -x),
+            "+" => kreal(sc, &k[0]),
+            _ => None,
+        },
+        VK::BINARY_EXPR if k.len() == 2 => {
+            let code = REAL_OPS.iter().position(|o| *o == op_of(n))?;
+            let (a, b) = kreal2(sc, &k[0], &k[1])?;
+            Some(rt::real_op(code as i64, a, b))
+        }
+        VK::CALL_EXPR => {
+            let name = k.first()?.text().to_string();
+            let args = kid(n, VK::ARG_LIST).map(|a| kids(&a)).unwrap_or_default();
+            let arg = |i: usize| -> Option<f64> {
+                let a = args.get(i)?;
+                kreal(sc, a).or_else(|| konst(sc, a).ok().map(|v| v as f64))
+            };
+            match name.trim() {
+                "$itor" => arg(0),
+                name => {
+                    let code = rt::REAL_FNS.iter().position(|f| *f == name)?;
+                    Some(rt::real_fn(code as i64, arg(0)?, arg(1).unwrap_or(0.0)))
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether an expression is a `string`.
+fn is_text(sc: &Scope, n: &VNode) -> bool {
+    let name = n
+        .children()
+        .next()
+        .map(|h| h.text().to_string())
+        .unwrap_or_default();
+    let returns_text = |decl: &VNode| {
+        data_type(&inner(sc, Some(decl)), kid(decl, VK::DATA_TYPE).as_ref()).is_ok_and(|t| t.text)
+    };
+    match n.kind() {
+        VK::CALL_EXPR => {
+            name.trim() == "$sformatf"
+                || matches!(find(sc, name.trim()), Some(Sym::Sub(decl)) if returns_text(&decl))
+        }
+        _ => shape(sc, n).is_ok_and(|s| s.0.text),
+    }
+}
+
+/// How many characters a `string` holds.
+const STRING: i64 = 256;
+
+/// The operators that give a real number when a side is one.
+const REAL_OPS: [&str; 6] = ["+", "-", "*", "/", "**", "%"];
+const COMPARE: [&str; 8] = ["==", "!=", "<", "<=", ">", ">=", "===", "!=="];
+
+/// Whether an expression is a real number.
+fn is_real(sc: &Scope, n: &VNode) -> bool {
+    if !ANY_REAL.get() {
+        return false;
+    }
+    let k = kids(n);
+    match n.kind() {
+        VK::LITERAL => real_literal(&n.text().to_string()).is_some(),
+        VK::NAME_REF if is_system(n, "$realtime") => true,
+        VK::NAME_REF | VK::FIELD_EXPR | VK::INDEX_EXPR => {
+            match find(sc, n.text().to_string().trim()) {
+                Some(Sym::Param(v)) => real_of(v).is_some(),
+                _ => shape(sc, n).is_ok_and(|s| s.0.real && s.0.elems == 0),
+            }
+        }
+        VK::PAREN_EXPR if k.len() == 1 => is_real(sc, &k[0]),
+        VK::UNARY_EXPR if k.len() == 1 => {
+            matches!(op_of(n).as_str(), "-" | "+") && is_real(sc, &k[0])
+        }
+        VK::BINARY_EXPR if k.len() == 2 => {
+            REAL_OPS.contains(&op_of(n).as_str()) && (is_real(sc, &k[0]) || is_real(sc, &k[1]))
+        }
+        VK::CONDITIONAL_EXPR if k.len() == 3 => is_real(sc, &k[1]) || is_real(sc, &k[2]),
+        VK::CALL_EXPR => {
+            let name = k.first().map(|h| h.text().to_string()).unwrap_or_default();
+            let name = name.trim();
+            let returns_real = |decl: &VNode| {
+                data_type(&inner(sc, Some(decl)), kid(decl, VK::DATA_TYPE).as_ref())
+                    .is_ok_and(|t| t.real)
+            };
+            matches!(name, "$realtime" | "$itor" | "$bitstoreal")
+                || rt::REAL_FNS.contains(&name)
+                || matches!(find(sc, name), Some(Sym::Sub(decl)) if returns_real(&decl))
+        }
+        _ => false,
+    }
+}
+
 /// The bits of a parameter, in `w` bits.
 fn param_bits(v: i64, w: u32) -> Vec<u8> {
+    if let Some(x) = real_of(v) {
+        return bits_of(x.round() as i128, w);
+    }
     match text_of(v) {
         Some(text) => resize(&string_bits(&text), w, false),
         None => bits_of(v as i128, w),
@@ -438,9 +616,25 @@ fn op_of(n: &VNode) -> String {
         .unwrap_or_default()
 }
 
-/// A constant expression: parameters, numbers and operators on them.
+/// A constant expression: parameters, numbers and operators on them. A real number is
+/// rounded: `kval` keeps it.
 fn konst(sc: &Scope, n: &VNode) -> R<i64> {
+    let v = kval(sc, n)?;
+    Ok(real_of(v).map_or(v, |x| x.round() as i64))
+}
+
+/// A constant expression, which may be a text (`text_of`) or a real number (`real_of`).
+fn kval(sc: &Scope, n: &VNode) -> R<i64> {
     let k = kids(n);
+    if let Some(x) = kreal(sc, n) {
+        return Ok(real_id(x));
+    }
+    if let (VK::BINARY_EXPR, [a, b]) = (n.kind(), k.as_slice())
+        && let Some(code) = COMPARE.iter().position(|o| *o == op_of(n))
+        && let Some((x, y)) = kreal2(sc, a, b)
+    {
+        return Ok(rt::real_compare(code as i64, x, y) as i64);
+    }
     match n.kind() {
         VK::LITERAL if matches!(n.text().to_string().trim(), "'0" | "'1") => {
             // `'0` and `'1`: every bit.
@@ -820,6 +1014,8 @@ fn signal(sc: &Scope, n: &VNode) -> R<Sig> {
             off: s.off + f.off,
             w: f.ty.width(),
             inner: f.ty.inner,
+            real: f.ty.real,
+            text: f.ty.text,
             left: f.ty.range.0,
             right: f.ty.range.1,
             signed: f.ty.signed,
@@ -868,6 +1064,11 @@ fn shape(sc: &Scope, n: &VNode) -> R<(Sig, u32)> {
     }
 }
 
+/// Whether the target of an assignment is a real variable.
+fn lreal(sc: &Scope, lhs: &VNode) -> bool {
+    lhs.kind() != VK::CONCAT_EXPR && shape(sc, lhs).is_ok_and(|s| s.0.real)
+}
+
 /// The width of the target of an assignment.
 fn lwidth(sc: &Scope, lhs: &VNode) -> R<u32> {
     match lhs.kind() {
@@ -885,6 +1086,9 @@ fn is_system(n: &VNode, name: &str) -> bool {
 /// The width an expression has on its own, and whether it is signed.
 fn width(sc: &Scope, n: &VNode) -> R<(u32, bool)> {
     let k = kids(n);
+    if is_real(sc, n) {
+        return Ok((64, true));
+    }
     let both = |a: (u32, bool), b: (u32, bool)| (a.0.max(b.0), a.1 && b.1);
     match n.kind() {
         VK::LITERAL if n.text().to_string().trim_start().starts_with('"') => Ok((
@@ -956,7 +1160,9 @@ fn width(sc: &Scope, n: &VNode) -> R<(u32, bool)> {
                     | "$fopen",
                     _,
                 ) => Ok((32, true)),
-                ("$time" | "$realtime" | "$stime", _) => Ok((64, false)),
+                ("$time" | "$stime" | "$realtobits", _) => Ok((64, false)),
+                ("$rtoi", _) => Ok((32, true)),
+                ("$sformatf", _) => Ok((8 * STRING as u32, false)),
                 _ if let Some(Sym::Sub(decl)) = find(sc, &name) => {
                     let body = inner(sc, Some(&decl));
                     let ty = data_type(&body, kid(&decl, VK::DATA_TYPE).as_ref())?;
@@ -1156,10 +1362,159 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// The value of an expression as a real number: its 64 bits, as one word.
+    fn vreal(&mut self, sc: &Scope, n: &VNode) -> R<V> {
+        if let Some(x) = kreal(sc, n) {
+            return Ok(V::K(x.to_bits() as i64));
+        }
+        if !is_real(sc, n) {
+            let (w, s) = width(sc, n)?;
+            let v = self.vev(sc, n, w, s)?;
+            let args = [v, V::K(w as i64), V::K(s as i64)];
+            return Ok(self.call(rt::rt_vl_to_real as *const () as usize, &args));
+        }
+        let k = kids(n);
+        let name = k.first().map(|h| h.text().to_string()).unwrap_or_default();
+        let args = kid(n, VK::ARG_LIST).map(|a| kids(&a)).unwrap_or_default();
+        match (n.kind(), name.trim()) {
+            (VK::NAME_REF, _) if is_system(n, "$realtime") => {
+                Ok(self.call(rt::rt_vl_realtime as *const () as usize, &[]))
+            }
+            (VK::CALL_EXPR, "$realtime") => {
+                Ok(self.call(rt::rt_vl_realtime as *const () as usize, &[]))
+            }
+            (VK::NAME_REF | VK::FIELD_EXPR | VK::INDEX_EXPR, _) => {
+                let a = self.vread(sc, n)?;
+                Ok(self.call(
+                    rt::rt_vl_to_real as *const () as usize,
+                    &[a, V::K(64), V::K(2)],
+                ))
+            }
+            (VK::PAREN_EXPR, _) => self.vreal(sc, &k[0]),
+            (VK::UNARY_EXPR, _) => {
+                let a = self.vreal(sc, &k[0])?;
+                match op_of(n).as_str() {
+                    "-" => {
+                        Ok(self.call(rt::rt_vl_rbin as *const () as usize, &[V::K(1), V::K(0), a]))
+                    }
+                    _ => Ok(a),
+                }
+            }
+            (VK::BINARY_EXPR, _) => {
+                let code = REAL_OPS.iter().position(|o| *o == op_of(n)).unwrap_or(0);
+                let (a, b) = (self.vreal(sc, &k[0])?, self.vreal(sc, &k[1])?);
+                Ok(self.call(
+                    rt::rt_vl_rbin as *const () as usize,
+                    &[V::K(code as i64), a, b],
+                ))
+            }
+            (VK::CONDITIONAL_EXPR, _) => {
+                // shortcut: both sides are computed; branch when one has an effect or a cost.
+                let (cw, cs) = width(sc, &k[0])?;
+                let c = self.vev(sc, &k[0], cw, cs)?;
+                let c = self.call(rt::rt_vl_cond as *const () as usize, &[c, V::K(cw as i64)]);
+                let (a, b) = (self.vreal(sc, &k[1])?, self.vreal(sc, &k[2])?);
+                Ok(self.call(rt::rt_vl_rsel as *const () as usize, &[c, a, b]))
+            }
+            (VK::CALL_EXPR, "$itor") if args.len() == 1 => self.vreal(sc, &args[0]),
+            (VK::CALL_EXPR, "$bitstoreal") if args.len() == 1 => {
+                let v = self.vev(sc, &args[0], 64, false)?;
+                Ok(self.call(
+                    rt::rt_vl_to_real as *const () as usize,
+                    &[v, V::K(64), V::K(2)],
+                ))
+            }
+            (VK::CALL_EXPR, name) if rt::REAL_FNS.contains(&name) && !args.is_empty() => {
+                let code = rt::REAL_FNS.iter().position(|f| *f == name).unwrap_or(0);
+                let a = self.vreal(sc, &args[0])?;
+                let b = args.get(1).map_or(Ok(V::K(0)), |b| self.vreal(sc, b))?;
+                Ok(self.call(
+                    rt::rt_vl_rfn as *const () as usize,
+                    &[V::K(code as i64), a, b],
+                ))
+            }
+            (VK::CALL_EXPR, name) if let Some(Sym::Sub(decl)) = find(sc, name) => {
+                let Some(result) = self.vcall(sc, n, name, &decl, &args)? else {
+                    return verr(sc, n, &format!("`{name}` is a task, it has no value"));
+                };
+                let at = V::K(self.cx.k.nets[result.net as usize].cur as i64 + result.off as i64);
+                Ok(self.call(
+                    rt::rt_vl_to_real as *const () as usize,
+                    &[at, V::K(64), V::K(2)],
+                ))
+            }
+            _ => unsupported(sc, n, "this expression as a real number"),
+        }
+    }
+
+    /// The value to assign to `lw` bits, or to a real variable.
+    fn vvalue(&mut self, sc: &Scope, rhs: &VNode, lw: u32, real: bool) -> R<V> {
+        if real {
+            let (x, dst) = (self.vreal(sc, rhs)?, self.temp(64));
+            self.call(
+                rt::rt_vl_from_real as *const () as usize,
+                &[dst, V::K(64), x, V::K(2)],
+            );
+            return Ok(dst);
+        }
+        let (rw, rs) = width(sc, rhs)?;
+        let m = lw.max(rw);
+        let v = self.vev(sc, rhs, m, rs)?;
+        Ok(self.vresize(v, m, lw, false))
+    }
+
     /// The value of an expression as `w` bits, extended as `signed` says: the address of `w` bytes.
     fn vev(&mut self, sc: &Scope, n: &VNode, w: u32, signed: bool) -> R<V> {
         let k = kids(n);
         let len = V::K(w as i64);
+        if is_real(sc, n) {
+            // A real number where an integer is expected is rounded.
+            let (x, dst) = (self.vreal(sc, n)?, self.temp(w));
+            self.call(
+                rt::rt_vl_from_real as *const () as usize,
+                &[dst, len, x, V::K(0)],
+            );
+            return Ok(dst);
+        }
+        if let (VK::BINARY_EXPR, [a, b]) = (n.kind(), k.as_slice())
+            && let Some(code) = COMPARE.iter().position(|o| *o == op_of(n))
+            && (is_real(sc, a) || is_real(sc, b))
+        {
+            let (x, y) = (self.vreal(sc, a)?, self.vreal(sc, b)?);
+            let v = self.call(
+                rt::rt_vl_rcmp as *const () as usize,
+                &[V::K(code as i64), x, y],
+            );
+            let dst = self.temp(w);
+            self.call(rt::rt_num_from_int as *const () as usize, &[dst, len, v]);
+            return Ok(dst);
+        }
+        if n.kind() == VK::CALL_EXPR && n.text().to_string().trim_start().starts_with("$sformatf") {
+            let args = kid(n, VK::ARG_LIST).map(|a| kids(&a)).unwrap_or_default();
+            let mark = self.call(rt::rt_msg_mark as *const () as usize, &[]);
+            self.vformat(sc, n, &args)?;
+            let dst = self.temp(w);
+            self.call(rt::rt_vl_msg_bits as *const () as usize, &[mark, dst, len]);
+            return Ok(dst);
+        }
+        if let VK::CALL_EXPR = n.kind()
+            && let Some(name) = k.first().map(|h| h.text().to_string())
+            && matches!(name.trim(), "$rtoi" | "$realtobits")
+            && let Some(arg) = kid(n, VK::ARG_LIST).and_then(|a| a.children().next())
+        {
+            // `$rtoi` cuts the fraction off, and `$realtobits` gives the 64 bits as they are.
+            let (x, own) = (
+                self.vreal(sc, &arg)?,
+                if name.trim() == "$rtoi" { 32 } else { 64 },
+            );
+            let dst = self.temp(own);
+            let how = V::K(if own == 32 { 1 } else { 2 });
+            self.call(
+                rt::rt_vl_from_real as *const () as usize,
+                &[dst, V::K(own as i64), x, how],
+            );
+            return Ok(self.vresize(dst, own, w, own == 32 && signed));
+        }
         // An operand with a width of its own, then brought to `w` bits.
         let own = |fx: &mut Self, n: &VNode| -> R<(V, u32)> {
             let (ow, os) = width(sc, n)?;
@@ -1247,8 +1602,11 @@ impl Fx<'_, '_, '_> {
                     || is_system(n, "$realtime")
                     || is_system(n, "$stime") =>
             {
+                // Rounded to the unit of `timescale.
+                let unit = self.cx.k.vl_scale.0.max(1) as i64;
                 let now = self.call(rt::rt_now as *const () as usize, &[]);
-                let t = self.ibin(Op::Div, now, V::K(self.cx.k.vl_scale.0.max(1) as i64));
+                let now = self.ibin(Op::Add, now, V::K(unit / 2));
+                let t = self.ibin(Op::Div, now, V::K(unit));
                 let dst = self.temp(64);
                 self.call(
                     rt::rt_num_from_int as *const () as usize,
@@ -1679,7 +2037,10 @@ impl Fx<'_, '_, '_> {
             }
             let sig = new_signal(self.cx, sc, "", ty, &[]);
             if let Some(init) = v.children().filter(|c| c.kind() != VK::NAME).last() {
-                let value = self.vev(sc, &init, sig.w, signed)?;
+                let value = match sig.real {
+                    true => self.vvalue(sc, &init, 64, true)?,
+                    false => self.vev(sc, &init, sig.w, signed)?,
+                };
                 self.vset(sig, value);
             }
             inner.syms.insert(name, Sym::Sig(sig));
@@ -1776,10 +2137,7 @@ impl Fx<'_, '_, '_> {
         }
         for ((dir, formal), arg) in formals.iter().zip(args) {
             if *dir != "output" {
-                let (aw, signed) = width(sc, arg)?;
-                let m = aw.max(formal.w);
-                let v = self.vev(sc, arg, m, signed)?;
-                let v = self.vresize(v, m, formal.w, false);
+                let v = self.vvalue(sc, arg, formal.w, formal.real)?;
                 self.vset(*formal, v);
             }
         }
@@ -1808,10 +2166,7 @@ impl Fx<'_, '_, '_> {
 
     fn vassign(&mut self, sc: &Scope, lhs: &VNode, rhs: &VNode, how: u8) -> R<()> {
         let lw = lwidth(sc, lhs)?;
-        let (rw, rs) = width(sc, rhs)?;
-        let m = lw.max(rw);
-        let v = self.vev(sc, rhs, m, rs)?;
-        let v = self.vresize(v, m, lw, false);
+        let v = self.vvalue(sc, rhs, lw, lreal(sc, lhs))?;
         self.vstore(sc, lhs, v, how)
     }
 
@@ -1855,6 +2210,10 @@ impl Fx<'_, '_, '_> {
     fn vdelay_fs(&mut self, sc: &Scope, delay: &VNode) -> R<V> {
         let unit = self.cx.k.vl_scale.0 as i64;
         let fs = match delay.children().next() {
+            Some(e) if is_real(sc, &e) => {
+                let x = self.vreal(sc, &e)?;
+                self.call(rt::rt_vl_rdelay as *const () as usize, &[x, V::K(unit)])
+            }
             Some(e) => {
                 let v = self.vint(sc, &e)?;
                 self.ibin(Op::Mul, v, V::K(unit))
@@ -1879,65 +2238,7 @@ impl Fx<'_, '_, '_> {
     /// `$display` and `$write`.
     /// `to`: the file of `$fdisplay` and `$fwrite`.
     fn vdisplay(&mut self, sc: &Scope, n: &VNode, args: &[VNode], to: Option<V>) -> R<()> {
-        let text = |fx: &mut Self, t: &str| {
-            let at = fx.vconst(t.as_bytes());
-            fx.call(
-                rt::rt_msg_str as *const () as usize,
-                &[at, V::K(t.len() as i64)],
-            );
-        };
-        let value = |fx: &mut Self, a: &VNode, kind: char, plain: bool| -> R<()> {
-            if a.text().to_string().trim_start().starts_with('"') {
-                text(fx, &unescape(&a.text().to_string()));
-                return Ok(());
-            }
-            let (w, s) = width(sc, a)?;
-            let v = fx.vev(sc, a, w, s)?;
-            fx.call(
-                rt::rt_vl_msg as *const () as usize,
-                &[
-                    V::K(kind as i64),
-                    v,
-                    V::K(w as i64),
-                    V::K(s as i64),
-                    V::K(plain as i64),
-                ],
-            );
-            Ok(())
-        };
-        let mut rest = args.iter();
-        while let Some(a) = rest.next() {
-            if !a.text().to_string().trim_start().starts_with('"') {
-                value(self, a, 'd', false)?;
-                continue;
-            }
-            let format = unescape(&a.text().to_string());
-            let (mut literal, mut chars) = (String::new(), format.chars());
-            while let Some(c) = chars.next() {
-                if c != '%' {
-                    literal.push(c);
-                    continue;
-                }
-                let mut spec = chars.next().unwrap_or('%');
-                let plain = spec == '0';
-                while spec.is_ascii_digit() {
-                    spec = chars.next().unwrap_or('d');
-                }
-                match spec.to_ascii_lowercase() {
-                    '%' => literal.push('%'),
-                    'm' => literal.push_str(&sc.path.trim_start_matches('/').replace('/', ".")),
-                    kind @ ('d' | 'h' | 'x' | 'b' | 'o' | 't' | 's' | 'c') => {
-                        text(self, &std::mem::take(&mut literal));
-                        let Some(arg) = rest.next() else {
-                            return verr(sc, n, "more formats than values");
-                        };
-                        value(self, arg, kind, plain)?;
-                    }
-                    other => return unsupported(sc, n, &format!("the format `%{other}`")),
-                }
-            }
-            text(self, &literal);
-        }
+        self.vformat(sc, n, args)?;
         let name = n.text().to_string();
         let newline = !["$write", "$fwrite"]
             .iter()
@@ -1956,6 +2257,94 @@ impl Fx<'_, '_, '_> {
                 &[V::K(newline as i64), to.unwrap_or(V::K(1))],
             ),
         };
+        Ok(())
+    }
+
+    /// Adds the text that the arguments of `$display` make to the message.
+    fn vformat(&mut self, sc: &Scope, n: &VNode, args: &[VNode]) -> R<()> {
+        let text = |fx: &mut Self, t: &str| {
+            let at = fx.vconst(t.as_bytes());
+            fx.call(
+                rt::rt_msg_str as *const () as usize,
+                &[at, V::K(t.len() as i64)],
+            );
+        };
+        let value = |fx: &mut Self, a: &VNode, kind: char, plain: bool| -> R<()> {
+            if a.text().to_string().trim_start().starts_with('"') {
+                text(fx, &unescape(&a.text().to_string()));
+                return Ok(());
+            }
+            let (w, s) = width(sc, a)?;
+            let v = fx.vev(sc, a, w, s)?;
+            // `%s` of a vector that is no `string` prints a space for each zero at its left.
+            let s = if kind == 's' { !is_text(sc, a) } else { s };
+            fx.call(
+                rt::rt_vl_msg as *const () as usize,
+                &[
+                    V::K(kind as i64),
+                    v,
+                    V::K(w as i64),
+                    V::K(s as i64),
+                    V::K(plain as i64),
+                ],
+            );
+            Ok(())
+        };
+        let real = |fx: &mut Self, a: &VNode, kind: char, wide: i64, digits: i64| -> R<()> {
+            let x = fx.vreal(sc, a)?;
+            let args = [V::K(kind as i64), x, V::K(wide), V::K(digits)];
+            fx.call(rt::rt_vl_msg_real as *const () as usize, &args);
+            Ok(())
+        };
+        let mut rest = args.iter();
+        while let Some(a) = rest.next() {
+            if !a.text().to_string().trim_start().starts_with('"') {
+                let string = is_text(sc, a);
+                match is_real(sc, a) {
+                    true => real(self, a, 'g', 0, -1)?,
+                    false => value(self, a, if string { 's' } else { 'd' }, false)?,
+                }
+                continue;
+            }
+            let format = unescape(&a.text().to_string());
+            let (mut literal, mut chars) = (String::new(), format.chars());
+            while let Some(c) = chars.next() {
+                if c != '%' {
+                    literal.push(c);
+                    continue;
+                }
+                let mut spec = chars.next().unwrap_or('%');
+                let plain = spec == '0';
+                // `%8.3f`: the width and the digits after the point.
+                let mut size = String::new();
+                while spec.is_ascii_digit() || spec == '.' {
+                    size.push(spec);
+                    spec = chars.next().unwrap_or('d');
+                }
+                let (wide, digits) = size.split_once('.').unwrap_or((&size, ""));
+                let (wide, digits) = (wide.parse().unwrap_or(0), digits.parse().unwrap_or(-1));
+                match spec.to_ascii_lowercase() {
+                    '%' => literal.push('%'),
+                    'm' => literal.push_str(&sc.path.trim_start_matches('/').replace('/', ".")),
+                    kind @ ('d' | 'h' | 'x' | 'b' | 'o' | 't' | 's' | 'c') => {
+                        text(self, &std::mem::take(&mut literal));
+                        let Some(arg) = rest.next() else {
+                            return verr(sc, n, "more formats than values");
+                        };
+                        value(self, arg, kind, plain)?;
+                    }
+                    kind @ ('f' | 'g' | 'e') => {
+                        text(self, &std::mem::take(&mut literal));
+                        let Some(arg) = rest.next() else {
+                            return verr(sc, n, "more formats than values");
+                        };
+                        real(self, arg, kind, wide, digits)?;
+                    }
+                    other => return unsupported(sc, n, &format!("the format `%{other}`")),
+                }
+            }
+            text(self, &literal);
+        }
         Ok(())
     }
 
@@ -2031,10 +2420,7 @@ impl Fx<'_, '_, '_> {
                 // `a = #2 b;`: the value of now, kept in a variable of this place while the
                 // process waits.
                 let lw = lwidth(sc, &k[0])?;
-                let (rw, rs) = width(sc, &k[2])?;
-                let m = lw.max(rw);
-                let v = self.vev(sc, &k[2], m, rs)?;
-                let v = self.vresize(v, m, lw, false);
+                let v = self.vvalue(sc, &k[2], lw, lreal(sc, &k[0]))?;
                 let ty = Type {
                     var: true,
                     ..Type::bits(lw, false)
@@ -2119,10 +2505,7 @@ impl Fx<'_, '_, '_> {
                 let result = vl.returns.last().and_then(|r| r.0);
                 if let (VK::RETURN_STMT, Some(value), Some(result)) = (n.kind(), k.first(), result)
                 {
-                    let (vw, vs) = width(sc, value)?;
-                    let m = vw.max(result.w);
-                    let v = self.vev(sc, value, m, vs)?;
-                    let v = self.vresize(v, m, result.w, false);
+                    let v = self.vvalue(sc, value, result.w, result.real)?;
                     self.vset(result, v);
                 }
                 // What follows in the block is never reached.
@@ -2411,6 +2794,15 @@ impl Fx<'_, '_, '_> {
                         let to = self.vint(sc, &args[0])?;
                         self.vdisplay(sc, n, &args[1..], Some(to))
                     }
+                    "$sformat" | "$swrite" if !args.is_empty() => {
+                        let lw = lwidth(sc, &args[0])?;
+                        let mark = self.call(rt::rt_msg_mark as *const () as usize, &[]);
+                        self.vformat(sc, n, &args[1..])?;
+                        let dst = self.temp(lw);
+                        let to = [mark, dst, V::K(lw as i64)];
+                        self.call(rt::rt_vl_msg_bits as *const () as usize, &to);
+                        self.vstore(sc, &args[0], dst, 0)
+                    }
                     "$fclose" if args.len() == 1 => {
                         let file = self.vint(sc, &args[0])?;
                         self.call(rt::rt_vl_fclose as *const () as usize, &[file]);
@@ -2617,6 +3009,14 @@ pub(super) fn load(cx: &mut Cx, path: &std::path::Path, options: &[String]) -> R
             cx.k.vl_scale = (u, p);
         }
     }
+    // Whether real numbers need a thought at all: a word of the text may be one.
+    let text = root.text().to_string();
+    let real = ["real", "$itor"].iter().any(|w| text.contains(w))
+        || rt::REAL_FNS.iter().any(|f| text.contains(f))
+        || root
+            .descendants_with_tokens()
+            .any(|t| t.kind() == VK::REAL_NUMBER);
+    ANY_REAL.with(|any| any.set(any.get() || real));
     for m in root.descendants().filter(|n| n.kind() == VK::MODULE_DECL) {
         if let Some(name) = ident(&m) {
             let file = path.display().to_string();
@@ -2716,6 +3116,8 @@ fn new_signal(
         fields: ty.fields,
         inner: ty.inner,
         outer,
+        real: ty.real,
+        text: ty.text,
     }
 }
 
@@ -2801,15 +3203,42 @@ fn data_type(sc: &Scope, ty: Option<&VNode>) -> R<Type> {
         ("shortint", 16, true),
         ("longint", 64, true),
         ("time", 64, false),
+        ("real", 64, true),
+        ("realtime", 64, true),
+        ("shortreal", 64, true),
+        // shortcut: a string is a vector of `STRING` characters, the text at its right and
+        // zeros before it, as a text in a `reg`: no methods (`len`, `substr`), and no
+        // concatenation of two of them. Give it a length when a testbench needs those.
+        ("string", 8 * STRING, false),
     ];
     let integer = integer.into_iter().find(|(word, ..)| has(word));
     let range = match integer {
         Some((_, w, _)) => (w - 1, 0),
         None => dimension(sc, dim)?,
     };
-    const KNOWN: [&str; 18] = [
-        "wire", "reg", "logic", "integer", "int", "signed", "unsigned", "tri", "bit", "byte",
-        "shortint", "longint", "var", "wand", "event", "time", "supply0", "supply1",
+    const KNOWN: [&str; 22] = [
+        "wire",
+        "reg",
+        "logic",
+        "integer",
+        "int",
+        "signed",
+        "unsigned",
+        "tri",
+        "bit",
+        "byte",
+        "shortint",
+        "longint",
+        "var",
+        "wand",
+        "event",
+        "time",
+        "supply0",
+        "supply1",
+        "real",
+        "realtime",
+        "shortreal",
+        "string",
     ];
     if let Some(other) = words
         .iter()
@@ -2819,7 +3248,8 @@ fn data_type(sc: &Scope, ty: Option<&VNode>) -> R<Type> {
     }
     Ok(Type {
         range,
-        signed: integer.is_some() && !has("unsigned") && !has("time") || has("signed"),
+        signed: integer.is_some_and(|i| i.0 != "time" && i.0 != "string") && !has("unsigned")
+            || has("signed"),
         var: integer.is_some()
             || ["reg", "logic", "bit", "var", "event"]
                 .iter()
@@ -2828,6 +3258,8 @@ fn data_type(sc: &Scope, ty: Option<&VNode>) -> R<Type> {
         zero: integer.is_some_and(|i| i.2) || has("bit") || has("event") || has("supply0"),
         fields: &[],
         inner,
+        real: has("real") || has("realtime") || has("shortreal"),
+        text: has("string"),
     })
 }
 
@@ -3015,6 +3447,8 @@ pub(super) fn instance(
                     signed,
                     fields: ty.fields,
                     inner: ty.inner,
+                    real: ty.real,
+                    text: ty.text,
                     ..*c
                 }
             }
@@ -3057,8 +3491,14 @@ fn param(sc: &mut Scope, decl: &VNode, given: &HashMap<String, i64>) -> R<()> {
             d.children().filter(|c| c.kind() != VK::NAME).last(),
         ) {
             (Some(v), _) => *v,
-            (None, Some(default)) => konst(sc, &default)?,
+            (None, Some(default)) => kval(sc, &default)?,
             (None, None) => return verr(sc, &d, &format!("the parameter `{name}` has no value")),
+        };
+        // `parameter real x = 2;` is a real number.
+        let real = kid(decl, VK::DATA_TYPE).is_some_and(|t| has_tok(&t, "real"));
+        let value = match real && real_of(value).is_none() && text_of(value).is_none() {
+            true => real_id(value as f64),
+            false => value,
         };
         sc.syms.insert(name, Sym::Param(value));
     }
@@ -3196,7 +3636,10 @@ fn item(cx: &mut Cx, sc: &mut Scope, item: &VNode, params: &HashMap<String, i64>
                 };
                 if var && !sc.file.ends_with(".sv") {
                     // In Verilog, the value is assigned at time 0, an event for every `always`.
-                    let bits = bits_of(konst(sc, &init)? as i128, sig.w);
+                    let bits = match sig.real {
+                        true => real_bits(kreal(sc, &init).unwrap_or(konst(sc, &init)? as f64)),
+                        false => param_bits(kval(sc, &init)?, sig.w),
+                    };
                     late(cx, sc, &format!("init__{name}"), 1, |fx| {
                         let v = fx.vconst(&bits);
                         fx.vset(sig, v);
@@ -3204,7 +3647,10 @@ fn item(cx: &mut Cx, sc: &mut Scope, item: &VNode, params: &HashMap<String, i64>
                     })?;
                 } else if var {
                     // In SystemVerilog, a variable starts with its value: no event at time 0.
-                    let bits = bits_of(konst(sc, &init)? as i128, sig.w);
+                    let bits = match sig.real {
+                        true => real_bits(kreal(sc, &init).unwrap_or(konst(sc, &init)? as f64)),
+                        false => param_bits(kval(sc, &init)?, sig.w),
+                    };
                     // SAFETY: the signal has `w` bytes at `off` of its net.
                     unsafe {
                         std::slice::from_raw_parts_mut(
@@ -3560,7 +4006,7 @@ fn instantiate(cx: &mut Cx, sc: &Scope, n: &VNode) -> R<()> {
         .unwrap_or_default()
     {
         if let Some(v) = value {
-            params.insert(name, konst(sc, &v)?);
+            params.insert(name, kval(sc, &v)?);
         }
     }
     for inst in n.children().filter(|c| c.kind() == VK::INSTANCE) {
@@ -3585,7 +4031,7 @@ fn instantiate(cx: &mut Cx, sc: &Scope, n: &VNode) -> R<()> {
             let k = kids(&a);
             let target: String = k[0].text().to_string().split_whitespace().collect();
             if let (Some(p), 2) = (target.strip_prefix(&format!("{name}.")), k.len()) {
-                params.insert(p.to_string(), konst(sc, &k[1])?);
+                params.insert(p.to_string(), kval(sc, &k[1])?);
             }
         }
         let mut conns = HashMap::new();

@@ -1420,7 +1420,7 @@ impl App {
         }
         let (listed, whole) = (std::mem::take(&mut self.listed), !self.filter.is_empty());
         let row = ui.spacing().interact_size.y;
-        let mut add = vec![];
+        let (mut add, mut trace) = (vec![], None);
         // Ctrl and Shift pick several, as in the wave view: a bank of signals goes in at once.
         let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
         self.picked.retain(|v| listed.contains(v));
@@ -1480,10 +1480,19 @@ impl App {
                         add.push(v);
                         add.extend(listed.iter().filter(|l| self.picked.contains(l)));
                     }
+                    for command in ["drivers", "readers"] {
+                        if ui.button(format!("Show its {command}")).clicked() {
+                            trace = Some(format!("{command} {path}"));
+                        }
+                    }
                 });
             }
         });
         self.listed = listed;
+        if let Some(command) = trace {
+            self.tab = Tab::Shell;
+            self.send(&command);
+        }
         // In the order of the list, each once.
         for v in add {
             if !self.rows.contains(&v) {
@@ -1893,7 +1902,8 @@ impl App {
         }
         let signal = |name: &str| signals.get(&name.to_ascii_lowercase());
         let (mut enter, mut add) = (None, vec![]);
-        // A click on the name of a signal adds it to the waves.
+        let trace = std::cell::Cell::new(None);
+        // A click on the name of a signal adds it to the waves; its menu traces it.
         let pick = |ui: &mut egui::Ui, rect: egui::Rect, name: &str, add: &mut Vec<usize>| {
             if let Some(parts) = signal(name) {
                 let id = ui
@@ -1903,13 +1913,20 @@ impl App {
                     .map(|(_, name, value)| format!("{name} = {value}\n"))
                     .collect();
                 let text = format!("{}Click to add to the waves", values.concat());
-                if ui
-                    .interact(rect, id, egui::Sense::click())
-                    .on_hover_text(text)
-                    .clicked()
-                {
+                let name = ui.interact(rect, id, egui::Sense::click());
+                if name.clone().on_hover_text(text).clicked() {
                     add.extend(parts.iter().map(|part| part.0));
                 }
+                name.context_menu(|ui| {
+                    for command in ["drivers", "readers"] {
+                        if ui.button(format!("Show its {command}")).clicked() {
+                            let paths: Vec<String> = (parts.iter())
+                                .map(|part| format!("{{{scope}/{}}}", part.1))
+                                .collect();
+                            trace.set(Some(format!("{command} {}", paths.join(" "))));
+                        }
+                    }
+                });
             }
         };
         let mut area = egui::ScrollArea::both().id_salt("architecture");
@@ -2079,6 +2096,10 @@ impl App {
                 self.rows.push(v);
             }
         }
+        if let Some(command) = trace.take() {
+            self.tab = Tab::Shell;
+            self.send(&command);
+        }
         // Into the instance: its scope in the design tree, when it has signals.
         if let Some(label) = enter {
             let inside = format!("{scope}/{label}");
@@ -2234,7 +2255,7 @@ impl App {
                                 }
                                 continue;
                             };
-                            let field = egui::TextEdit::singleline(text).hint_text("hex");
+                            let field = egui::TextEdit::singleline(text).hint_text(self.mem_radix);
                             let field = ui.add(field.desired_width(60.0));
                             if field.lost_focus() {
                                 // Enter writes it; a click elsewhere or Escape gives up.
@@ -2252,8 +2273,9 @@ impl App {
             });
         if let (Some((at, word)), Some(name)) = (write, self.chosen.clone()) {
             // Shown in the shell, as the files are: what was done to the design is there.
+            let radix = self.mem_radix;
             self.send(&format!(
-                "mem load -filldata {{{word}}} -startaddress {at} -endaddress {at} {{{name}}}"
+                "mem load -filldata {{{word}}} -fillradix {radix} -startaddress {at} -endaddress {at} {{{name}}}"
             ));
         }
     }

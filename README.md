@@ -322,8 +322,10 @@ the design.
   a literal that two enumerations have (`true`) is the one of the parameter's type.
 - OSVVM: its packages compile, and its three demonstration test benches
   (`AlertLog_Demo_Global`, `AlertLog_Demo_Hierarchy`, `Demo_Rand`) print what GHDL 4.1
-  prints, random values included. Compile them in the order of its `osvvm.pro`,
-  into the library `osvvm` (`vcom -2008 -work osvvm ...`).
+  prints, random values included. `docs/osvvm-demos.sh` fetches OSVVM 2026.09, compiles
+  its packages into the library `osvvm` in the order of its `osvvm.pro` and runs the
+  three: `cargo install --path .` (or `VDBG=target/release/vdbg`), then
+  `sh docs/osvvm-demos.sh`. Each demo takes 3 to 5 seconds to load.
 - Packages with generics (`package p is generic (...)`) and their instances
   (`package q is new work.p generic map (...)`), as design units and in a
   declarative part: each instance has its own constants, types and variables.

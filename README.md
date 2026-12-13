@@ -301,6 +301,8 @@ the design.
   `use configuration`), nested block configurations, and bindings with a generic map
   and a port map of their own.
 - A unit compiled again, from the same file or another, replaces the earlier one.
+  A unit that used the earlier one and that the top does not need may stay out of
+  date: its errors show only when a design that needs it is loaded.
   An assertion of severity failure during elaboration stops the load.
 - Processes with sensitivity lists, `process (all)`, and `wait on / until /
   for`; concurrent, conditional and sequential signal assignments, with

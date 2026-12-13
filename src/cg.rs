@@ -6626,7 +6626,13 @@ impl<'a> Fx<'_, 'a, '_> {
             let name = self.fn_name(head.as_ref().unwrap_or(&d));
             (d.kind() == K::ATTRIBUTE_NAME && name == "image")
                 || (head.is_some() && (text_radix(&name).is_some() || name == "justify"))
-                || (d.kind() == K::SELECTED_NAME && has(&d, K::ALL_KW))
+                // What a line, or another access to a string, points to.
+                || (d.kind() == K::SELECTED_NAME
+                    && has(&d, K::ALL_KW)
+                    && d.children().next().is_some_and(|prefix| {
+                        (self.type_of(&prefix, None)).is_ok_and(|t| self.is_line(&t))
+                            || (self.type_of(&d, None)).is_ok_and(|t| self.cx.cls(&t) == Cls::Str)
+                    }))
                 || self.text_param(&d).is_some()
                 || self.string_fn(&d)
         })
@@ -8629,7 +8635,15 @@ impl<'a> Fx<'_, 'a, '_> {
                 let ids = last_ident(&head)
                     .map(|t| self.targets(&t))
                     .unwrap_or_default();
-                let ids = self.or_methods(&head, ids);
+                let mut ids = self.or_methods(&head, ids);
+                // A function of the same profile (`AffirmIf` of OSVVM) is not what a
+                // statement calls.
+                ids.retain(|d| {
+                    self.cx
+                        .an
+                        .decl(*d)
+                        .is_none_or(|x| x.kind != DeclKind::Function)
+                });
                 let user: Vec<DeclId> = (ids.iter().copied())
                     .filter(|d| self.cx.std_name(*d).is_none())
                     .collect();

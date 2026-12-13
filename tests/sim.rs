@@ -454,6 +454,13 @@ fn resolution() {
     transcript("resolution", 0);
 }
 
+/// Subprogram generics called on what an access value points to; a procedure and a
+/// function of the same profile.
+#[test]
+fn scoreboard() {
+    transcript("scoreboard", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

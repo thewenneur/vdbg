@@ -1,0 +1,20 @@
+# vsim -c -do do <tests>/scoreboard.do <tests>
+-- Compiling package tp
+-- Compiling package body tp
+-- Compiling package gp
+-- Compiling package body gp
+-- Compiling package ip
+-- Compiling entity sg1
+-- Compiling architecture a
+-- Compiling package hp
+-- Compiling package body hp
+-- Compiling entity sg2
+-- Compiling architecture a
+# Loading sg1
+# ** Note: Received: D=12 E=001   Expected: D=13 E=010
+#    Time: 0 ns  Iteration: 0  Process: /sg1/line__40 File: <tests>/scoreboard.vhd(31)
+# ** Note: Received: D=12 E=001
+#    Time: 0 ns  Iteration: 0  Process: /sg1/line__40 File: <tests>/scoreboard.vhd(31)
+# Loading sg2
+# ** Note: id hello
+#    Time: 0 ns  Iteration: 0  Process: /sg2/line__77 File: <tests>/scoreboard.vhd(56)

@@ -2984,6 +2984,32 @@ pub extern "C" fn rt_readline(file: i64, var: i64, loc: i64) -> i64 {
     0
 }
 
+/// `write(f, text)`: the message built so far goes to the file as it is. On the
+/// transcript, the line stays open until an end of line comes.
+pub extern "C" fn rt_file_write(file: i64, loc: i64) -> i64 {
+    let k = k();
+    let text = std::mem::take(&mut k.msg);
+    match k.files.get_mut((file - 1) as usize) {
+        _ if file == -1 => {
+            let text = std::mem::take(&mut *k.line.borrow_mut()) + &text;
+            let (lines, open) = text.rsplit_once('\n').unwrap_or(("", &text));
+            if text.contains('\n') {
+                lines.split('\n').for_each(|line| crate::out!("# {line}"));
+            }
+            *k.line.borrow_mut() = open.to_string();
+        }
+        Some(Some(TextFile::Write(f))) => {
+            let raw: Vec<u8> = text.chars().map(|c| c as u8).collect();
+            let _ = f.write_all(&raw);
+        }
+        _ => {
+            let loc = k.locs[loc as usize].clone();
+            k.fatal(&format!("the file is not open for writing at {loc}"));
+        }
+    }
+    0
+}
+
 /// The first half of `tee`: the line goes to the transcript and stays whole.
 pub extern "C" fn rt_line_echo(var: i64) -> i64 {
     let text = line_text(var);
@@ -2996,7 +3022,11 @@ pub extern "C" fn rt_writeline(file: i64, var: i64, loc: i64) -> i64 {
     let text = line_text(var);
     line_put(var, "");
     match k.files.get_mut((file - 1) as usize) {
-        _ if file == -1 => k.transcript(if text.is_empty() { " " } else { &text }),
+        _ if file == -1 => {
+            // What `write(output, text)` left open is the start of this line.
+            let text = std::mem::take(&mut *k.line.borrow_mut()) + &text;
+            k.transcript(if text.is_empty() { " " } else { &text })
+        }
         Some(Some(TextFile::Write(f))) => {
             let mut raw: Vec<u8> = text.chars().map(|c| c as u8).collect();
             raw.push(b'\n');

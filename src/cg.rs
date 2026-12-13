@@ -308,6 +308,10 @@ struct Cx<'a> {
     /// `partial`: the members that each protected object under construction has so far.
     /// How many scratch functions are being compiled, one inside the other.
     scratches: usize,
+    /// The protected objects whose methods are being compiled, innermost last.
+    objects: Vec<usize>,
+    /// The subprograms that cannot be compiled apart (they wait, or take a signal).
+    inline: HashSet<((u32, FileId, vfl_syntax::TextRange), Owner)>,
     /// The depth in scratch functions of each subprogram being compiled apart, and the
     /// code of those that wait for the others of their depth.
     compiling: Vec<usize>,
@@ -372,7 +376,17 @@ struct Apart {
     /// While its body is compiled: how many scratch functions are being compiled around
     /// it. Code that runs at once, in a scratch function inside, cannot call it yet.
     pending: Option<usize>,
+    owner: Owner,
 }
+
+/// What the names of a subprogram body stand for besides its parameters: the protected
+/// object of a method (the address of its first variable) and the instances of the
+/// generic packages around.
+type Owner = (usize, Vec<(UnitId, DeclId)>);
+
+/// The number of instructions of a function past which the calls it makes are no longer
+/// expanded in it.
+const BUDGET: usize = 20_000;
 
 type Formal = (SyntaxToken, SyntaxNode);
 /// A subprogram that fits a call: file, body, formals, the actual of each, and their types.
@@ -1362,6 +1376,35 @@ impl<'a> Fx<'_, 'a, '_> {
             _ => vec![*d],
         };
         found.iter().flat_map(given).collect()
+    }
+
+    /// shortcut: vfl resolves no method called inside the body of a protected type (fixed
+    /// by its pull request 161): the methods of the object's type that have the name.
+    /// Remove when vdbg pins a vfl that has the fix.
+    fn or_methods(&self, head: &SyntaxNode, ids: Vec<DeclId>) -> Vec<DeclId> {
+        if !ids.is_empty() || head.kind() != K::SELECTED_NAME {
+            return ids;
+        }
+        let object = head
+            .children()
+            .next()
+            .and_then(|prefix| self.target(&prefix));
+        let ty = object.and_then(|(_, decl)| self.cx.an.base_type(decl.subtype?));
+        let members = ty.and_then(|t| self.cx.an.decl(t)?.members.clone());
+        let name = last_ident(head).map(|t| identifier_key(t.text()));
+        let (Some(members), Some(name)) = (members, name) else {
+            return ids;
+        };
+        let subprogram = |d: &&DeclId| {
+            (self.cx.an.decl(**d))
+                .is_some_and(|x| matches!(x.kind, DeclKind::Function | DeclKind::Procedure))
+        };
+        members
+            .get(&name)
+            .iter()
+            .filter(subprogram)
+            .copied()
+            .collect()
     }
 
     /// The name of the function that `head` calls, as the built-in functions are known by
@@ -2777,10 +2820,23 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             K::NAME | K::SELECTED_NAME => {
                 let ids = last_ident(n).map(|t| self.targets(&t)).unwrap_or_default();
+                let ids = self.or_methods(n, ids);
                 let Some(&first) = ids.first() else {
                     let p = self.place(n)?;
                     return Ok(self.load(&p));
                 };
+                // A literal of the expected type, when a subprogram has the name too
+                // (`uniform` of math_real).
+                let literal = |d: &&DeclId| {
+                    let decl = self
+                        .cx
+                        .an
+                        .decl(**d)
+                        .filter(|x| x.kind == DeclKind::EnumLiteral);
+                    let base = decl.and_then(|x| self.cx.an.base_type(x.subtype?));
+                    base.is_some_and(|b| want == Some(&Ty::Enum(b)))
+                };
+                let first = ids.iter().find(literal).copied().unwrap_or(first);
                 let decl = self.cx.decl(first)?;
                 match decl.kind {
                     DeclKind::EnumLiteral => {
@@ -2836,6 +2892,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     .filter(|_| named)
                     .map(|t| self.targets(&t))
                     .unwrap_or_default();
+                let ids = self.or_methods(&head, ids);
                 let ids: Vec<DeclId> = ids.iter().flat_map(|d| self.aliased(*d)).collect();
                 if ids.iter().any(|d| {
                     self.cx
@@ -3766,7 +3823,18 @@ impl<'a> Fx<'_, 'a, '_> {
             .iter()
             .find(|a| Ty::Enum(a.base) != a.elem)
             .or(arrays.first());
-        let Some(a) = known.copied().or(want.and_then(|w| w.arr())) else {
+        // Two characters and nothing else to go by make a string.
+        let character = Ty::Enum(self.cx.character);
+        let string = Arr {
+            base: self.cx.string,
+            elem: character.clone(),
+            left: 1,
+            down: false,
+            len: UNCONSTRAINED,
+            dynamic: 0,
+        };
+        let string = Some(&string).filter(|_| l.0 == character && r.0 == character);
+        let Some(a) = known.copied().or(want.and_then(|w| w.arr())).or(string) else {
             return self.err(n, "cannot tell the type of this concatenation");
         };
         let fits = |t: &Ty| t.arr().map_or(*t == a.elem, |o| o.elem == a.elem);
@@ -4162,6 +4230,17 @@ impl<'a> Fx<'_, 'a, '_> {
                             None => format!(":{part}"),
                         };
                     }
+                    // An object of a process is under the label of the process.
+                    let mut around = self.target(&prefix).and_then(|(_, x)| x.parent);
+                    let mut labels = vec![];
+                    while let Some(p) = around.and_then(|p| self.cx.an.decl(p)) {
+                        if p.kind != DeclKind::Label {
+                            break;
+                        }
+                        labels.push(format!(":{}", p.name));
+                        around = p.parent;
+                    }
+                    text.extend(labels.into_iter().rev());
                     text.push(':');
                     text += &name;
                 } else {
@@ -4798,7 +4877,13 @@ impl<'a> Fx<'_, 'a, '_> {
             .get(&(Rc::as_ptr(&vars) as usize))
             .copied();
         let outer = inst.map(|(g, i)| (g, self.cx.cur_inst.insert(g, i)));
+        let first = vars.iter().find_map(|(_, obj)| match obj {
+            Obj::Mem(addr, _) => Some(*addr),
+            _ => None,
+        });
+        self.cx.objects.push(first.unwrap_or(0));
         let result = f(self);
+        self.cx.objects.pop();
         match outer {
             Some((g, Some(o))) => self.cx.cur_inst.insert(g, o),
             Some((g, None)) => self.cx.cur_inst.remove(&g),
@@ -5477,12 +5562,18 @@ impl<'a> Fx<'_, 'a, '_> {
             .collect();
         // Something new at each level, without end (a longer prefix, a count that grows):
         // what changes is then a value of the simulation, and the code ends the recursion.
-        let levels: Vec<&Frame> = (self.frames.iter())
+        // The levels: the functions being compiled for this body around this one, then the
+        // calls expanded in this one.
+        let around = (self.cx.apart.iter())
+            .filter(|a| a.pending.is_some() && a.key.1 == file && a.key.2 == body.text_range())
+            .map(|a| &a.facts);
+        let here = (self.frames.iter())
             .filter(|f| f.file == file && f.body == body.text_range())
-            .collect();
+            .map(|f| &f.facts);
+        let levels: Vec<&Vec<(Option<Ty>, Option<i64>)>> = around.chain(here).collect();
         let mut facts = facts;
         if let (true, Some(last)) = (levels.len() >= RUNAWAY, levels.last()) {
-            for (fact, old) in facts.iter_mut().zip(&last.facts) {
+            for (fact, old) in facts.iter_mut().zip(last.iter()) {
                 if fact != old {
                     let scalar = fact.0.take().filter(|t| !t.composite());
                     *fact = (scalar, None);
@@ -5505,14 +5596,36 @@ impl<'a> Fx<'_, 'a, '_> {
         if self.cx.probe.is_some() && self.cx.apart.iter().any(around) {
             return Err("not known at elaboration".into());
         }
-        let apart = (self.cx.apart.iter())
-            .position(|a| a.key == key && a.facts == facts && a.pending.is_none_or(|p| p == level));
-        if apart.is_some() || inside.any(|f| f.facts == facts) {
-            let apart = match apart {
-                Some(i) => self.cx.apart[i].clone(),
-                None => self.apart(n, key, facts, &bound, &body, formals.len())?,
+        // The protected object and the instances of generic packages that the body's
+        // names stand for: the code compiled apart is theirs alone.
+        let mut insts: Vec<(UnitId, DeclId)> =
+            self.cx.cur_inst.iter().map(|(g, i)| (*g, *i)).collect();
+        insts.sort();
+        let owner = (self.cx.objects.last().copied().unwrap_or(0), insts);
+        let apart = (self.cx.apart.iter()).position(|a| {
+            a.key == key
+                && a.facts == facts
+                && a.owner == owner
+                && a.pending.is_none_or(|p| p == level)
+        });
+        // A process that grows without end, each call expanded in the one before, takes
+        // minutes to compile: past a size, a call is one of a function, when it can be.
+        let heavy = self.b.func.dfg.num_insts() > BUDGET
+            && !self.cx.inline.contains(&(key, owner.clone()));
+        let recursive = inside.any(|f| f.facts == facts);
+        if apart.is_some() || recursive || heavy {
+            let made = match apart {
+                Some(i) => Ok(self.cx.apart[i].clone()),
+                None => self.apart(n, key, facts.clone(), &bound, &body, formals.len(), &owner),
             };
-            return self.call_apart(&apart, bound);
+            match made {
+                Ok(apart) => return self.call_apart(&apart, bound),
+                // What a function cannot do (wait, take a signal) is expanded as before.
+                Err(_) if heavy && !recursive => {
+                    self.cx.inline.insert((key, owner));
+                }
+                Err(e) => return Err(e),
+            }
         }
         // The names of the body stand for this call's objects until it ends.
         let outer = again.then(|| {
@@ -5624,6 +5737,7 @@ impl<'a> Fx<'_, 'a, '_> {
         bound: &[(DeclId, Obj, bool)],
         body: &SyntaxNode,
         formals: usize,
+        owner: &Owner,
     ) -> R<Apart> {
         let file = key.1;
         if formals != bound.len() {
@@ -5711,6 +5825,7 @@ impl<'a> Fx<'_, 'a, '_> {
             slots,
             result: result.clone(),
             pending: Some(self.cx.scratches),
+            owner: owner.clone(),
         };
         // Known before its body is compiled: the calls of itself are in there.
         let known = self.cx.apart.len();
@@ -6220,6 +6335,10 @@ impl<'a> Fx<'_, 'a, '_> {
                     &[v, V::K(table as i64)],
                 )
             }
+            // Characters are themselves, whatever the array type.
+            (_, Ty::Arr(a)) if a.elem == character => {
+                self.call(rt::rt_msg_str as *const () as usize, &[v, len])
+            }
             (_, Ty::Arr(a)) if matches!(a.elem, Ty::Enum(_)) => {
                 let Ty::Enum(e) = a.elem else { unreachable!() };
                 let table = self.cx.enum_table(e)?;
@@ -6245,6 +6364,13 @@ impl<'a> Fx<'_, 'a, '_> {
             "write" | "hwrite" | "swrite" => {
                 argc(self, 2..=4)?;
                 let l = self.place(&args[0])?;
+                if l.ty == Ty::File && args.len() == 2 {
+                    // `write(f, text)` of a text file: the characters, and no end of line.
+                    let (_, f) = self.expr(&args[0], None)?;
+                    self.text(&args[1], false)?;
+                    self.call(rt::rt_file_write as *const () as usize, &[f, loc]);
+                    return Ok(true);
+                }
                 if !self.is_line(&l.ty) {
                     return self.unsupported(n, "`write` to a file that is not text");
                 }
@@ -7823,9 +7949,33 @@ impl<'a> Fx<'_, 'a, '_> {
                 if p.sig.is_some() || p.konst.is_some() {
                     return self.err(n, &format!("`{}` is not a variable", target.text()));
                 }
-                let (ty, v) = self.expr(&value, Some(&p.ty))?;
-                self.same_size(n, &ty, &p.ty)?;
-                self.store(p.addr, 0, &p.ty, v);
+                let assign = |fx: &mut Self, value: &SyntaxNode| -> R<()> {
+                    let (ty, v) = fx.expr(value, Some(&p.ty))?;
+                    fx.same_size(n, &ty, &p.ty)?;
+                    fx.store(p.addr, 0, &p.ty, v);
+                    Ok(())
+                };
+                if value.kind() != K::CONDITIONAL_EXPR {
+                    return assign(self, &value);
+                }
+                // `v := a when c else b`: values and conditions alternate, as the waveforms
+                // of a conditional signal assignment.
+                let items: Vec<SyntaxNode> = value.children().collect();
+                let end = self.b.create_block();
+                for pair in items.chunks(2) {
+                    if let [value, c] = pair {
+                        let (then, other) = (self.b.create_block(), self.b.create_block());
+                        let c = self.cond(c)?;
+                        self.branch(c, then, other);
+                        self.b.switch_to_block(then);
+                        assign(self, value)?;
+                        self.b.ins().jump(end, &[]);
+                        self.b.switch_to_block(other);
+                    } else {
+                        assign(self, &pair[0])?;
+                    }
+                }
+                self.jump_to_new(end);
                 Ok(())
             }
             K::IF_STMT => {
@@ -8060,6 +8210,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 let ids = last_ident(&head)
                     .map(|t| self.targets(&t))
                     .unwrap_or_default();
+                let ids = self.or_methods(&head, ids);
                 let user: Vec<DeclId> = (ids.iter().copied())
                     .filter(|d| self.cx.std_name(*d).is_none())
                     .collect();
@@ -8556,6 +8707,8 @@ pub fn build(
         last_inst: None,
         prot_inst: HashMap::new(),
         scratches: 0,
+        objects: vec![],
+        inline: HashSet::new(),
         compiling: vec![],
         deferred: vec![],
         making: vec![],

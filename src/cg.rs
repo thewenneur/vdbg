@@ -1690,13 +1690,23 @@ impl<'a> Fx<'_, 'a, '_> {
                 .filter_map(|e| e.into_token())
                 .find(|t| matches!(t.kind(), K::IDENT | K::EXT_IDENT));
             let ids = name.map(|t| self.targets(&t)).unwrap_or_default();
-            // `resolved` of std_logic_1164 is the kernel's own.
-            let Some(f) = (ids.into_iter()).find(|d| self.cx.std_name(*d).is_none()) else {
-                return Ok(());
-            };
             let (elem, count) = match ty {
                 Ty::Arr(a) if a.len != UNCONSTRAINED && a.dynamic == 0 => (&a.elem, a.len),
                 _ => (ty, 1),
+            };
+            // `resolved` of std_logic_1164 is the kernel's own. Of overloads
+            // (`resolved_max` of OSVVM), the one that returns the element's type.
+            let own: Vec<DeclId> = (ids.into_iter())
+                .filter(|d| self.cx.std_name(*d).is_none())
+                .collect();
+            let first = own.first().copied();
+            let fitting = own.into_iter().find(|d| {
+                let ret =
+                    (self.body_of(*d).ok()).and_then(|(file, b)| self.returned(ind, file, &b));
+                ret.is_some_and(|r| self.compatible(elem, &r))
+            });
+            let Some(f) = fitting.or(first) else {
+                return Ok(());
             };
             if elem.composite() {
                 return self.unsupported(ind, "a resolution function for a composite value");
@@ -4301,6 +4311,8 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                     // shortcut: a subtype of real answers with the bounds of real, as a
                     // type keeps no range of reals; keep one when a design reads them.
+                    (Ty::Time, "left" | "low") => Ok((ty, V::K(i64::MIN))),
+                    (Ty::Time, "right" | "high") => Ok((ty, V::K(i64::MAX))),
                     (Ty::Real, "left" | "low") => Ok((ty, V::K(f64::MIN.to_bits() as i64))),
                     (Ty::Real, "right" | "high") => Ok((ty, V::K(f64::MAX.to_bits() as i64))),
                     _ => self.unsupported(n, &format!("'{attr} of this type")),

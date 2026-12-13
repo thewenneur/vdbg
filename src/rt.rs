@@ -1830,18 +1830,31 @@ pub extern "C" fn rt_assign(drv: i64, off: i64, src: i64, len: i64, delay: i64, 
     let k = k();
     let at = k.now + delay.max(0) as u64;
     let d = &mut k.drivers[drv as usize];
-    if flags & 2 == 0 {
-        // shortcut: a pending transaction that overlaps the assigned bytes is dropped whole, and
-        // an inertial assignment rejects every earlier pulse; upgrade with per-element waveforms
-        // and the LRM's same-value rule when a design depends on either.
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    let value = unsafe { bytes(src, len) };
+    if flags & 2 == 0 && !d.pending.is_empty() {
+        // shortcut: a pending transaction that overlaps the assigned bytes is dropped whole;
+        // upgrade with per-element waveforms when a design depends on it.
         let overlaps = |p: &(u64, u32, Vec<u8>)| {
             (p.1 as i64) < off + len && off < p.1 as i64 + p.2.len() as i64
         };
-        d.pending
-            .retain(|p| !overlaps(p) || (flags & 1 != 0 && p.0 < at));
+        d.pending.retain(|p| !overlaps(p) || p.0 < at);
+        if flags & 1 == 0 {
+            // Inertial: the earlier transactions are rejected, but for those that come last
+            // and already give the new value (LRM 10.5.2.2).
+            let mut run = true;
+            for i in (0..d.pending.len()).rev() {
+                let p = &d.pending[i];
+                if !overlaps(p) {
+                    continue;
+                }
+                run &= p.1 as i64 == off && p.2 == value;
+                if !run {
+                    d.pending.remove(i);
+                }
+            }
+        }
     }
-    // SAFETY: compiled code passes a buffer of `len` bytes.
-    let value = unsafe { bytes(src, len) };
     let r = off as usize - d.base..(off + len) as usize - d.base;
     if delay <= 0
         && d.pending.is_empty()
@@ -2029,7 +2042,10 @@ pub extern "C" fn rt_msg_int(v: i64) -> i64 {
 }
 
 pub extern "C" fn rt_msg_time(v: i64) -> i64 {
-    k().msg.push_str(&fmt_time(v as u64));
+    // A time of a design may be negative, the kernel's never is.
+    let sign = if v < 0 { "-" } else { "" };
+    k().msg
+        .push_str(&format!("{sign}{}", fmt_time(v.unsigned_abs())));
     0
 }
 

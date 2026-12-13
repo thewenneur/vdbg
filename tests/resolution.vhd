@@ -188,3 +188,45 @@ begin
     wait;
   end process;
 end architecture;
+
+-- A resolution function with overloads: the one of the element's type is taken. A
+-- negative time is printed with its sign.
+package rs4_pkg is
+  function biggest(s : integer_vector) return integer;
+  function biggest(s : time_vector) return time;
+  subtype int_big is biggest integer;
+  subtype time_big is biggest time;
+  type opt_t is record t : time_big; i : int_big; end record;
+end;
+package body rs4_pkg is
+  function biggest(s : integer_vector) return integer is begin return maximum(s); end;
+  function biggest(s : time_vector) return time is begin return maximum(s); end;
+end;
+use work.rs4_pkg.all;
+entity rs4 is end;
+architecture a of rs4 is
+  signal r : opt_t;
+begin
+  r.t <= -5 us; r.i <= 2;
+  process begin
+    r.t <= 12 us; r.i <= 1;
+    wait for 1 ns;
+    report time'image(r.t) & " " & integer'image(r.i);
+    r.t <= time'low;
+    wait for 1 ns;
+    report time'image(r.t);
+    wait;
+  end process;
+end;
+
+-- Inertial delay: a pending transaction that already gives the new value is kept (the
+-- edge at 20 ns stays when the period changes at 17 ns), any other one is rejected.
+entity rs5 is end;
+architecture a of rs5 is
+  signal clk : bit;
+  signal baud : time := 8 ns;
+begin
+  process begin clk <= not clk after baud / 2; wait on clk, baud; end process;
+  process begin wait for 17 ns; baud <= 12 ns; wait for 40 ns; baud <= 4 ns; wait; end process;
+  process (clk) begin report "clk " & bit'image(clk) & " " & time'image(now); end process;
+end;

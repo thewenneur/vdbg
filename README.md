@@ -373,16 +373,28 @@ entity instantiated from Verilog (by its name, ports and generics by name) has
 its `std_logic` based ports connected to wires and its integer and boolean
 generics set by the parameters; a port without a range takes that of its wire.
 
-- modules with ports declared in the header or in the body, parameters, `localparam`, `wire`/`reg`/`logic`/
-  `integer`, signed vectors, memories (`reg [7:0] mem [0:3]`);
-- `assign`, `always` with `@(posedge/negedge ...)`, `@(a or b)`, `@*`, `#delay`,
-  `always_ff`, `always_comb`, `initial`;
+- modules with ports declared in the header or in the body, parameters (numbers and
+  texts: `parameter FILE = "rom.hex"`, compared with `==`), `localparam`, `defparam` of an
+  instance of the module, `wire`/`reg`/`logic`/`integer`/`time`, `supply0`/`supply1`, signed
+  vectors, memories (`reg [7:0] mem [0:3]`), vectors and memories of several dimensions
+  (`reg [3:0][7:0] p`, `reg [7:0] m [0:1][0:2]`), wires that are not declared but
+  connected to an instance;
+- the gates `and`, `or`, `xor`, `nand`, `nor`, `xnor`, `buf` and `not`, with a delay too;
+- `assign`, also with a delay (`assign #2 y = a;`), `always` with `@(posedge/negedge ...)`,
+  `@(a or b)`, `@*`, `#delay`, `always_ff`, `always_comb`, `initial`;
+- events (`event e; -> e; @(e)`), `fork` with `join`, `join_any` and `join_none` (each
+  branch is a process made when the design is loaded), named blocks and `disable` of one
+  from inside it;
 - blocking and nonblocking assignments, also to bit and part selects
-  (`[i]`, `[m:l]`, `[i +: w]`) and concatenations; `if`, `case`/`casez`/`casex`,
+  (`[i]`, `[m:l]`, `[i +: w]`) and concatenations, and with a delay or an event inside
+  (`a <= #1 b;`, `a = #2 b;`, `a = @(posedge clk) b;`); `if`, `case`/`casez`/`casex`,
   `for`, `while`, `repeat`, `forever`, `wait`;
 - the operators, with X and Z and Verilog's width and sign rules; concatenation
   and replication; `$signed`, `$unsigned`, `$clog2`, `$time`;
-- `$display`/`$write` with `%d %h %b %o %t %s %c %m`, `$finish`;
+- `$display`/`$write` with `%d %h %b %o %t %s %c %m`, `$finish`; `$monitor` (at the end
+  of each time step where what it prints changed); `$fopen` to write or append,
+  `$fdisplay`, `$fwrite`, `$fclose`; `$info`, `$warning`, `$error` and `$fatal`, which
+  print the time and the place as a report of VHDL does and count as errors;
 - module instances with connections and parameters by name or by position;
 - `generate` with `if` and `for`; tasks and functions (expanded at each call);
 - `` `define `` macros, with arguments too, `` `ifdef ``, and `` `include `` (next
@@ -394,7 +406,8 @@ generics set by the parameters; a port without a range takes that of its wire.
   generator of IEEE 1364: the same numbers as other simulators), `$write`
   (the transcript shows a line once it is ended);
 - names across the hierarchy, to read, assign or wait on: `dut.ready` from a
-  testbench, `tb.limit` from an instance, `tb.dut.core.state` from the top.
+  testbench, `tb.limit` from an instance, `tb.dut.core.state` from the top, and into
+  generate blocks: `gen[2].u.state`, `block.name`.
 
 From SystemVerilog, in `.sv` files, what RTL usually needs:
 
@@ -408,7 +421,8 @@ From SystemVerilog, in `.sv` files, what RTL usually needs:
   `signed'(x)`), `inside`, `$bits`;
 - `i++`, `i--`, `a += b` and the like, `for (int i = 0; ...)`, `break`,
   `continue`, `return`;
-- `.*` and `.name` port connections.
+- `.*` and `.name` port connections;
+- `assert (condition) ... else ...;`, which reports an error when it has no `else`.
 
 Nonblocking assignments take effect once everything that blocking and
 continuous assignments wake has run, as Verilog orders them: a clock made from
@@ -417,7 +431,8 @@ before the edge. In a `.v` file, the initial value of a variable (`reg clk = 0;`
 is an event at time 0; in a `.sv` file it is not.
 
 `tests/verilog.v`, `tests/verilog_gen.v`, `tests/verilog_inc.v`,
-`tests/verilog_hier.v` and `tests/verilog_sys.v` give the same `$display` lines as Icarus Verilog 12.
+`tests/verilog_hier.v`, `tests/verilog_sys.v`, `tests/verilog_more.v` and `fork_tb` of
+`tests/sv_more.sv` give the same `$display` lines as Icarus Verilog 12.
 `tests/sv_basic.sv` gives the same lines as Verilator 5.020 (which has two
 states only: where vdbg prints `x`, Verilator prints 0, and the test avoids it).
 
@@ -445,12 +460,14 @@ needed for the comparison: an `always @*` whose inputs never change after time
 Verilog: Icarus does not run it and the processor traps after 37 cycles; vdbg
 and Verilator run it.
 
-Not yet: interfaces, classes, assertions, unpacked structs, unions, arrays
-of structs or of several dimensions, variables in a package, `inside` with
-unknown bits (gives 0 where the standard gives `x`),
-recursive tasks and functions, names into a generate block or into VHDL
-(`block.name`, a signal of an entity), string parameters (the file name of
-`$readmemh` is a literal), strengths, delays on assignments. One `` `timescale `` serves the whole design.
+Not yet: interfaces, classes, concurrent assertions (`assert property`), `real`
+numbers, the `string` type and `$sformatf`, files opened to read, unpacked structs,
+unions, arrays of structs, variables in a package, `inside` with unknown bits (gives 0
+where the standard gives `x`), recursive tasks and functions, names into VHDL (a signal
+of an entity), arithmetic on a text held by a parameter, a `defparam` deeper than an
+instance of the module, strengths and pulls, `$strobe` at the end of the time step (it
+prints at once), `$monitoroff`, a `fork` branch started again while it still runs. One
+`` `timescale `` serves the whole design.
 
 ## A real design: NEORV32
 

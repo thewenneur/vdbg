@@ -1,0 +1,13 @@
+# vsim -c -do run -all; quit assert_tb
+# Loading assert_tb
+# ** Error: Assertion error.
+#    Time: 1 ns  Iteration: 0  Process: /assert_tb/initial__64 File: <tests>/sv_more.sv(65)
+# ** Note: i 2
+#    Time: 1 ns  Iteration: 0  Process: /assert_tb/initial__64 File: <tests>/sv_more.sv(66)
+# ** Warning: w
+#    Time: 1 ns  Iteration: 0  Process: /assert_tb/initial__64 File: <tests>/sv_more.sv(67)
+# ** Error: e 2
+#    Time: 1 ns  Iteration: 0  Process: /assert_tb/initial__64 File: <tests>/sv_more.sv(68)
+# ** Failure: f 2
+#    Time: 2 ns  Iteration: 0  Process: /assert_tb/initial__64 File: <tests>/sv_more.sv(69)
+# End time: 2 ns  Errors: 3

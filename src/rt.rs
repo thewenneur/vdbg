@@ -267,6 +267,10 @@ pub struct Kernel {
     pub late: std::collections::HashMap<u32, u8>,
     /// The memories that `$readmemh` and `$readmemb` fill.
     pub mems: Vec<Mem>,
+    /// The processes to run once more when nothing else is left to do at the current time.
+    pub postponed: Vec<u32>,
+    /// The files that `$fopen` opened, by what it gave: null once closed.
+    pub vl_files: Vec<(i64, Option<std::fs::File>)>,
     /// Assertions of severity error or failure.
     pub errors: u32,
     msg: String,
@@ -935,6 +939,15 @@ impl Kernel {
         while !self.finished {
             // A Verilog blocking assignment wakes processes without a transaction.
             if self.delta_q.is_empty() && self.runnable.is_empty() {
+                if !self.postponed.is_empty() {
+                    // The end of the time step: `$monitor`.
+                    for p in std::mem::take(&mut self.postponed) {
+                        self.procs[p as usize].queued = true;
+                        self.runnable.push(p);
+                    }
+                    self.run_procs();
+                    continue;
+                }
                 let Some(Reverse((t, _, _))) = self.timed.peek() else {
                     break;
                 };
@@ -1784,7 +1797,9 @@ pub extern "C" fn rt_assign(drv: i64, off: i64, src: i64, len: i64, delay: i64, 
         d.next[r].copy_from_slice(value);
         k.delta_q.push((drv as u32, off as u32, len as u32));
     } else {
-        d.pending.push_back((at, off as u32, value.to_vec()));
+        // In the order of their times: with `flags` 2, an earlier one may come later.
+        let before = d.pending.partition_point(|p| p.0 <= at);
+        d.pending.insert(before, (at, off as u32, value.to_vec()));
         k.seq += 1;
         k.timed.push(Reverse((at, k.seq, Ev::Drv(drv as u32))));
     }
@@ -3589,17 +3604,77 @@ pub extern "C" fn rt_vl_msg(kind: i64, p: i64, len: i64, signed: i64, plain: i64
 
 /// `$display` and `$write`: prints the message built so far. The transcript is written
 /// line by line, so `$write` keeps a line that is not ended for what comes next.
-pub extern "C" fn rt_vl_print(newline: i64) -> i64 {
+///
+/// `to`: 1 the transcript, or what `$fopen` gave: a file, or a set of them with one bit for
+/// each and bit 0 for the transcript.
+pub extern "C" fn rt_vl_print(newline: i64, to: i64) -> i64 {
+    use std::io::Write;
     let k = k();
-    let mut text = std::mem::take(&mut *k.line.borrow_mut()) + &std::mem::take(&mut k.msg);
+    let mut text = std::mem::take(&mut k.msg);
     if newline != 0 {
         text.push('\n');
     }
+    // The number comes from 32 bits of the design.
+    let to = to & 0xffff_ffff;
+    let set = to & (1 << 31) == 0;
+    for (id, file) in &mut k.vl_files {
+        if let (true, Some(f)) = (
+            *id == to || set && *id & to != 0 && *id & (1 << 31) == 0,
+            file,
+        ) {
+            // shortcut: a write that fails (disk full) is not reported.
+            let _ = f.write_all(text.as_bytes());
+        }
+    }
+    if !set || to & 1 == 0 {
+        return 0;
+    }
+    let text = std::mem::take(&mut *k.line.borrow_mut()) + &text;
     let (lines, open) = text.rsplit_once('\n').unwrap_or(("", &text));
     if text.contains('\n') {
         lines.split('\n').for_each(|line| crate::out!("# {line}"));
     }
     *k.line.borrow_mut() = open.to_string();
+    0
+}
+
+/// `$fopen`: `mode` 0 for a bit in a set of files, 1 to write, 2 to append. Gives 0 when
+/// the file cannot be opened.
+pub extern "C" fn rt_vl_fopen(path: i64, len: i64, mode: i64) -> i64 {
+    let k = k();
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    let path = String::from_utf8_lossy(unsafe { bytes(path, len) }).to_string();
+    let mut how = std::fs::OpenOptions::new();
+    how.create(true)
+        .write(true)
+        .append(mode == 2)
+        .truncate(mode != 2);
+    let Ok(file) = how.open(&path) else {
+        return 0;
+    };
+    let sets = k.vl_files.iter().filter(|f| f.0 & (1 << 31) == 0).count();
+    let id = match mode {
+        0 if sets >= 30 => return 0,
+        0 => 2 << sets,
+        // As other simulators: bit 31, and numbers from 3 as 0, 1 and 2 are the standard files.
+        _ => (1 << 31) | (3 + k.vl_files.len() as i64 - sets as i64),
+    };
+    k.vl_files.push((id, Some(file)));
+    id
+}
+
+pub extern "C" fn rt_vl_fclose(file: i64) -> i64 {
+    k().vl_files
+        .iter_mut()
+        .filter(|f| f.0 == file & 0xffff_ffff)
+        .for_each(|f| f.1 = None);
+    0
+}
+
+/// The running process runs once more when nothing else is left to do at the current time.
+pub extern "C" fn rt_postpone() -> i64 {
+    let k = k();
+    k.postponed.push(k.cur_proc);
     0
 }
 

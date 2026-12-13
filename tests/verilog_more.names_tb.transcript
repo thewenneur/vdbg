@@ -1,0 +1,3 @@
+# vsim -c -do run -all; quit names_tb
+# Loading names_tb
+#  3  4  9  9  8  9

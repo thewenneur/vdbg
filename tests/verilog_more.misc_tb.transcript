@@ -1,0 +1,12 @@
+# vsim -c -do run -all; quit misc_tb
+# Loading misc_tb
+# 5  2
+# 5 0 1 0 0
+# 25
+# a2 12
+# a2 25
+# event at 5
+# 1 1 0 1
+# ** Note: finish called
+#    Time: 20 ns  Process: /misc_tb/initial__78
+# End time: 20 ns  Errors: 0

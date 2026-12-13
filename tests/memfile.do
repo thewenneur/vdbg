@@ -18,6 +18,9 @@ examine -hex ram(1) ram(39) ram(40) ram(47) ram(48)
 mem load -infile out.hex -filldata 0 ram
 mem load -infile out.mif ram
 examine -hex ram(1) ram(16) ram(35) ram(40)
+# Without a file: the words of a range, as the Memory tab changes one.
+mem load -filldata 5a -startaddress 40 -endaddress 41 ram
+examine -hex ram(39) ram(40) ram(41) ram(42)
 vsim -c locals_v
 run -all
 mem save -outfile v.hex -format hex mem

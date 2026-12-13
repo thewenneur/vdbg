@@ -127,7 +127,10 @@ written for ModelSim still runs.
   line) and the variables of that process and of its subprograms, with
   their values. The **Memory** tab shows 256 elements of a memory (an array
   too large for one signal per element) from an index, in a radix; it is
-  read again each time the run stops. `mem list` and `mem display
+  read again each time the run stops. A double click on an element changes
+  it: the word typed, in hexadecimal, is written at Enter (`mem load
+  -filldata <hex> -startaddress <i> -endaddress <i> <memory>`, which fills a
+  range without a file). `mem list` and `mem display
   [-startaddress <i>] [-endaddress <i>] [-format <radix>] <memory>` give
   the same in scripts.
   `mem load -infile <file> [-format mti|hex|bin|intelhex|mif]

@@ -45,8 +45,6 @@ enum Ty {
     Real,
     Arr(Rc<Arr>),
     Rec(Rc<Rec>),
-    /// A textio `line`: a handle the kernel gives at the first use.
-    Line,
     /// A text file: a handle, 0 when closed.
     File,
     /// An access type, by its declaration: the address of the object, 0 for `null`.
@@ -82,7 +80,7 @@ impl Ty {
     fn size(&self) -> u32 {
         match self {
             Ty::Enum(_) => 1,
-            Ty::Int(_) | Ty::Time | Ty::Real | Ty::Line | Ty::File | Ty::Acc(_) | Ty::Prot(_) => 8,
+            Ty::Int(_) | Ty::Time | Ty::Real | Ty::File | Ty::Acc(_) | Ty::Prot(_) => 8,
             Ty::Arr(a) if a.dynamic != 0 => {
                 UNSIZED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // For whoever adds the missing support: where the size was asked for.
@@ -127,7 +125,7 @@ impl Ty {
             Ty::Enum(_) => buf[0] = 0,
             Ty::Int(left) => buf.copy_from_slice(&left.to_le_bytes()),
             Ty::Time => buf.copy_from_slice(&i64::MIN.to_le_bytes()),
-            Ty::Line | Ty::File | Ty::Acc(_) | Ty::Prot(_) => buf.fill(0),
+            Ty::File | Ty::Acc(_) | Ty::Prot(_) => buf.fill(0),
             Ty::Real => buf.copy_from_slice(&f64::MIN.to_le_bytes()),
             Ty::Arr(a) => buf
                 .chunks_mut(a.elem.size().max(1) as usize)
@@ -504,6 +502,20 @@ fn spec_key(subprogram: &SyntaxNode) -> String {
     words.map(|t| t.text().to_ascii_lowercase()).collect()
 }
 
+/// Whether the choices of an element of an aggregate are every element: `others`, or
+/// `x'range`.
+// shortcut: `x'range` is taken for the range of the array the aggregate makes, as in
+// `v := (v'range => '0')`; read its bounds when a design means a part by it.
+fn whole(choices: &SyntaxNode) -> bool {
+    let ranged = |c: SyntaxNode| {
+        let attribute = tokens(&c).last().map(|t| t.text().to_ascii_lowercase());
+        c.kind() == K::ATTRIBUTE_NAME
+            && matches!(attribute.as_deref(), Some("range" | "reverse_range"))
+    };
+    has(choices, K::OTHERS_KW)
+        || choices.children().count() == 1 && choices.children().next().is_some_and(ranged)
+}
+
 /// Expressions whose type comes from where they are used.
 fn needs_ctx(n: &SyntaxNode) -> bool {
     match n.kind() {
@@ -579,7 +591,7 @@ impl<'a> Cx<'a> {
                 Some("std_ulogic") => Cls::Logic,
                 _ => Cls::Enum,
             },
-            Ty::Rec(_) | Ty::Line | Ty::File | Ty::Prot(_) => Cls::Arr,
+            Ty::Rec(_) | Ty::File | Ty::Prot(_) => Cls::Arr,
             // An address: compared as a number.
             Ty::Acc(_) => Cls::Int,
             Ty::Arr(a) => match self.std_name(a.base) {
@@ -1592,6 +1604,11 @@ impl<'a> Fx<'_, 'a, '_> {
 
     // Types.
 
+    /// Whether a type is `line` of std.textio: a pointer to a string.
+    fn is_line(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Acc(d) if self.cx.std_name(*d) == Some("line"))
+    }
+
     fn bool_ty(&self) -> Ty {
         Ty::Enum(self.cx.boolean)
     }
@@ -1704,7 +1721,6 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                     Ok(ty)
                 }
-                K::ACCESS_TYPE_DEF if fx.cx.std_name(d) == Some("line") => Ok(Ty::Line),
                 K::ACCESS_TYPE_DEF => Ok(Ty::Acc(d)),
                 K::PROTECTED_TYPE_DEF => Ok(Ty::Prot(d)),
                 // shortcut: every file is a text file; add binary files when a design reads or writes one.
@@ -1973,6 +1989,31 @@ impl<'a> Fx<'_, 'a, '_> {
             down,
             (if down { l - r } else { r - l } + 1).max(0) as u32,
         ))
+    }
+
+    /// The type of the index of an array type, when it is an enumeration: what a
+    /// character literal used as an index is.
+    // shortcut: the first index only; arrays of several dimensions indexed by
+    // enumerations other than the first get no hint.
+    fn index_ty(&mut self, a: &Arr) -> Option<Ty> {
+        let decl = self.cx.decl(a.base).ok()?;
+        let node = self.decl_node(decl, &[K::TYPE_DECL]).ok()?;
+        let def = child(&node, K::ARRAY_TYPE_DEF)?;
+        let index = def.children().next()?;
+        let name = (index.descendants().chain([index.clone()]))
+            .find(|c| matches!(c.kind(), K::NAME | K::SELECTED_NAME))?;
+        let ty = self.in_file(decl.file, |fx| match fx.target(&name) {
+            Some((d, x)) if matches!(x.kind, DeclKind::Type | DeclKind::Subtype) => fx.mark(d),
+            _ => Err("not a type".into()),
+        });
+        ty.ok().filter(|ty| matches!(ty, Ty::Enum(_)))
+    }
+
+    /// An index known at elaboration, of the array type `a`.
+    fn kindex(&mut self, n: &SyntaxNode, a: &Arr) -> R<i64> {
+        let hint = if needs_ctx(n) { self.index_ty(a) } else { None };
+        self.statics(n, |fx| Ok(((), [fx.expr(n, hint.as_ref())?.1])))
+            .map(|((), [k])| k)
     }
 
     fn kint(&mut self, n: &SyntaxNode) -> R<i64> {
@@ -2396,7 +2437,13 @@ impl<'a> Fx<'_, 'a, '_> {
                         )
                     } else {
                         let elem = a.elem.clone();
-                        let (_, i) = self.expr(arg, None)?;
+                        // `table('x')`: a literal is of the type of the index.
+                        let hint = if needs_ctx(arg) {
+                            self.index_ty(a)
+                        } else {
+                            None
+                        };
+                        let (_, i) = self.expr(arg, hint.as_ref())?;
                         let (left, _, len) = self.bounds(a);
                         let pos = if down {
                             self.ibin(Op::Sub, left, i)
@@ -2796,7 +2843,7 @@ impl<'a> Fx<'_, 'a, '_> {
         match t.kind() {
             // No object: the address 0, of the access type that is expected.
             K::NULL_KW => match want {
-                Some(ty @ (Ty::Acc(_) | Ty::Line)) => Ok((ty.clone(), V::K(0))),
+                Some(ty @ Ty::Acc(_)) => Ok((ty.clone(), V::K(0))),
                 _ => self.err(n, "`null` where no access type is expected"),
             },
             K::DECIMAL_LITERAL if text.contains('.') => match text.parse::<f64>() {
@@ -3628,7 +3675,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         for choice in c.children() {
                             let (l, down, len) = match choice.kind() {
                                 K::RANGE_EXPR => self.krange(&choice)?,
-                                _ => (self.kint(&choice)?, false, 1),
+                                _ => (self.kindex(&choice, a)?, false, 1),
                             };
                             let r = if down {
                                 l - len as i64 + 1
@@ -3663,7 +3710,7 @@ impl<'a> Fx<'_, 'a, '_> {
         let (ty, esize) = (want.unwrap().clone(), a.elem.size() as i64);
         if ty.dynamic() {
             let lone: Vec<SyntaxNode> = n.children().collect();
-            let others = matches!(lone.as_slice(), [one] if child(one, K::CHOICES).is_some_and(|c| has(&c, K::OTHERS_KW)));
+            let others = matches!(lone.as_slice(), [one] if child(one, K::CHOICES).is_some_and(|c| whole(&c)));
             let value = lone.first().and_then(|one| one.children().last());
             let (true, Some(value), 1) = (others, value, esize) else {
                 // shortcut: `(others => x)` only, the usual way to fill such an array.
@@ -3684,7 +3731,7 @@ impl<'a> Fx<'_, 'a, '_> {
             .filter(|c| c.kind() == K::ELEMENT_ASSOCIATION)
             .collect();
         // `others` first, so that the other associations overwrite it.
-        assocs.sort_by_key(|e| !child(e, K::CHOICES).is_some_and(|c| has(&c, K::OTHERS_KW)));
+        assocs.sort_by_key(|e| !child(e, K::CHOICES).is_some_and(|c| whole(&c)));
         let mut next = 0;
         for assoc in &assocs {
             let Some(value) = assoc.children().last() else {
@@ -3697,12 +3744,12 @@ impl<'a> Fx<'_, 'a, '_> {
                     positions.push(next);
                     next += 1;
                 }
-                Some(c) if has(&c, K::OTHERS_KW) => positions.extend(0..a.len as i64),
+                Some(c) if whole(&c) => positions.extend(0..a.len as i64),
                 Some(c) => {
                     for choice in c.children() {
                         let (l, down, len) = match choice.kind() {
                             K::RANGE_EXPR => self.krange(&choice)?,
-                            _ => (self.kint(&choice)?, a.down, 1),
+                            _ => (self.kindex(&choice, a)?, a.down, 1),
                         };
                         let first = if a.down { a.left - l } else { l - a.left };
                         positions.extend(if down == a.down {
@@ -3896,7 +3943,14 @@ impl<'a> Fx<'_, 'a, '_> {
                 let name = last_ident(&prefix).map(|t| identifier_key(t.text()));
                 let name = name.unwrap_or_default();
                 let mut text = String::new();
-                if attr != "simple_name" {
+                let package = self.target(&prefix).filter(|(_, x)| {
+                    matches!(x.kind, DeclKind::Package | DeclKind::PackageInstance)
+                });
+                if let (Some((d, _)), true) = (package, attr != "simple_name") {
+                    // A package is under its library, not under the design: `:lib:name:`.
+                    let library = &self.cx.an.units()[d.unit as usize].library;
+                    text = format!(":{library}:{name}:");
+                } else if attr != "simple_name" {
                     // `:top(arch):label@entity(arch):name`; 'path_name leaves the units out.
                     let mut path = String::new();
                     for part in self.cx.path.split('/').skip(1) {
@@ -3919,8 +3973,10 @@ impl<'a> Fx<'_, 'a, '_> {
                         };
                     }
                     text.push(':');
+                    text += &name;
+                } else {
+                    text += &name;
                 }
-                text += &name;
                 let data = self.cx.k.alloc(text.len());
                 // SAFETY: `data` was just allocated with this length.
                 unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), data, text.len()) };
@@ -5599,7 +5655,7 @@ impl<'a> Fx<'_, 'a, '_> {
             // shortcut: the text of a line only where a message is built, as its length is not
             // known to the compiler; needs strings of dynamic length to be an expression.
             let l = self.place(&n.children().next().ok_or("internal: no prefix")?)?;
-            if l.ty == Ty::Line {
+            if self.is_line(&l.ty) {
                 self.call(rt::rt_msg_line as *const () as usize, &[l.addr]);
                 return Ok(());
             }
@@ -5801,7 +5857,7 @@ impl<'a> Fx<'_, 'a, '_> {
             "write" | "hwrite" | "swrite" => {
                 argc(self, 2..=4)?;
                 let l = self.place(&args[0])?;
-                if l.ty != Ty::Line {
+                if !self.is_line(&l.ty) {
                     return self.unsupported(n, "`write` to a file that is not text");
                 }
                 self.text(&args[1], name == "hwrite")?;
@@ -5833,7 +5889,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 argc(self, 2..=3)?;
                 let l = self.place(&args[0])?;
                 let p = self.place(&args[1])?;
-                if l.ty != Ty::Line || p.sig.is_some() || p.konst.is_some() {
+                if !self.is_line(&l.ty) || p.sig.is_some() || p.konst.is_some() {
                     return self.unsupported(n, "this `read`: it needs a line and a variable");
                 }
                 match &p.ty {

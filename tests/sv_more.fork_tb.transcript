@@ -1,0 +1,11 @@
+# vsim -c -do run -all; quit fork_tb
+# Loading fork_tb
+# 3  2 1 1 1 0
+# 4  7
+# 8  6
+# in 10
+# 18  8  9
+# 20  0  0
+# 22  1  1
+# ok
+# bad  1

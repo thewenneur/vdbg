@@ -1,0 +1,5 @@
+# vsim -c -do run -all; quit text_tb
+# Loading text_tb
+# named xyz
+# xyz 01 0f
+# 02

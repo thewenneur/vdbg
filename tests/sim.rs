@@ -500,6 +500,30 @@ fn verilog_system_tasks() {
     check_verilog("verilog_sys", "sys_tb", false);
 }
 
+/// Texts as parameters, delays in assignments, `$monitor`, events, `disable`, gates, files,
+/// `defparam`, several dimensions, names into generate blocks: the lines of Icarus Verilog 12.
+#[test]
+fn verilog_more() {
+    check_verilog_with(
+        "verilog_more",
+        "text_tb",
+        false,
+        &[],
+        &[],
+        &["verilog_inc.hex"],
+    );
+    for top in ["delay_tb", "misc_tb", "defparam_tb", "dims_tb", "names_tb"] {
+        check_verilog("verilog_more", top, false);
+    }
+}
+
+/// `fork` and `join`, `assert`, `$error` and its kin, supply nets, implicit wires.
+#[test]
+fn systemverilog_more() {
+    check_verilog("sv_more", "fork_tb", false);
+    check_verilog("sv_more", "assert_tb", false);
+}
+
 /// SystemVerilog for RTL (packages, `typedef`, `enum`, packed structs, casts, `inside`,
 /// `++`, `break`, `return`, `.*`): the same `$display` lines as Verilator 5.020.
 #[test]

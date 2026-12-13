@@ -1,0 +1,8 @@
+# vsim -c -do run -all; quit dims_tb
+# Loading dims_tb
+# 12 01
+# 22 4 1122
+# 1122aaf4
+# 12 3 2 1
+# 1c34
+# 07 00 05 11 a

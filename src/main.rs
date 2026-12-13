@@ -1751,8 +1751,14 @@ impl tcl::Host for Session {
                 let Some((a, low, high)) = memory(&design.k.arrays, name) else {
                     return fail(format!("no memory `{name}`"));
                 };
-                let Some(file) = file else {
-                    return fail("a file is missing: -infile <file> or -outfile <file>".into());
+                // `mem load -filldata <word>` alone fills without a file.
+                let file = match file {
+                    Some(file) => file,
+                    None if *verb == "load" && fill.is_some() => "",
+                    None => {
+                        let missing = "a file is missing: -infile <file> or -outfile <file>";
+                        return fail(missing.into());
+                    }
                 };
                 // A word of a file is the bits of an element; an integer is 32 of them.
                 let width = match a.kind {
@@ -1784,6 +1790,7 @@ impl tcl::Host for Session {
                     };
                 }
                 let text = match std::fs::read(file) {
+                    _ if file.is_empty() => String::new(),
                     Ok(text) => String::from_utf8_lossy(&text).into_owned(),
                     Err(e) => return fail(format!("{file}: {e}")),
                 };

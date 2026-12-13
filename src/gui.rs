@@ -291,6 +291,8 @@ struct App {
     /// They must be read again; the reading is going on.
     mem_stale: bool,
     mem_wait: bool,
+    /// The element being changed in the Memory tab: its index and the text typed.
+    mem_edit: Option<(String, String)>,
     /// A compilation changed the libraries since the list was read.
     stale: bool,
     commands: mpsc::Sender<String>,
@@ -2172,6 +2174,7 @@ impl App {
             (self.mem_stale, self.mem_wait, self.busy) = (false, true, true);
             let _ = self.commands.send(command);
         }
+        let mut write: Option<(String, String)> = None;
         egui::ScrollArea::both()
             .id_salt("cells")
             .auto_shrink(false)
@@ -2179,11 +2182,42 @@ impl App {
                 egui::Grid::new("memory").striped(true).show(ui, |ui| {
                     for row in self.cells.chunks(8).take(MEMORY as usize / 8) {
                         ui.weak(&row[0][0]);
-                        row.iter().for_each(|cell| _ = ui.monospace(&cell[1]));
+                        for cell in row {
+                            let typed = self.mem_edit.as_mut().filter(|(at, _)| *at == cell[0]);
+                            let Some((_, text)) = typed else {
+                                let value = egui::RichText::new(&cell[1]).monospace();
+                                let shown = egui::Label::new(value).sense(egui::Sense::click());
+                                let shown = ui.add(shown).on_hover_text(format!(
+                                    "Element {}: a double click changes it",
+                                    cell[0]
+                                ));
+                                if shown.double_clicked() {
+                                    self.mem_edit = Some((cell[0].clone(), String::new()));
+                                }
+                                continue;
+                            };
+                            let field = egui::TextEdit::singleline(text).hint_text("hex");
+                            let field = ui.add(field.desired_width(60.0));
+                            if field.lost_focus() {
+                                // Enter writes it; a click elsewhere or Escape gives up.
+                                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    write = Some((cell[0].clone(), text.trim().to_string()));
+                                }
+                                self.mem_edit = None;
+                            } else {
+                                field.request_focus();
+                            }
+                        }
                         ui.end_row();
                     }
                 });
             });
+        if let (Some((at, word)), Some(name)) = (write, self.chosen.clone()) {
+            // Shown in the shell, as the files are: what was done to the design is there.
+            self.send(&format!(
+                "mem load -filldata {{{word}}} -startaddress {at} -endaddress {at} {{{name}}}"
+            ));
+        }
     }
 
     /// The Library tab: the design units of each library; a double click on an entity or
@@ -3155,6 +3189,7 @@ pub fn run(
             cells: vec![],
             mem_stale: false,
             mem_wait: false,
+            mem_edit: None,
             reference: None,
             differ: HashMap::new(),
             comparing: HashSet::new(),

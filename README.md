@@ -114,7 +114,8 @@ written for ModelSim still runs.
   instances as blocks wired by their signals (**Blocks**), or with its
   processes and assignments too (**Data flow**). A double click on a block
   goes into it. **-** and **+**, or Ctrl and the wheel, change the scale
-  of the drawing. The value of a signal at the cursor is under its wire, and in
+  of the drawing, and **Fit** shows it whole. The theme, the short names and
+  that scale are kept for the next time. The value of a signal at the cursor is under its wire, and in
   the text under the pointer on its name or its port; a click there adds
   the signal to the waves. The diagrams are placed by vfl-doc from the source, VHDL
   or Verilog.

@@ -122,7 +122,8 @@ written for ModelSim still runs.
   the text under the pointer on its name or its port; a click there adds
   the signal to the waves. The diagrams are placed by vfl-doc from the source, VHDL
   or Verilog.
-  **Show its drivers** and **Show its readers** in the menu of a signal list,
+  **Show its drivers** and **Show its readers** in the menu of a signal (in
+  the waves, in Objects, on a name of the Architecture diagram) list,
   in the shell, the processes that assign it or wait on it; a click on one
   shows its source.
   The **Locals** tab shows, while the run is stopped at a breakpoint or
@@ -131,9 +132,9 @@ written for ModelSim still runs.
   their values. The **Memory** tab shows 256 elements of a memory (an array
   too large for one signal per element) from an index, in a radix; it is
   read again each time the run stops. A double click on an element changes
-  it: the word typed, in hexadecimal, is written at Enter (`mem load
-  -filldata <hex> -startaddress <i> -endaddress <i> <memory>`, which fills a
-  range without a file). `mem list` and `mem display
+  it: the word typed, in the radix shown, is written at Enter (`mem load
+  -filldata <word> [-fillradix <radix>] -startaddress <i> -endaddress <i>
+  <memory>`, which fills a range without a file). `mem list` and `mem display
   [-startaddress <i>] [-endaddress <i>] [-format <radix>] <memory>` give
   the same in scripts.
   `mem load -infile <file> [-format mti|hex|bin|intelhex|mif]

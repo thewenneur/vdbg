@@ -1732,6 +1732,7 @@ impl tcl::Host for Session {
                 };
                 let (mut from, mut to, mut name) = (None, None, "");
                 let (mut file, mut format, mut fill) = (None, None, None);
+                let mut fill_radix = None;
                 let mut words = options.iter().copied();
                 while let Some(word) = words.next() {
                     let mut index = || words.next().and_then(|w| w.parse::<i64>().ok());
@@ -1741,8 +1742,9 @@ impl tcl::Host for Session {
                         "-infile" | "-i" | "-outfile" | "-o" => file = words.next(),
                         "-format" => format = words.next(),
                         "-filldata" => fill = words.next(),
-                        "-filltype" | "-fillradix" | "-addressradix" | "-dataradix"
-                        | "-wordsperline" | "-skip" => _ = words.next(),
+                        "-fillradix" => fill_radix = words.next(),
+                        "-filltype" | "-addressradix" | "-dataradix" | "-wordsperline"
+                        | "-skip" => _ = words.next(),
                         _ if word.starts_with('-') => {}
                         _ => name = word,
                     }
@@ -1801,8 +1803,10 @@ impl tcl::Host for Session {
                 };
                 // What the file does not give is filled first, when asked.
                 if let Some(fill) = fill {
+                    // As a file of ModelSim would say it: the radix of the words in a header.
                     let filled = format!(
-                        "@{from:x} {}",
+                        "// dataradix={}\n@{from:x} {}",
+                        fill_radix.unwrap_or("hex"),
                         vec![fill; (to - from + 1) as usize].join(" ")
                     );
                     match memfile::read(&filled, "hex", width, from) {
@@ -1810,7 +1814,7 @@ impl tcl::Host for Session {
                             all.append(&mut cells);
                             cells = all;
                         }
-                        Err(_) => return fail(format!("-filldata `{fill}` is not hexadecimal")),
+                        Err(e) => return fail(format!("-filldata `{fill}`: {e}")),
                     }
                 }
                 let mut outside = 0;

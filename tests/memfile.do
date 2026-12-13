@@ -21,6 +21,10 @@ examine -hex ram(1) ram(16) ram(35) ram(40)
 # Without a file: the words of a range, as the Memory tab changes one.
 mem load -filldata 5a -startaddress 40 -endaddress 41 ram
 examine -hex ram(39) ram(40) ram(41) ram(42)
+mem load -filldata 200 -fillradix decimal -startaddress 42 -endaddress 42 ram
+mem load -filldata 1x1 -fillradix binary -startaddress 43 -endaddress 43 ram
+examine -hex ram(42)
+examine -binary ram(43)
 vsim -c locals_v
 run -all
 mem save -outfile v.hex -format hex mem

@@ -10,6 +10,8 @@
 # 11 00 FF FF 00
 # 11 DE 0D 00
 # 00 5A 5A 00
+# C8
+# 000001X1
 # Loading locals_v
 # 12
 # ** Warning: mem load: 1 words of v.hex are outside 1 to 3 of /locals_v/up; ignored.

@@ -1,0 +1,39 @@
+# vsim -c -do do <tests>/package_generics.do <tests>
+-- Compiling package stack_pkg
+-- Compiling package body stack_pkg
+-- Compiling entity tg1
+-- Compiling architecture a
+-- Compiling package sb_generic
+-- Compiling package body sb_generic
+-- Compiling package helpers
+-- Compiling package body helpers
+-- Compiling package sb_slv
+-- Compiling package sb_pair
+-- Compiling entity sb1
+-- Compiling architecture a
+# Loading tg1
+# ** Note: 2
+#    Time: 0 ns  Iteration: 0  Process: /tg1/line__32 File: <tests>/package_generics.vhd(35)
+# ** Note: 7 3
+#    Time: 0 ns  Iteration: 0  Process: /tg1/line__32 File: <tests>/package_generics.vhd(35)
+# ** Note: <5><5>
+#    Time: 0 ns  Iteration: 0  Process: /tg1/line__32 File: <tests>/package_generics.vhd(36)
+# ** Note: 0011 1010 11001100
+#    Time: 0 ns  Iteration: 0  Process: /tg1/line__32 File: <tests>/package_generics.vhd(37)
+# Loading sb1
+# ** Note: ok v3X 3C#0
+#    Time: 0 ns  Iteration: 0  Process: /sb1/line__117 File: <tests>/package_generics.vhd(95)
+# ** Note: bad vF1 /= F0
+#    Time: 0 ns  Iteration: 0  Process: /sb1/line__117 File: <tests>/package_generics.vhd(95)
+# ** Note: ok v11 11#2
+#    Time: 0 ns  Iteration: 0  Process: /sb1/line__117 File: <tests>/package_generics.vhd(95)
+# ** Note: 1 F0
+#    Time: 0 ns  Iteration: 0  Process: /sb1/line__117 File: <tests>/package_generics.vhd(122)
+# ** Note: ok i3 (1,2)#0
+#    Time: 0 ns  Iteration: 0  Process: /sb1/line__117 File: <tests>/package_generics.vhd(95)
+# ** Note: bad i12 /= (5,6)
+#    Time: 0 ns  Iteration: 0  Process: /sb1/line__117 File: <tests>/package_generics.vhd(95)
+# ** Note: 1 (5,6)
+#    Time: 0 ns  Iteration: 0  Process: /sb1/line__117 File: <tests>/package_generics.vhd(125)
+# ** Note: (7,8)#4
+#    Time: 0 ns  Iteration: 0  Process: /sb1/line__117 File: <tests>/package_generics.vhd(126)

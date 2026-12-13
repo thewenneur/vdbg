@@ -276,6 +276,156 @@ const TABS: [(Tab, &str); 9] = [
     (Tab::Architecture, "Architecture"),
 ];
 
+/// What a button drawn as a picture shows.
+#[derive(Clone, Copy)]
+enum Icon {
+    Run,
+    RunAll,
+    Continue,
+    Step,
+    StepOver,
+    Restart,
+    Break,
+    ZoomIn,
+    ZoomOut,
+    Fit,
+    /// The change of a signal before the cursor (`false`) or after it.
+    Edge(bool),
+    /// The difference with the other run before the cursor or after it.
+    Diff(bool),
+    Detach,
+    Attach,
+}
+
+/// A button drawn as a picture, in the colours of the theme; `what` names it under the
+/// pointer and to a screen reader. Drawn, not written: the font has few symbols.
+fn icon(ui: &mut egui::Ui, icon: Icon, what: &str) -> egui::Response {
+    let side = ui.spacing().interact_size.y;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(side + 6.0, side), egui::Sense::click());
+    let button = egui::Role::Button;
+    response.widget_info(|| egui::WidgetInfo::labeled(button, true, what));
+    let look = ui.style().interact(&response);
+    let (ink, radius) = (look.fg_stroke.color, look.corner_radius);
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        radius,
+        look.weak_bg_fill,
+        look.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    // The pictures are drawn in a square from -1 to 1.
+    let unit = side * 0.27;
+    let at = |x: f32, y: f32| rect.center() + egui::vec2(x, y) * unit;
+    let pen = egui::Stroke::new(1.5, ink);
+    let line = |points: &[(f32, f32)]| {
+        let points = points.iter().map(|p| at(p.0, p.1)).collect();
+        painter.add(egui::Shape::line(points, pen));
+    };
+    let full = |points: &[(f32, f32)]| {
+        let points = points.iter().map(|p| at(p.0, p.1)).collect();
+        painter.add(egui::Shape::convex_polygon(points, ink, egui::Stroke::NONE));
+    };
+    // A triangle that points right, from `x` to `x + wide`.
+    let play = |x: f32, wide: f32| full(&[(x, -0.9), (x + wide, 0.0), (x, 0.9)]);
+    // A magnifying glass, for both zooms.
+    let glass = || {
+        painter.circle_stroke(at(-0.2, -0.2), 0.75 * unit, pen);
+        line(&[(0.35, 0.35), (1.0, 1.0)]);
+        line(&[(-0.55, -0.2), (0.15, -0.2)]);
+    };
+    // `<` or `>` at the side the search goes to.
+    let chevron = |after: bool| {
+        let s = if after { 1.0 } else { -1.0 };
+        line(&[(0.5 * s, -0.6), (1.0 * s, 0.0), (0.5 * s, 0.6)]);
+    };
+    match icon {
+        Icon::Run => play(-0.7, 1.6),
+        Icon::RunAll => {
+            play(-1.0, 1.0);
+            play(0.0, 1.0);
+        }
+        Icon::Continue => {
+            line(&[(-0.9, -0.9), (-0.9, 0.9)]);
+            play(-0.4, 1.4);
+        }
+        Icon::Step => {
+            line(&[(0.0, -1.0), (0.0, 0.3)]);
+            full(&[(-0.5, -0.1), (0.5, -0.1), (0.0, 0.5)]);
+            line(&[(-0.8, 0.95), (0.8, 0.95)]);
+        }
+        Icon::StepOver => {
+            line(&[
+                (-0.9, 0.2),
+                (-0.6, -0.5),
+                (0.0, -0.8),
+                (0.6, -0.5),
+                (0.9, 0.2),
+            ]);
+            full(&[(0.45, 0.0), (1.2, -0.1), (0.9, 0.55)]);
+            painter.circle_filled(at(0.0, 0.75), 0.25 * unit, ink);
+        }
+        Icon::Restart => {
+            // Most of a circle, and the head of its arrow.
+            let turn = |step: i32| {
+                let angle = (40.0 + 28.0 * step as f32).to_radians();
+                (0.85 * angle.cos(), -0.85 * angle.sin())
+            };
+            line(&(0..=10).map(turn).collect::<Vec<_>>());
+            full(&[(0.25, -0.75), (1.05, -1.0), (0.95, -0.15)]);
+        }
+        Icon::Break => full(&[(-0.75, -0.75), (0.75, -0.75), (0.75, 0.75), (-0.75, 0.75)]),
+        Icon::ZoomIn => {
+            glass();
+            line(&[(-0.2, -0.55), (-0.2, 0.15)]);
+        }
+        Icon::ZoomOut => glass(),
+        Icon::Fit => {
+            line(&[(-1.0, -0.8), (-1.0, 0.8)]);
+            line(&[(1.0, -0.8), (1.0, 0.8)]);
+            line(&[(-0.7, 0.0), (0.7, 0.0)]);
+            line(&[(-0.3, -0.4), (-0.7, 0.0), (-0.3, 0.4)]);
+            line(&[(0.3, -0.4), (0.7, 0.0), (0.3, 0.4)]);
+        }
+        Icon::Edge(after) => {
+            // A rising edge beside the chevron.
+            let s = if after { -1.0 } else { 1.0 };
+            line(&[
+                (1.0 * s, -0.7),
+                (0.4 * s, -0.7),
+                (0.4 * s, 0.7),
+                (-0.3 * s, 0.7),
+            ]);
+            chevron(after);
+        }
+        Icon::Diff(after) => {
+            // The sign of "not equal" beside the chevron.
+            let s = if after { -1.0 } else { 1.0 };
+            line(&[(0.1 * s, -0.3), (1.0 * s, -0.3)]);
+            line(&[(0.1 * s, 0.3), (1.0 * s, 0.3)]);
+            line(&[(0.75 * s, -0.75), (0.35 * s, 0.75)]);
+            chevron(after);
+        }
+        Icon::Detach | Icon::Attach => {
+            // A window, and an arrow that leaves it or comes back.
+            line(&[
+                (0.1, -0.3),
+                (-1.0, -0.3),
+                (-1.0, 1.0),
+                (0.3, 1.0),
+                (0.3, -0.1),
+            ]);
+            line(&[(-0.3, 0.3), (1.0, -1.0)]);
+            match icon {
+                Icon::Detach => full(&[(1.05, -1.05), (0.3, -0.95), (0.95, -0.3)]),
+                _ => full(&[(-0.4, 0.4), (0.35, 0.3), (-0.3, -0.35)]),
+            }
+        }
+    }
+    response.on_hover_text(what)
+}
+
 /// The window of a detached pane.
 fn pane_window(tab: Tab) -> egui::ViewportId {
     egui::ViewportId::from_hash_of(("pane", tab as u8))
@@ -1064,71 +1214,60 @@ impl App {
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Run").on_hover_text("run <time>").clicked() {
+            if icon(ui, Icon::Run, "Run for the time beside (run <time>)").clicked() {
                 self.send(&format!("run {}", self.run_for));
             }
             ui.add(egui::TextEdit::singleline(&mut self.run_for).desired_width(70.0));
-            if ui.button("Run all").on_hover_text("run -all").clicked() {
+            if icon(ui, Icon::RunAll, "Run to the end (run -all)").clicked() {
                 self.send("run -all");
             }
-            if ui
-                .button("Continue")
-                .on_hover_text("run -continue")
-                .clicked()
-            {
+            if icon(ui, Icon::Continue, "Continue (run -continue)").clicked() {
                 self.send("run -continue");
             }
-            if ui.button("Step").on_hover_text("step").clicked() {
+            if icon(ui, Icon::Step, "Step into (step)").clicked() {
                 self.send("step");
             }
-            if ui.button("Step over").on_hover_text("step -over").clicked() {
+            if icon(ui, Icon::StepOver, "Step over (step -over)").clicked() {
                 self.send("step -over");
             }
-            if ui
-                .button("Restart")
-                .on_hover_text("restart -f: from time 0, with the same waves and breakpoints")
-                .clicked()
-            {
+            let restart = "Restart from time 0, with the same waves and breakpoints (restart -f)";
+            if icon(ui, Icon::Restart, restart).clicked() {
                 self.send("restart -f");
             }
-            if ui.button("Break").on_hover_text("Stops the run").clicked() {
+            if icon(ui, Icon::Break, "Break: stops the run").clicked() {
                 rt::STOP.store(true, Ordering::Relaxed);
             }
             ui.separator();
-            if ui.button("Zoom +").on_hover_text("Zoom in (+)").clicked() {
+            if icon(ui, Icon::ZoomIn, "Zoom in (+)").clicked() {
                 self.zoom(0.5);
             }
-            if ui.button("Zoom -").on_hover_text("Zoom out (-)").clicked() {
+            if icon(ui, Icon::ZoomOut, "Zoom out (-)").clicked() {
                 self.zoom(2.0);
             }
-            if ui
-                .button("Fit")
-                .on_hover_text("The whole run (F)")
-                .clicked()
-            {
+            if icon(ui, Icon::Fit, "Fit: the whole run (F)").clicked() {
                 self.fit(ui.ctx());
             }
             if self.reference.is_some() {
-                if ui.button("< Diff").clicked() {
+                let diff = "difference with the other run";
+                if icon(
+                    ui,
+                    Icon::Diff(false),
+                    &format!("The {diff} before the cursor"),
+                )
+                .clicked()
+                {
                     self.difference(false);
                 }
-                if ui.button("Diff >").clicked() {
+                if icon(ui, Icon::Diff(true), &format!("The next {diff}")).clicked() {
                     self.difference(true);
                 }
             }
             let edge = "of the selected signal (left and right arrows)";
-            if ui
-                .button("< Edge")
-                .on_hover_text(format!("The change before the cursor {edge}"))
-                .clicked()
-            {
+            let before = format!("The change before the cursor {edge}");
+            if icon(ui, Icon::Edge(false), &before).clicked() {
                 self.edge(false);
             }
-            if ui
-                .button("Edge >")
-                .on_hover_text(format!("The next change {edge}"))
-                .clicked()
-            {
+            if icon(ui, Icon::Edge(true), &format!("The next change {edge}")).clicked() {
                 self.edge(true);
             }
             // The radix of the selected signal, of all those without one when none is.
@@ -1849,10 +1988,7 @@ impl App {
             {
                 self.enlarged *= 1.25;
             }
-            self.fit = ui
-                .button("Fit")
-                .on_hover_text("The whole diagram")
-                .clicked();
+            self.fit = icon(ui, Icon::Fit, "Fit: the whole diagram").clicked();
         });
         if ui.rect_contains_pointer(ui.available_rect_before_wrap()) {
             self.enlarged *= ui.input(|i| i.zoom_delta());
@@ -2333,11 +2469,11 @@ impl App {
     /// The button that moves a pane to a window of its own, or back into the main one.
     fn detach(&mut self, tab: Tab, ui: &mut egui::Ui) {
         let out = self.detached.contains(&tab);
-        let (label, what) = match out {
-            true => ("Attach", "Back into the main window"),
-            false => ("Detach", "Into a window of its own"),
+        let (picture, what) = match out {
+            true => (Icon::Attach, "Attach: back into the main window"),
+            false => (Icon::Detach, "Detach: into a window of its own"),
         };
-        if ui.small_button(label).on_hover_text(what).clicked() {
+        if icon(ui, picture, what).clicked() {
             match out {
                 true => self.detached.retain(|t| *t != tab),
                 false => self.detached.push(tab),

@@ -182,6 +182,8 @@ written for ModelSim still runs.
   <signal>` and `write format wave <file>` work from scripts and the shell.
 - **Run**, **Run all**, **Continue**, **Step**, **Restart**, and **Break**, which stops a
   run that is going on.
+  These, the zoom, edge, difference and Detach buttons are icons; the
+  pointer held over one tells what it does.
 - **Source** tab: the source files; a click left of a line sets or removes
   its breakpoint, and a run that stops shows the line where it is.
 

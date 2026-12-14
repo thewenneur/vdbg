@@ -35,6 +35,7 @@ const UNCONSTRAINED: u32 = u32::MAX;
 
 /// An integer as the code keeps one, when its type does not matter.
 const WORD: Ty = Ty::Int(0, i64::MAX);
+const TIME: Ty = Ty::Time(i64::MIN, i64::MAX);
 /// `real`, which starts from the lowest number.
 const REAL: Ty = Ty::Real(f64::MIN.to_bits() as i64, f64::MAX.to_bits() as i64);
 /// An integer of any value: the result of a computation.
@@ -49,8 +50,9 @@ enum Ty {
     /// An integer type, with the left bound of the subtype (the default value) and its
     /// right bound. Two of them are the same type when their left bounds are.
     Int(i64, i64),
-    /// Femtoseconds.
-    Time,
+    /// Femtoseconds. With the bounds of the subtype (the left one is the default value),
+    /// which do not make another type.
+    Time(i64, i64),
     /// A floating point number: the bits of an `f64`. With the bits of the bounds of the
     /// subtype (the left one is the default value), which do not make another type.
     Real(i64, i64),
@@ -91,7 +93,7 @@ impl Ty {
     fn size(&self) -> u32 {
         match self {
             Ty::Enum(..) => 1,
-            Ty::Int(..) | Ty::Time | Ty::Real(..) | Ty::File | Ty::Acc(_) | Ty::Prot(_) => 8,
+            Ty::Int(..) | Ty::Time(..) | Ty::Real(..) | Ty::File | Ty::Acc(_) | Ty::Prot(_) => 8,
             Ty::Arr(a) if a.dynamic != 0 => {
                 UNSIZED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // For whoever adds the missing support: where the size was asked for.
@@ -139,7 +141,7 @@ impl Ty {
         match self {
             Ty::Enum(_, left, _) => buf[0] = *left,
             Ty::Int(left, _) => buf.copy_from_slice(&left.to_le_bytes()),
-            Ty::Time => buf.copy_from_slice(&i64::MIN.to_le_bytes()),
+            Ty::Time(left, _) => buf.copy_from_slice(&left.to_le_bytes()),
             Ty::File | Ty::Acc(_) | Ty::Prot(_) => buf.fill(0),
             Ty::Real(left, _) => buf.copy_from_slice(&left.to_le_bytes()),
             Ty::Arr(a) => buf
@@ -160,7 +162,9 @@ impl PartialEq for Ty {
             | (Ty::Prot(a), Ty::Prot(b)) => a == b,
             // As before a subtype kept its right bound.
             (Ty::Int(a, _), Ty::Int(b, _)) => a == b,
-            (Ty::Time, Ty::Time) | (Ty::Real(..), Ty::Real(..)) | (Ty::File, Ty::File) => true,
+            (Ty::Time(..), Ty::Time(..)) | (Ty::Real(..), Ty::Real(..)) | (Ty::File, Ty::File) => {
+                true
+            }
             (Ty::Arr(a), Ty::Arr(b)) => a == b,
             (Ty::Rec(a), Ty::Rec(b)) => a == b,
             _ => false,
@@ -703,7 +707,7 @@ impl<'a> Cx<'a> {
     fn cls(&self, ty: &Ty) -> Cls {
         match ty {
             Ty::Int(..) => Cls::Int,
-            Ty::Time => Cls::Time,
+            Ty::Time(..) => Cls::Time,
             Ty::Real(..) => Cls::Real,
             Ty::Enum(d, ..) => match self.std_name(*d) {
                 Some("boolean") => Cls::Bool,
@@ -2113,7 +2117,10 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             (Ty::Int(l, r), Ty::Int(a, b)) if (a, b) == (l, r) && object => return,
             (Ty::Enum(_, l, r), Ty::Enum(_, a, b)) if (a, b) == (l, r) && object => return,
-            (Ty::Int(l, r), _) => (*l, *r),
+            (Ty::Time(l, r), Ty::Time(a, b)) if (a, b) == (l, r) && object => return,
+            // shortcut: a time out of range is printed in femtoseconds, as an integer;
+            // print it with its unit when someone reads that message often.
+            (Ty::Int(l, r) | Ty::Time(l, r), _) => (*l, *r),
             (Ty::Enum(_, l, r), _) => (*l as i64, *r as i64),
             _ => return,
         };
@@ -2301,7 +2308,7 @@ impl<'a> Fx<'_, 'a, '_> {
             };
             match def.kind() {
                 K::ENUM_TYPE_DEF => Ok(Ty::Enum(d, 0, 255)),
-                K::PHYSICAL_TYPE_DEF => Ok(Ty::Time),
+                K::PHYSICAL_TYPE_DEF => Ok(TIME),
                 K::RANGE_TYPE_DEF => {
                     let Some(range) = def.descendants().find(|c| c.kind() == K::RANGE_EXPR) else {
                         // `type index is range table'range`.
@@ -2399,11 +2406,13 @@ impl<'a> Fx<'_, 'a, '_> {
         };
         let mut ty = self.marked(&inner)?;
         // A subtype of an enumeration or of real starts from the left bound of its range.
-        if let (Ty::Enum(..) | Ty::Real(..), Some(_)) = (&ty, child(ind, K::RANGE_CONSTRAINT))
+        if let (Ty::Enum(..) | Ty::Real(..) | Ty::Time(..), Some(_)) =
+            (&ty, child(ind, K::RANGE_CONSTRAINT))
             && let Ok((V::K(left), _, V::K(right))) = self.range(ind)
         {
             ty = match ty {
                 Ty::Enum(d, ..) => Ty::Enum(d, left as u8, right as u8),
+                Ty::Time(..) => Ty::Time(left, right),
                 _ => Ty::Real(left, right),
             };
         }
@@ -3121,7 +3130,11 @@ impl<'a> Fx<'_, 'a, '_> {
                     ) =>
                     {
                         let (name, kind) = (n.text(), decl.kind.describe());
-                        let article = if kind.starts_with(['a', 'e']) { "an" } else { "a" };
+                        let article = if kind.starts_with(['a', 'e']) {
+                            "an"
+                        } else {
+                            "a"
+                        };
                         return self.err(
                             n,
                             &format!("`{name}` is {article} {kind}: it has no value to use here"),
@@ -3516,7 +3529,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     l.text().to_string().replace('_', "").trim().parse::<f64>()
                 });
                 match number {
-                    Ok(x) => Ok((Ty::Time, V::K((x * unit as f64).round() as i64))),
+                    Ok(x) => Ok((TIME, V::K((x * unit as f64).round() as i64))),
                     Err(_) => self.err(n, "malformed time literal"),
                 }
             }
@@ -3559,7 +3572,7 @@ impl<'a> Fx<'_, 'a, '_> {
                             V::K(pos.ok_or("internal: literal not in its type")? as i64),
                         ))
                     }
-                    DeclKind::PhysicalUnit => Ok((Ty::Time, V::K(self.unit(first)?))),
+                    DeclKind::PhysicalUnit => Ok((TIME, V::K(self.unit(first)?))),
                     // A procedure of the same name may come first among the candidates.
                     DeclKind::Function | DeclKind::Alias | DeclKind::Procedure
                         if ids.iter().any(|d| {
@@ -4338,7 +4351,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 };
                 self.ibin(Op::Xor, eq, V::K((op == Op::Ne) as i64))
             } else if lt.arr().zip(rt_.arr()).is_some_and(|(a, b)| {
-                a.elem == b.elem && matches!(a.elem, Ty::Enum(..) | Ty::Int(..) | Ty::Time)
+                a.elem == b.elem && matches!(a.elem, Ty::Enum(..) | Ty::Int(..) | Ty::Time(..))
             }) {
                 // Arrays of enumeration values or integers: by element from the left.
                 let wide = lt.arr().is_some_and(|a| !matches!(a.elem, Ty::Enum(..)));
@@ -4939,7 +4952,11 @@ impl<'a> Fx<'_, 'a, '_> {
                                 let l = self.kindex(&bounds[0], a)?;
                                 let r = self.kindex(&bounds[1], a)?;
                                 let down = has(&choice, K::DOWNTO_KW);
-                                (l, down, (if down { l - r } else { r - l } + 1).max(0) as u32)
+                                (
+                                    l,
+                                    down,
+                                    (if down { l - r } else { r - l } + 1).max(0) as u32,
+                                )
                             }
                             K::RANGE_EXPR => self.krange(&choice)?,
                             _ => (self.kindex(&choice, a)?, a.down, 1),
@@ -5060,7 +5077,7 @@ impl<'a> Fx<'_, 'a, '_> {
             "length" | "left" | "right" | "high" | "low" => {
                 let ty = self.dim_ty(n, args)?;
                 if let (
-                    Ty::Int(..) | Ty::Enum(..) | Ty::Real(..) | Ty::Time,
+                    Ty::Int(..) | Ty::Enum(..) | Ty::Real(..) | Ty::Time(..),
                     Some((left, down, right)),
                 ) = (&ty, self.type_range(&prefix)?)
                 {
@@ -5110,8 +5127,22 @@ impl<'a> Fx<'_, 'a, '_> {
                     (Ty::Enum(d, ..), "right" | "high") => {
                         Ok((ty.clone(), V::K(self.cx.literals(*d)?.len() as i64 - 1)))
                     }
-                    (Ty::Time, "left" | "low") => Ok((ty, V::K(i64::MIN))),
-                    (Ty::Time, "right" | "high") => Ok((ty, V::K(i64::MAX))),
+                    (Ty::Time(left, right), "left" | "low") => Ok((
+                        TIME,
+                        V::K(if attr == "left" {
+                            *left
+                        } else {
+                            *left.min(right)
+                        }),
+                    )),
+                    (Ty::Time(left, right), "right" | "high") => Ok((
+                        TIME,
+                        V::K(if attr == "right" {
+                            *right
+                        } else {
+                            *left.max(right)
+                        }),
+                    )),
                     (Ty::Real(..), "left" | "low") => Ok((ty, V::K(f64::MIN.to_bits() as i64))),
                     (Ty::Real(..), "right" | "high") => Ok((ty, V::K(f64::MAX.to_bits() as i64))),
                     _ => self.unsupported(n, &format!("'{attr} of this type")),
@@ -5164,7 +5195,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 Ok(match attr.as_str() {
                     "last_value" if p.ty.composite() => (p.ty, v),
                     "last_value" => (p.ty.clone(), self.load_at(v, &p.ty)),
-                    "last_event" | "last_active" => (Ty::Time, v),
+                    "last_event" | "last_active" => (TIME, v),
                     _ => (self.bool_ty(), v),
                 })
             }
@@ -5222,7 +5253,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 let kind = match &ty {
                     Ty::Int(..) => -1,
                     Ty::Real(..) => -2,
-                    Ty::Time => -3,
+                    Ty::Time(..) => -3,
                     Ty::Enum(d, ..) => self.cx.enum_table(*d)? as i64,
                     _ => return self.unsupported(n, "'value of this type"),
                 };
@@ -5595,7 +5626,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 } else if ty == REAL && tb == REAL {
                     let (x, y) = if larger { (b, a) } else { (a, b) };
                     self.real(rt::R_LT, x, y)
-                } else if matches!(ty, Ty::Int(..) | Ty::Time | Ty::Enum(..)) {
+                } else if matches!(ty, Ty::Int(..) | Ty::Time(..) | Ty::Enum(..)) {
                     self.ibin(if larger { Op::Gt } else { Op::Lt }, a, b)
                 } else if ty == tb && ty.arr().is_some_and(|x| matches!(x.elem, Ty::Enum(..))) {
                     let size = self.size_v(&ty);
@@ -5623,9 +5654,9 @@ impl<'a> Fx<'_, 'a, '_> {
                     },
                 ))
             }
-            "now" => Ok((Ty::Time, self.call(rt::rt_now as *const () as usize, &[]))),
+            "now" => Ok((TIME, self.call(rt::rt_now as *const () as usize, &[]))),
             // The kernel counts femtoseconds.
-            "resolution_limit" => Ok((Ty::Time, V::K(1))),
+            "resolution_limit" => Ok((TIME, V::K(1))),
             "to_integer" => {
                 argc(self, 1)?;
                 let (ty, v) = self.expr(&args[0], None)?;
@@ -6139,9 +6170,9 @@ impl<'a> Fx<'_, 'a, '_> {
             return true;
         }
         let scalar = want.filter(|w| !w.composite());
-        scalar.is_some_and(|w| {
-            matches!(self.result_ty(call), Some(Ty::Arr(a)) if a.elem == *w && a.elem != WIDE)
-        })
+        scalar.is_some_and(
+            |w| matches!(self.result_ty(call), Some(Ty::Arr(a)) if a.elem == *w && a.elem != WIDE),
+        )
     }
 
     /// Whether the function `d` can be called with `given` arguments.
@@ -6897,7 +6928,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 self.in_range(&to, value, from, v);
                 Ok((to, v))
             }
-            (Ty::Time, Ty::Time) => Ok((to, v)),
+            (Ty::Time(..), Ty::Time(..)) => Ok((to, v)),
             (Ty::Real(..), Ty::Int(..)) => Ok((to, self.real(rt::R_FROM_INT, v, V::K(0)))),
             (Ty::Int(..), Ty::Real(..)) => {
                 let v = self.real(rt::R_TO_INT, v, V::K(0));
@@ -7835,7 +7866,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     let (how_ty, how) = self.expr(how, None)?;
                     let f = match (&ty, &how_ty) {
                         (Ty::Real(..), Ty::Int(..)) => rt::rt_msg_real_digits as *const () as usize,
-                        (Ty::Time, Ty::Time) => rt::rt_msg_time_unit as *const () as usize,
+                        (Ty::Time(..), Ty::Time(..)) => rt::rt_msg_time_unit as *const () as usize,
                         _ => return self.unsupported(n, "`to_string` with these arguments"),
                     };
                     self.call(f, &[v, how]);
@@ -8309,12 +8340,12 @@ impl<'a> Fx<'_, 'a, '_> {
                         ];
                         self.call(rt::rt_line_read_vec as *const () as usize, &args);
                     }
-                    Ty::Int(..) | Ty::Enum(..) | Ty::Real(..) | Ty::Time => {
+                    Ty::Int(..) | Ty::Enum(..) | Ty::Real(..) | Ty::Time(..) => {
                         let (kind, table) = match &p.ty {
                             Ty::Enum(e, ..) if *e == self.cx.character => (0, 0),
                             Ty::Enum(e, ..) => (2, self.cx.enum_table(*e)?),
                             Ty::Real(..) => (3, 0),
-                            Ty::Time => (4, 0),
+                            Ty::Time(..) => (4, 0),
                             _ => (1, 0),
                         };
                         let v = self.call(
@@ -8711,7 +8742,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     _ => return Err("expected a time, as 10ns".into()),
                 };
                 let x: f64 = digits.parse().map_err(|_| "expected a time, as 10ns")?;
-                Ok(Obj::Const((x * unit).round() as i64, Ty::Time))
+                Ok(Obj::Const((x * unit).round() as i64, TIME))
             }
             (_, Ty::Enum(d, ..)) => Ok(Obj::Const(literal(self, *d, bare)?, ty.clone())),
             // A string, or a vector written as its elements: `0101`.
@@ -9284,6 +9315,14 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                     continue;
                 }
+                if let (0, true, Some(f)) = (
+                    i,
+                    has(&el, K::ARROW),
+                    el.children().next().filter(|f| f.kind() == K::CALL_EXPR),
+                ) {
+                    self.partial_generic(&el, &f, entity, efile, name, &mut maps)?;
+                    continue;
+                }
                 let formal = match has(&el, K::ARROW) {
                     true => {
                         let f = el.children().next().filter(|f| f.kind() == K::NAME);
@@ -9717,6 +9756,68 @@ impl<'a> Fx<'_, 'a, '_> {
     // shortcut: the copy costs a delta cycle that a direct connection does not have; connect
     // the pieces as one net when a design depends on the delta at which such a port changes.
     #[allow(clippy::too_many_arguments)]
+    /// `g(2) => v`: one element of an array generic that is given piece by piece.
+    // shortcut: one index of a constrained array; a slice or a record element is refused,
+    // upgrade when a design needs one.
+    fn partial_generic(
+        &mut self,
+        el: &SyntaxNode,
+        formal: &SyntaxNode,
+        entity: &SyntaxNode,
+        efile: FileId,
+        name: &str,
+        maps: &mut [HashMap<String, Obj>; 2],
+    ) -> R<()> {
+        let key = identifier_key(&first_name(formal).text().to_string());
+        let (addr, ty) = match maps[0].get(&*key) {
+            Some(Obj::Mem(addr, ty)) => (*addr, ty.clone()),
+            _ => {
+                let ty = self.formal_ty(entity, efile, &key, &maps[0], name)?;
+                if !ty.constrained() || ty.dynamic() {
+                    return self.unsupported(
+                        el,
+                        "a generic of an unconstrained type associated piece by piece",
+                    );
+                }
+                let addr = self.cx.k.alloc(ty.size().max(1) as usize) as usize;
+                maps[0].insert(key.to_string(), Obj::Mem(addr, ty.clone()));
+                (addr, ty)
+            }
+        };
+        let (Ty::Arr(a), [index]) = (&ty, &elements(formal)[..]) else {
+            return self.unsupported(
+                el,
+                "a generic associated piece by piece other than by one index",
+            );
+        };
+        let Some(actual) = el.children().last() else {
+            return self.err(el, "association without an actual");
+        };
+        let index = &index.children().last().unwrap_or_else(|| index.clone());
+        let k = self.kindex(index, a)?;
+        let pos = if a.down { a.left - k } else { k - a.left };
+        if pos < 0 || pos >= a.len as i64 {
+            return self.err(index, &format!("index {k} is outside the range of `{key}`"));
+        }
+        let to = (addr + pos as usize * a.elem.size() as usize) as *mut u8;
+        // SAFETY: `to` is inside the memory just reserved for the generic (the index was
+        // checked), and a constant in memory holds a whole value of its type.
+        unsafe {
+            match self.constant(Some(&a.elem), &actual)? {
+                Obj::Const(v, _) => std::ptr::copy_nonoverlapping(
+                    v.to_le_bytes().as_ptr(),
+                    to,
+                    a.elem.size() as usize,
+                ),
+                Obj::Mem(from, _) => {
+                    std::ptr::copy_nonoverlapping(from as *const u8, to, a.elem.size() as usize)
+                }
+                _ => return self.unsupported(&actual, "this actual for one element of a generic"),
+            }
+        }
+        Ok(())
+    }
+
     fn partial(
         &mut self,
         el: &SyntaxNode,
@@ -10007,7 +10108,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         };
                         let delay = match after(&el, K::AFTER_KW) {
                             Some(d) => match self.expr(&d, None)? {
-                                (Ty::Time, v) => v,
+                                (Ty::Time(..), v) => v,
                                 _ => return self.err(&d, "expected a time"),
                             },
                             None => V::K(0),
@@ -10304,7 +10405,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 }
                 let timeout = match after(n, K::FOR_KW) {
                     Some(t) => match self.expr(&t, None)? {
-                        (Ty::Time, v) => v,
+                        (Ty::Time(..), v) => v,
                         _ => return self.err(&t, "expected a time"),
                     },
                     None => V::K(-1),
@@ -10568,7 +10669,7 @@ impl<'a> Fx<'_, 'a, '_> {
         {
             let delay = match after(&el, K::AFTER_KW) {
                 Some(d) => match self.expr(&d, None)? {
-                    (Ty::Time, v) => v,
+                    (Ty::Time(..), v) => v,
                     _ => return self.err(&d, "expected a time"),
                 },
                 None => V::K(0),

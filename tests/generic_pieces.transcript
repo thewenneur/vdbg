@@ -1,0 +1,8 @@
+# vsim -c -do do <tests>/generic_pieces.do <tests>
+-- Compiling package gp_pkg
+-- Compiling entity gp_sub
+-- Compiling architecture a
+-- Compiling entity gp
+-- Compiling architecture a
+# Loading gp
+# true

@@ -367,6 +367,8 @@ struct Cx<'a> {
     /// The guard of the innermost guarded block: its condition, the net of the signal
     /// GUARD and the file.
     guard: Option<(SyntaxNode, u32, FileId)>,
+    /// `inout` ports with conversions: the signal the instance sees, to the one it drives.
+    split: HashMap<u32, u32>,
     /// While the maps of a binding are read: the generics and ports of its component.
     /// Those given with `-G`: they also replace the value of a generic map.
     forced: HashSet<String>,
@@ -9012,7 +9014,13 @@ impl<'a> Fx<'_, 'a, '_> {
                     has(&el, K::ARROW),
                     el.children().next().filter(|f| f.kind() == K::CALL_EXPR),
                 ) {
-                    self.partial(&el, &f, entity, efile, &path, name, &mut maps)?;
+                    // `to_bit(q) => s`: a conversion, when the name called is not a port.
+                    let head = identifier_key(&first_name(&f).text().to_string());
+                    if names.contains(&head) {
+                        self.partial(&el, &f, entity, efile, &path, name, &mut maps)?;
+                    } else {
+                        self.converted(&el, &f, entity, efile, &path, name, &mut maps)?;
+                    }
                     continue;
                 }
                 let formal = match has(&el, K::ARROW) {
@@ -9512,6 +9520,99 @@ impl<'a> Fx<'_, 'a, '_> {
             None => self.cx.scope.remove(&d),
         };
         done
+    }
+
+    /// A port whose formal is converted: `to_bit(q) => s`, `f(io) => g(s)`.
+    /// The port is a signal of its own, and an implied process gives its converted value to
+    /// the actual. An `inout` port is two signals: what the instance drives, and what it sees.
+    // shortcut: each conversion costs a delta cycle, as in `partial`.
+    #[allow(clippy::too_many_arguments)]
+    fn converted(
+        &mut self,
+        el: &SyntaxNode,
+        formal: &SyntaxNode,
+        entity: &SyntaxNode,
+        efile: FileId,
+        path: &str,
+        name: &str,
+        maps: &mut [HashMap<String, Obj>; 2],
+    ) -> R<()> {
+        let [inner] = &args(formal)[..] else {
+            return self.unsupported(el, "this formal");
+        };
+        let key = identifier_key(&inner.text().to_string());
+        let Some((d, _)) = self.target(inner) else {
+            return self.unsupported(el, "this formal");
+        };
+        let Some(actual) = el.children().last() else {
+            return self.err(el, "association without an actual");
+        };
+        let ty = self.formal_ty(entity, efile, &key, &maps[0], name)?;
+        if !ty.constrained() {
+            return self.unsupported(el, "a conversion on a port of an unconstrained type");
+        }
+        let decls = entity
+            .descendants()
+            .filter(|c| c.kind() == K::INTERFACE_OBJECT_DECL);
+        let decl = decls.into_iter().find(|c| {
+            child(c, K::IDENT_LIST)
+                .iter()
+                .flat_map(idents)
+                .any(|t| identifier_key(t.text()) == key)
+        });
+        let Some(decl) = decl else {
+            return self.err(el, &format!("entity has no port `{key}`"));
+        };
+        let inout = has(&decl, K::INOUT_KW);
+        if !inout && !has(&decl, K::OUT_KW) && !has(&decl, K::BUFFER_KW) {
+            return self.err(el, "a conversion on the formal needs an output port");
+        }
+        let signal = |cx: &mut Cx, name: String| -> R<Obj> {
+            Ok(Obj::Sig {
+                net: cx.new_net(name, &ty)?,
+                off: 0,
+                ty: ty.clone(),
+            })
+        };
+        let port = signal(self.cx, format!("{path}/{key}"))?;
+        let mut copies = vec![];
+        let driven = if inout {
+            // What the instance sees is the actual; what it drives goes out converted.
+            copies.push((actual.clone(), inner.clone(), port.clone()));
+            signal(self.cx, format!("{path}/{key}:out"))?
+        } else {
+            port.clone()
+        };
+        // `f(io) => g(s)`: the port's value goes to `s`, which `g` reads.
+        let outer = match &args(&actual)[..] {
+            [s] if actual.kind() == K::CALL_EXPR && !self.names_signal(&actual) => s.clone(),
+            _ => actual,
+        };
+        copies.push((formal.clone(), outer, driven.clone()));
+        for (from, to, obj) in copies {
+            let shadowed = self.cx.scope.insert(d, obj);
+            let done = process(self.cx, &format!("{name}/{key}"), |fx, start| {
+                fx.jump_to_new(start);
+                let target = fx.place(&to)?;
+                fx.reads.clear();
+                let value = fx.expr(&from, Some(&target.ty))?;
+                fx.assign(&to, &target, value, V::K(0), 0)?;
+                let reads = std::mem::take(&mut fx.reads);
+                fx.wait(Some(reads), None, V::K(-1))
+            });
+            match shadowed {
+                Some(obj) => self.cx.scope.insert(d, obj),
+                None => self.cx.scope.remove(&d),
+            };
+            done?;
+        }
+        if let (Obj::Sig { net: seen, .. }, Obj::Sig { net, .. }) = (&port, &driven)
+            && seen != net
+        {
+            self.cx.split.insert(*seen, *net);
+        }
+        maps[1].insert(key, port);
+        Ok(())
     }
 
     /// The type of a generic or port of an entity being instantiated, given the generics bound so far.
@@ -10282,6 +10383,8 @@ impl<'a> Fx<'_, 'a, '_> {
         } else if ty.size() != p.ty.size() || ty.composite() != p.ty.composite() {
             return self.err(n, "the value does not fit the target");
         }
+        // An `inout` port with conversions: its drivers are on a signal of their own.
+        let net = self.cx.split.get(&net).copied().unwrap_or(net);
         let k = &mut self.cx.k;
         let drv = *self.drv.entry(net).or_insert_with(|| k.add_driver(net));
         let (_, off, len) = self.span(p, net);
@@ -10572,6 +10675,7 @@ pub fn build(
         next_config: None,
         implied: vec![],
         guard: None,
+        split: HashMap::new(),
         forced: HashSet::new(),
         depths: HashMap::new(),
         vl: vl::State::default(),

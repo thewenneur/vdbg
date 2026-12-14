@@ -542,6 +542,12 @@ fn guarded_signals() {
     transcript("guarded_signals", 0);
 }
 
+/// Conversions on the formal of a port map.
+#[test]
+fn formal_conversions() {
+    transcript("formal_conversions", 0);
+}
+
 /// Arrays of records with open elements.
 #[test]
 fn record_arrays() {

@@ -3009,8 +3009,8 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vfl-config"
-version = "0.21.3"
-source = "git+https://github.com/thewenneur/vhdl-fmt-lint?rev=8346d845a7c68de13461f19d92692f2662e68b15#8346d845a7c68de13461f19d92692f2662e68b15"
+version = "0.22.0"
+source = "git+https://github.com/thewenneur/vhdl-fmt-lint?rev=5541b50e0ee6f43338b05675e38a6833596a128c#5541b50e0ee6f43338b05675e38a6833596a128c"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -3020,8 +3020,8 @@ dependencies = [
 
 [[package]]
 name = "vfl-doc"
-version = "0.21.3"
-source = "git+https://github.com/thewenneur/vhdl-fmt-lint?rev=8346d845a7c68de13461f19d92692f2662e68b15#8346d845a7c68de13461f19d92692f2662e68b15"
+version = "0.22.0"
+source = "git+https://github.com/thewenneur/vhdl-fmt-lint?rev=5541b50e0ee6f43338b05675e38a6833596a128c#5541b50e0ee6f43338b05675e38a6833596a128c"
 dependencies = [
  "globset",
  "rowan",
@@ -3033,8 +3033,8 @@ dependencies = [
 
 [[package]]
 name = "vfl-project"
-version = "0.21.3"
-source = "git+https://github.com/thewenneur/vhdl-fmt-lint?rev=8346d845a7c68de13461f19d92692f2662e68b15#8346d845a7c68de13461f19d92692f2662e68b15"
+version = "0.22.0"
+source = "git+https://github.com/thewenneur/vhdl-fmt-lint?rev=5541b50e0ee6f43338b05675e38a6833596a128c#5541b50e0ee6f43338b05675e38a6833596a128c"
 dependencies = [
  "globset",
  "ignore",
@@ -3052,8 +3052,8 @@ dependencies = [
 
 [[package]]
 name = "vfl-sema"
-version = "0.21.3"
-source = "git+https://github.com/thewenneur/vhdl-fmt-lint?rev=8346d845a7c68de13461f19d92692f2662e68b15#8346d845a7c68de13461f19d92692f2662e68b15"
+version = "0.22.0"
+source = "git+https://github.com/thewenneur/vhdl-fmt-lint?rev=5541b50e0ee6f43338b05675e38a6833596a128c#5541b50e0ee6f43338b05675e38a6833596a128c"
 dependencies = [
  "rayon",
  "rowan",
@@ -3064,16 +3064,16 @@ dependencies = [
 
 [[package]]
 name = "vfl-syntax"
-version = "0.21.3"
-source = "git+https://github.com/thewenneur/vhdl-fmt-lint?rev=8346d845a7c68de13461f19d92692f2662e68b15#8346d845a7c68de13461f19d92692f2662e68b15"
+version = "0.22.0"
+source = "git+https://github.com/thewenneur/vhdl-fmt-lint?rev=5541b50e0ee6f43338b05675e38a6833596a128c#5541b50e0ee6f43338b05675e38a6833596a128c"
 dependencies = [
  "rowan",
 ]
 
 [[package]]
 name = "vfl-vendor"
-version = "0.21.3"
-source = "git+https://github.com/thewenneur/vhdl-fmt-lint?rev=8346d845a7c68de13461f19d92692f2662e68b15#8346d845a7c68de13461f19d92692f2662e68b15"
+version = "0.22.0"
+source = "git+https://github.com/thewenneur/vhdl-fmt-lint?rev=5541b50e0ee6f43338b05675e38a6833596a128c#5541b50e0ee6f43338b05675e38a6833596a128c"
 dependencies = [
  "rustc-hash 2.1.4",
  "vfl-syntax",
@@ -3081,8 +3081,8 @@ dependencies = [
 
 [[package]]
 name = "vfl-verilog-syntax"
-version = "0.21.3"
-source = "git+https://github.com/thewenneur/vhdl-fmt-lint?rev=8346d845a7c68de13461f19d92692f2662e68b15#8346d845a7c68de13461f19d92692f2662e68b15"
+version = "0.22.0"
+source = "git+https://github.com/thewenneur/vhdl-fmt-lint?rev=5541b50e0ee6f43338b05675e38a6833596a128c#5541b50e0ee6f43338b05675e38a6833596a128c"
 dependencies = [
  "rowan",
  "rustc-hash 2.1.4",

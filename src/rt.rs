@@ -2097,6 +2097,44 @@ pub extern "C" fn rt_deref(block: i64, loc: i64) -> i64 {
     block
 }
 
+/// The length of the array of open bounds in `block`. One allocated with a descending
+/// range has its length negated: `flag` is told so.
+pub extern "C" fn rt_open_len(block: i64, flag: i64) -> i64 {
+    // SAFETY: `block` is what `rt_new` gave, 16 bytes of bounds first; `flag` is 8 bytes.
+    unsafe {
+        let len = *((block + 8) as *const i64);
+        *(flag as *mut i64) = (len < 0) as i64;
+        len.abs()
+    }
+}
+
+/// Before a slice or the range of what an access value points to is taken:
+/// stops when the array was allocated with a descending range (see `Fx::deref`).
+pub extern "C" fn rt_counted_up(flag: i64, loc: i64) -> i64 {
+    // SAFETY: `flag` is the 8 bytes that `rt_open_len` wrote.
+    if unsafe { *(flag as *const i64) } != 0 {
+        let k = k();
+        let loc = k.locs[loc as usize].clone();
+        k.fatal(&format!(
+            "a slice or the range of an array allocated with a descending range at {loc}: not supported yet"
+        ));
+    }
+    0
+}
+
+/// The index `v` of what an access value points to, as the index of the same element in the
+/// ascending range the array is kept with: the mirror of `v` when it was allocated with
+/// a descending range. Also turns a bound of that range into the true one.
+pub extern "C" fn rt_mirror(flag: i64, bounds: i64, v: i64) -> i64 {
+    // SAFETY: `flag` is the 8 bytes that `rt_open_len` wrote, `bounds` the left bound and
+    // the length of the array.
+    let (down, low, len) = unsafe {
+        let b = bounds as *const i64;
+        (*(flag as *const i64) != 0, *b, *b.add(1))
+    };
+    if down { 2 * low + len - 1 - v } else { v }
+}
+
 /// `T'value(text)`: an integer (`kind` -1), the bits of a real (-2), a time (-3), or the
 /// position of a literal of the enumeration `kind`.
 pub extern "C" fn rt_value(p: i64, len: i64, kind: i64, loc: i64) -> i64 {
@@ -2249,6 +2287,8 @@ pub extern "C" fn rt_msg_vec(p: i64, len: i64, hex: i64) -> i64 {
     for nibble in padded.chunks(per) {
         let c = match decode(nibble, false) {
             Some(n) => char::from_digit(n as u32, 16).unwrap().to_ascii_uppercase(),
+            // As the package: a digit of nothing but `Z` is `Z`.
+            None if nibble.iter().all(|b| *b == 4) => 'Z',
             None => 'X',
         };
         k().msg.push(c);

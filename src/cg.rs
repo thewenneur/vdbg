@@ -327,10 +327,15 @@ struct Cx<'a> {
     deferred: Vec<(usize, FuncId, cranelift_codegen::Context)>,
     /// The result type that the context of the function call being resolved wants.
     wanted: Option<Ty>,
+    /// The type of every target of the aggregate a call's result is spread over.
+    wanted_elem: Option<Ty>,
     /// Set while `untyped` asks whether a text has a known length: a text function of
     /// the packages is then no value, so that a text given to a procedure that waits is
     /// still built where it is used (a value of a computed size does not outlive a wait).
     texts_only: bool,
+    /// For the bounds of an array reached through an access value (the address of its
+    /// bounds): where the code notes that it was allocated with a descending range.
+    derefs: HashMap<usize, usize>,
     making: Vec<(DeclId, usize)>,
     partial: Vec<Vec<(DeclId, Obj)>>,
     /// Objects in memory whose value is only known when the simulation runs.
@@ -1819,7 +1824,12 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             places.push(p);
         }
-        let (ty, v) = self.expr(value, None)?;
+        if places.iter().all(|p| p.ty == places[0].ty) && value.kind() == K::CALL_EXPR {
+            self.cx.wanted_elem = places.first().map(|p| p.ty.clone());
+        }
+        let done = self.expr(value, None);
+        self.cx.wanted_elem = None;
+        let (ty, v) = done?;
         // The value first: it may be made of the targets (`(a, b) := (b, a)`).
         let size = self.size_v(&ty);
         let copy = self.temp_v(size);
@@ -2165,6 +2175,13 @@ impl<'a> Fx<'_, 'a, '_> {
             constraints.splice(0..0, args(&mark).into_iter().map(Some));
             mark = mark.children().next().unwrap_or(mark.clone());
         }
+        // `x'subtype`: the type of the object, with its bounds.
+        if mark.kind() == K::ATTRIBUTE_NAME
+            && (mark.last_token()).is_some_and(|t| t.text().eq_ignore_ascii_case("subtype"))
+            && let Some(prefix) = mark.children().next()
+        {
+            return self.type_of(&prefix, None);
+        }
         let Some((d, _)) = self.target(&mark) else {
             return self.err(&mark, "unknown type");
         };
@@ -2353,10 +2370,15 @@ impl<'a> Fx<'_, 'a, '_> {
                 };
                 let down = a.down;
                 let (left, right, _) = self.bounds(a);
-                match attr_name(&head).as_str() {
+                let name = attr_name(&head);
+                let name = name.as_str();
+                if !matches!(name, "range" | "reverse_range") {
+                    return self.err(n, "expected a range");
+                }
+                self.counted_up(a);
+                match name {
                     "range" => Ok((left, down, right)),
-                    "reverse_range" => Ok((right, !down, left)),
-                    _ => self.err(n, "expected a range"),
+                    _ => Ok((right, !down, left)),
                 }
             }
             K::ATTRIBUTE_NAME => {
@@ -2371,10 +2393,14 @@ impl<'a> Fx<'_, 'a, '_> {
                 };
                 let down = a.down;
                 let (left, right, _) = self.bounds(a);
-                match attr.as_str() {
+                let name = attr.as_str();
+                if !matches!(name, "range" | "reverse_range") {
+                    return self.err(n, "expected a range");
+                }
+                self.counted_up(a);
+                match name {
                     "range" => Ok((left, down, right)),
-                    "reverse_range" => Ok((right, !down, left)),
-                    _ => self.err(n, "expected a range"),
+                    _ => Ok((right, !down, left)),
                 }
             }
             K::SUBTYPE_INDICATION => {
@@ -2634,14 +2660,17 @@ impl<'a> Fx<'_, 'a, '_> {
                     let ind = child(&node, K::SUBTYPE_INDICATION);
                     return self.in_file(decl.file, |fx| {
                         let mut p = fx.place(&named)?;
-                        // shortcut: an alias of an array sized by the code keeps the bounds of
-                        // what it names; give it its own when a design numbers one differently.
                         if let Some(ind) = ind
                             && let ty @ Ty::Arr(_) = fx.subtype(&ind)?
                             && let (Some(new), Some(old)) = (ty.arr(), p.ty.arr())
-                            && (new.dynamic, old.dynamic, new.len) == (0, 0, old.len)
                         {
-                            p.ty = ty;
+                            if (new.dynamic, old.dynamic) != (0, 0) {
+                                // Bounds that the code computes: as long as what it names.
+                                fx.same_size(n, &ty, &p.ty)?;
+                                p.ty = ty;
+                            } else if new.len == old.len {
+                                p.ty = ty;
+                            }
                         }
                         Ok(p)
                     });
@@ -2714,6 +2743,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     None if self.cx.std_name(d) == Some("output") => Obj::Const(-1, Ty::File),
                     None if decl.kind == DeclKind::Variable => self.package_variable(d, decl)?,
                     None if decl.kind == DeclKind::File => self.package_file(d, decl)?,
+                    None if decl.kind == DeclKind::Signal => self.package_signal(d, decl)?,
                     None if self.cx.texts.contains_key(&d) => {
                         let (ty, v) = self.text_value(n)?;
                         Obj::At(v, ty)
@@ -2833,7 +2863,9 @@ impl<'a> Fx<'_, 'a, '_> {
                         // `x(i+7 downto i)`: the position is computed by the code, the length is static.
                         let sdown = has(arg, K::DOWNTO_KW);
                         let slen = if sdown { diff } else { -diff } + 1;
-                        if sdown != down || slen < 1 || slen > len {
+                        // A slice longer than the array stops the run, if it gets there
+                        // (`rt_index`): such code is often in a loop that never runs.
+                        if sdown != down || slen < 1 {
                             return self.err(n, "slice out of the array's range");
                         }
                         let pos = if down {
@@ -2863,6 +2895,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         if sdown != down {
                             return self.err(n, "slice in the other direction than the array");
                         }
+                        self.counted_up(a);
                         let (left, _, len) = self.bounds(a);
                         let slen = match down {
                             true => self.ibin(Op::Sub, l, r),
@@ -2891,6 +2924,7 @@ impl<'a> Fx<'_, 'a, '_> {
                             None
                         };
                         let (_, i) = self.expr(arg, hint.as_ref())?;
+                        let i = self.mirrored(a, i);
                         let (left, _, len) = self.bounds(a);
                         let pos = if down {
                             self.ibin(Op::Sub, left, i)
@@ -3237,13 +3271,17 @@ impl<'a> Fx<'_, 'a, '_> {
         let block = self.call(rt::rt_new as *const () as usize, &[total]);
         let data = self.ibin(Op::Add, block, header);
         if let (true, Some(a)) = (open, ty.arr()) {
-            // shortcut: an array reached through an access type counts up from its left
-            // bound; keep the direction with the bounds when a design allocates `downto`.
-            if a.down {
-                return self.unsupported(n, "`new` of an array with a descending range");
-            }
-            let (left, _, len) = self.bounds(a);
-            self.store(block, 0, &Ty::Int(0), left);
+            // shortcut: an array reached through an access type counts up. One allocated
+            // `downto` is kept from its low bound with its length negated: used as a whole
+            // (copied, compared, printed, measured) it is right, and reading it by index
+            // stops the simulation (`counted_up`). Make the direction of an array a value
+            // of the simulation when a design indexes such an array.
+            let (left, right, len) = self.bounds(a);
+            let (low, len) = match a.down {
+                true => (right, self.ibin(Op::Sub, V::K(0), len)),
+                false => (left, len),
+            };
+            self.store(block, 0, &Ty::Int(0), low);
             self.store(block, 8, &Ty::Int(0), len);
         }
         match value {
@@ -3266,6 +3304,29 @@ impl<'a> Fx<'_, 'a, '_> {
         Ok((Ty::Acc(*access), block))
     }
 
+    /// The elements of `a` are about to be reached by their index, or its direction read:
+    /// what an access value points to must count up (see `allocator`).
+    fn counted_up(&mut self, a: &Arr) {
+        if let Some(flag) = self.cx.derefs.get(&a.dynamic).copied() {
+            self.call(
+                rt::rt_counted_up as *const () as usize,
+                &[V::K(flag as i64), V::K(self.loc)],
+            );
+        }
+    }
+
+    /// The index `v` of an element of `a`, or one of its bounds, when `a` is what an access
+    /// value points to: see `rt_mirror`.
+    fn mirrored(&mut self, a: &Arr, v: V) -> V {
+        match self.cx.derefs.get(&a.dynamic).copied() {
+            Some(flag) => {
+                let args = [V::K(flag as i64), V::K(a.dynamic as i64), v];
+                self.call(rt::rt_mirror as *const () as usize, &args)
+            }
+            None => v,
+        }
+    }
+
     /// The object that the access value at `p` points to.
     fn deref(&mut self, n: &SyntaxNode, p: Place) -> R<Place> {
         let Ty::Acc(access) = p.ty else {
@@ -3280,12 +3341,16 @@ impl<'a> Fx<'_, 'a, '_> {
         let (addr, ty) = match to.arr().filter(|_| !to.constrained()) {
             Some(a) => {
                 let left = self.load_at(block, &Ty::Int(0));
-                let at = self.ibin(Op::Add, block, V::K(8));
-                let len = self.load_at(at, &Ty::Int(0));
-                (
-                    self.ibin(Op::Add, block, V::K(16)),
-                    self.sized(a, left, false, len),
-                )
+                let flag = self.cx.k.alloc(8) as usize;
+                let len = self.call(
+                    rt::rt_open_len as *const () as usize,
+                    &[block, V::K(flag as i64)],
+                );
+                let ty = self.sized(a, left, false, len);
+                if let Some(bounds) = ty.arr().map(|a| a.dynamic) {
+                    self.cx.derefs.insert(bounds, flag);
+                }
+                (self.ibin(Op::Add, block, V::K(16)), ty)
             }
             None => (block, to),
         };
@@ -3591,13 +3656,20 @@ impl<'a> Fx<'_, 'a, '_> {
         }
         let opk = op.kind();
         let relational = matches!(opk, K::EQ | K::NEQ | K::LT | K::LTE | K::GT | K::GTE);
+        // An operand of `&` is of the type the context wants, not of its length.
+        let part = (want.and_then(|w| w.arr()))
+            .filter(|a| opk == K::AMP && a.dynamic == 0 && ln.kind() == K::AGGREGATE)
+            .map(|a| a.with(a.left, a.down, UNCONSTRAINED));
+        let want = part.as_ref().or(want);
         let hint = if relational { None } else { want };
         // A literal or aggregate takes its type from the other operand.
         let (lt, lv, rt_, rv);
         if needs_ctx(&ln) && !needs_ctx(&rn) {
             (rt_, rv) = self.expr(&rn, hint)?;
-            // In `"00" & bit`, the literal is of the array type the context wants.
-            let lhint = if opk == K::AMP && !rt_.composite() {
+            // In `"00" & bit` and `x"00" + 1`, the literal is of the array type the context
+            // wants.
+            let text = matches!(ln.kind(), K::LITERAL) && ln.text().to_string().ends_with('"');
+            let lhint = if (opk == K::AMP || text) && !rt_.composite() {
                 hint.or(Some(&rt_))
             } else {
                 Some(&rt_)
@@ -4200,6 +4272,19 @@ impl<'a> Fx<'_, 'a, '_> {
             }));
             want = Some(&open);
         }
+        // Elements of any length (`slv_vector`): as long as the first one given.
+        let sized;
+        if let Some(a) = want.and_then(|w| w.arr())
+            && !a.elem.constrained()
+            && let Some(first) = n.children().find_map(|c| c.children().last())
+        {
+            let elem = self.type_of(&first, Some(&a.elem))?;
+            sized = Ty::Arr(Rc::new(Arr {
+                elem,
+                ..Arr::clone(a)
+            }));
+            want = Some(&sized);
+        }
         let Some(a) = want.and_then(|w| w.arr()) else {
             return self.unsupported(
                 n,
@@ -4211,7 +4296,7 @@ impl<'a> Fx<'_, 'a, '_> {
             let lone: Vec<SyntaxNode> = n.children().collect();
             let others = matches!(lone.as_slice(), [one] if child(one, K::CHOICES).is_some_and(|c| whole(&c)));
             let value = lone.first().and_then(|one| one.children().last());
-            let (true, Some(value), 1) = (others, value, esize) else {
+            let (true, Some(value), false) = (others, value, a.elem.dynamic()) else {
                 // shortcut: `(others => x)` only, the usual way to fill such an array.
                 return self.unsupported(
                     n,
@@ -4221,7 +4306,13 @@ impl<'a> Fx<'_, 'a, '_> {
             let (_, v) = self.expr(&value, Some(&a.elem))?;
             let bytes = self.size_v(&ty);
             let out = self.temp_v(bytes);
-            self.call(rt::rt_fill as *const () as usize, &[out, v, bytes]);
+            if esize == 1 {
+                self.call(rt::rt_fill as *const () as usize, &[out, v, bytes]);
+            } else {
+                let one = self.addr_of(&a.elem, v);
+                let args = [out, one, V::K(esize), bytes];
+                self.call(rt::rt_repeat as *const () as usize, &args);
+            }
             return Ok((ty, out));
         }
         let out = self.temp(ty.size());
@@ -4299,7 +4390,10 @@ impl<'a> Fx<'_, 'a, '_> {
                 }
                 match (&ty, attr.as_str()) {
                     (Ty::Arr(a), _) if a.dynamic != 0 => {
-                        let (left, right, len) = self.bounds(a);
+                        let (mut left, mut right, len) = self.bounds(a);
+                        if matches!(attr.as_str(), "left" | "right") {
+                            (left, right) = (self.mirrored(a, left), self.mirrored(a, right));
+                        }
                         let first = (attr == "low") == a.down;
                         let v = match attr.as_str() {
                             "length" => len,
@@ -4417,7 +4511,10 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             "ascending" => {
                 let down = match self.prefix_ty(&prefix)? {
-                    Ty::Arr(a) => a.down,
+                    Ty::Arr(a) => {
+                        self.counted_up(&a);
+                        a.down
+                    }
                     _ => matches!(self.type_range(&prefix)?, Some((_, true, _))),
                 };
                 Ok((self.bool_ty(), V::K(!down as i64)))
@@ -4592,7 +4689,9 @@ impl<'a> Fx<'_, 'a, '_> {
                 if args.is_empty() {
                     return self.err(n, &format!("`{name}` needs an argument"));
                 }
-                let (from, v) = self.expr(&args[0], None)?;
+                // With a size, the value is a number: says which overload of a call is meant.
+                let number = (args.len() == 2).then_some(Ty::Int(0));
+                let (from, v) = self.expr(&args[0], number.as_ref())?;
                 if let (Ty::Int(_), [_, size], Some(d)) = (&from, args, decl.subtype) {
                     // numeric_std_unsigned: a number as a vector of `size` elements.
                     let len = length(self, size)?;
@@ -4841,7 +4940,7 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             "to_unsigned" | "to_signed" => {
                 argc(self, 2)?;
-                let (_, v) = self.expr(&args[0], None)?;
+                let (_, v) = self.expr(&args[0], Some(&Ty::Int(0)))?;
                 let len = length(self, &args[1])?;
                 let Some(Ty::Arr(a)) = decl.subtype.map(|d| self.mark(d)).transpose()? else {
                     return self.err(n, "internal: unknown result type");
@@ -5034,6 +5133,28 @@ impl<'a> Fx<'_, 'a, '_> {
         self.cx.k.lasting.push(made);
         self.cx.set_global(d, obj.clone());
         self.cx.vars.insert(d);
+        Ok(obj)
+    }
+
+    /// A signal of a package: made at first use, under the name of its package.
+    fn package_signal(&mut self, d: DeclId, decl: &Decl) -> R<Obj> {
+        let node = self.decl_node(decl, &[K::SIGNAL_DECL])?;
+        let unit = (self.cx.an.units().get(d.unit as usize)).map(|u| identifier_key(&u.name));
+        let path = format!("/{}", unit.unwrap_or_default());
+        let (file, saved) = (decl.file, self.cx.file);
+        let outer = std::mem::replace(&mut self.cx.path, path);
+        let first = self.cx.k.allocated();
+        let obj = scratch(self.cx, |fx| {
+            fx.cx.file = file;
+            fx.decl(&node)?;
+            Ok((fx.cx.scope.get(&d).cloned(), true))
+        });
+        self.cx.file = saved;
+        self.cx.path = outer;
+        let obj = obj?.ok_or("internal: signal without an object")?;
+        // Not the memory of a call of the subprogram being compiled apart, if any.
+        self.cx.k.lasting.push((first, self.cx.k.allocated()));
+        self.cx.set_global(d, obj.clone());
         Ok(obj)
     }
 
@@ -5386,7 +5507,8 @@ impl<'a> Fx<'_, 'a, '_> {
 
     /// The instance of the generic package `g` that the name `n` means: the one written
     /// before it (`inst.name`), else the one whose code is being compiled, else the only
-    /// one, or the only one that a `use` clause of this file names.
+    /// one, or the only one that a `use` clause of this file, or of the file of its entity,
+    /// names.
     // shortcut: vfl gives a name of an instance the declaration of the generic package,
     // not the instance it came through; ask vfl for that when two instances of one
     // package are used without their names in one file.
@@ -5440,11 +5562,25 @@ impl<'a> Fx<'_, 'a, '_> {
         }
         let mut of: Vec<DeclId> = all.iter().filter(|(_, u)| *u == g).map(|x| x.0).collect();
         if of.len() > 1 {
-            let root = self.cx.roots[self.cx.file as usize].clone();
-            let mut used: Vec<DeclId> = (root.descendants())
-                .filter(|c| c.kind() == K::USE_CLAUSE)
-                .flat_map(|c| named(self, &c))
-                .collect();
+            // The clauses of this file, and of the entity or package that its units are of.
+            let units = self.cx.an.units();
+            let here = units.iter().filter(|u| u.file == self.cx.file);
+            let mut files = vec![self.cx.file];
+            for u in here.filter(|u| u.primary.is_some()) {
+                let first = |p: &&vfl_sema::UnitInfo| {
+                    Some(&p.name) == u.primary.as_ref() && p.library == u.library
+                };
+                files.extend(units.iter().filter(first).map(|p| p.file));
+            }
+            let saved = self.cx.file;
+            let mut used = vec![];
+            for file in files {
+                self.cx.file = file;
+                let root = self.cx.roots[file as usize].clone();
+                let clauses = root.descendants().filter(|c| c.kind() == K::USE_CLAUSE);
+                used.extend(clauses.flat_map(|c| named(self, &c)));
+            }
+            self.cx.file = saved;
             used.sort();
             used.dedup();
             of = used;
@@ -5615,6 +5751,7 @@ impl<'a> Fx<'_, 'a, '_> {
         strict: bool,
     ) -> R<Option<Candidate>> {
         let wanted = self.cx.wanted.take();
+        let wanted_elem = self.cx.wanted_elem.take();
         let mut bodies: Vec<(FileId, SyntaxNode)> = vec![];
         let mut missing = None;
         for d in ids.iter().flat_map(|d| self.aliased(*d)) {
@@ -5764,6 +5901,18 @@ impl<'a> Fx<'_, 'a, '_> {
             for c in &candidates {
                 let ty = self.returned(n, c.0, &c.1);
                 fits.push(ty.is_some_and(|ty| self.compatible(w, &ty)));
+            }
+            if fits.iter().filter(|f| **f).count() == 1 {
+                let mut fits = fits.into_iter();
+                candidates.retain(|_| fits.next().unwrap());
+            }
+        }
+        // `(a, b) := f(x)`: the function that returns an array of what the targets are.
+        if let (true, Some(e)) = (candidates.len() > 1, &wanted_elem) {
+            let mut fits = vec![];
+            for c in &candidates {
+                let ty = self.returned(n, c.0, &c.1);
+                fits.push(matches!(ty, Some(Ty::Arr(a)) if self.compatible(e, &a.elem)));
             }
             if fits.iter().filter(|f| **f).count() == 1 {
                 let mut fits = fits.into_iter();
@@ -7574,6 +7723,7 @@ impl<'a> Fx<'_, 'a, '_> {
             _ => (unit, None),
         };
         let (mut config, mut maps_of) = (None, None);
+        let mut defaults_of = None;
         let ent = match self.target(&unit) {
             _ if has(n, K::CONFIGURATION_KW) => {
                 let name = last_ident(&unit).map(|t| identifier_key(t.text()).to_string());
@@ -7584,6 +7734,7 @@ impl<'a> Fx<'_, 'a, '_> {
             Some((d, decl)) if decl.kind == DeclKind::Entity => Some(d.unit),
             Some((_, decl)) if decl.kind == DeclKind::Component => {
                 let component = identifier_key(&decl.name).to_string();
+                defaults_of = Some((self.decl_node(decl, &[K::COMPONENT_DECL])?, decl.file));
                 match self.binding(n, name, &component)? {
                     Some(Some(b)) => {
                         (arch, config) = (b.arch, b.config);
@@ -7623,7 +7774,44 @@ impl<'a> Fx<'_, 'a, '_> {
         let efile = self.cx.an.units()[ent as usize].file;
         let path = format!("{}/{name}", self.cx.path);
         let maps = match maps_of {
-            None => self.associate(n, &entity, efile, name)?,
+            None => {
+                let mut maps = self.associate(n, &entity, efile, name)?;
+                // A generic that the instance leaves out takes the default of the component,
+                // not that of the entity.
+                if let Some((component, cfile)) = defaults_of {
+                    // A default may be written with the generics before it.
+                    let saved = self.cx.scope.clone();
+                    self.interface(&component, cfile, &maps)?;
+                    let done = self.in_file(cfile, |fx| {
+                        let generics = child(&component, K::GENERIC_CLAUSE);
+                        for decl in generics.iter().flat_map(|g| g.descendants()) {
+                            let (Some(init), Some(ind)) = (
+                                after(&decl, K::COLON_EQ),
+                                child(&decl, K::SUBTYPE_INDICATION),
+                            ) else {
+                                continue;
+                            };
+                            if decl.kind() != K::INTERFACE_OBJECT_DECL {
+                                continue;
+                            }
+                            for id in child(&decl, K::IDENT_LIST).iter().flat_map(idents) {
+                                let key = identifier_key(id.text()).to_string();
+                                if let std::collections::hash_map::Entry::Vacant(e) =
+                                    maps[0].entry(key)
+                                {
+                                    let ty = fx.subtype(&ind)?;
+                                    let obj = fx.constant(Some(&ty), &init)?;
+                                    e.insert(obj);
+                                }
+                            }
+                        }
+                        Ok(())
+                    });
+                    self.cx.scope = saved;
+                    done?;
+                }
+                maps
+            }
             Some((file, ind, component, cfile)) => {
                 // The instance gives the generics and ports of the component; the binding
                 // gives those of the entity, written with the names of the component.
@@ -9166,7 +9354,9 @@ pub fn build(
         compiling: vec![],
         deferred: vec![],
         wanted: None,
+        wanted_elem: None,
         texts_only: false,
+        derefs: HashMap::new(),
         making: vec![],
         partial: vec![],
         texts: HashMap::new(),

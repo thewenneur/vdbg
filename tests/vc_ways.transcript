@@ -1,0 +1,110 @@
+# vsim -c -do do <tests>/vc_ways.do <tests>
+-- Compiling package sigpkg
+-- Compiling package body sigpkg
+-- Compiling entity ps1
+-- Compiling architecture a
+-- Compiling entity st_in
+-- Compiling architecture a
+-- Compiling entity st1
+-- Compiling architecture a
+-- Compiling entity nd1
+-- Compiling architecture a
+-- Compiling entity nd2
+-- Compiling architecture a
+-- Compiling package pairs
+-- Compiling package body pairs
+-- Compiling entity sp1
+-- Compiling architecture a
+-- Compiling entity al1
+-- Compiling architecture a
+-- Compiling entity sv1
+-- Compiling architecture a
+-- Compiling entity li1
+-- Compiling architecture a
+-- Compiling entity sl1
+-- Compiling architecture a
+-- Compiling entity cd_in
+-- Compiling architecture a
+-- Compiling entity cd1
+-- Compiling architecture a
+# Loading ps1
+# ** Note: start '0'3
+#    Time: 0 ns  Iteration: 0  Process: /ps1/line__15 File: <tests>/vc_ways.vhd(16)
+# ** Note: flag '0' count 3
+#    Time: 0 ns  Iteration: 0  Process: /ps1/line__22 File: <tests>/vc_ways.vhd(23)
+# ** Note: flag 'X' count 4
+#    Time: 1 ns  Iteration: 1  Process: /ps1/line__22 File: <tests>/vc_ways.vhd(23)
+# ** Note: flag '0' count 4
+#    Time: 2 ns  Iteration: 1  Process: /ps1/line__22 File: <tests>/vc_ways.vhd(23)
+# ** Note: flag 'H' count 4
+#    Time: 3 ns  Iteration: 0  Process: /ps1/line__22 File: <tests>/vc_ways.vhd(23)
+# H
+# Loading st1
+# ** Note: 11 4 8
+#    Time: 0 ns  Iteration: 0  Process: /st1/u1/line__31 File: <tests>/vc_ways.vhd(35)
+# ** Note: 2 4 3
+#    Time: 0 ns  Iteration: 0  Process: /st1/u2/line__31 File: <tests>/vc_ways.vhd(35)
+# ** Note: 11 4 8
+#    Time: 1 ns  Iteration: 1  Process: /st1/u1/line__31 File: <tests>/vc_ways.vhd(35)
+# ** Note: 2 4 3
+#    Time: 1 ns  Iteration: 1  Process: /st1/u2/line__31 File: <tests>/vc_ways.vhd(35)
+# ** Note: 11 4 8
+#    Time: 2 ns  Iteration: 1  Process: /st1/u1/line__31 File: <tests>/vc_ways.vhd(35)
+# ** Note: 2 4 3
+#    Time: 2 ns  Iteration: 1  Process: /st1/u2/line__31 File: <tests>/vc_ways.vhd(35)
+# ** Note: A5 101
+#    Time: 3 ns  Iteration: 0  Process: /st1/line__46 File: <tests>/vc_ways.vhd(49)
+# Loading nd1
+# ** Note: A5 A5 8 truetrue 1100 07
+#    Time: 0 ns  Iteration: 0  Process: /nd1/line__59 File: <tests>/vc_ways.vhd(68)
+# ** Note: 3C
+#    Time: 0 ns  Iteration: 0  Process: /nd1/line__59 File: <tests>/vc_ways.vhd(72)
+# ** Note: 0101'1'0
+#    Time: 0 ns  Iteration: 0  Process: /nd1/line__59 File: <tests>/vc_ways.vhd(75)
+# ** Note: '1''1''0'30
+#    Time: 0 ns  Iteration: 0  Process: /nd1/line__59 File: <tests>/vc_ways.vhd(76)
+# ** Note: 1101
+#    Time: 0 ns  Iteration: 0  Process: /nd1/line__59 File: <tests>/vc_ways.vhd(79)
+# Loading nd2
+# ** Note: 2430
+#    Time: 1 ns  Iteration: 0  Process: /nd2/line__96 File: <tests>/vc_ways.vhd(96)
+# Loading sp1
+# ** Note: 11 12 10
+#    Time: 0 ns  Iteration: 0  Process: /sp1/line__110 File: <tests>/vc_ways.vhd(115)
+# Loading al1
+# ** Note: 10100001 '1''1'1
+#    Time: 1 ns  Iteration: 0  Process: /al1/line__132 File: <tests>/vc_ways.vhd(138)
+# ** Note: 010000 '0''0'1
+#    Time: 1 ns  Iteration: 0  Process: /al1/line__132 File: <tests>/vc_ways.vhd(139)
+# ** Note: 0011 '0''1'1
+#    Time: 1 ns  Iteration: 0  Process: /al1/line__132 File: <tests>/vc_ways.vhd(141)
+# Loading sv1
+# ** Note: 0 A001 16
+#    Time: 0 ns  Iteration: 0  Process: /sv1/line__153 File: <tests>/vc_ways.vhd(150)
+# ** Note: 1 A003 16
+#    Time: 0 ns  Iteration: 0  Process: /sv1/line__153 File: <tests>/vc_ways.vhd(150)
+# ** Note: 2 A005 16
+#    Time: 0 ns  Iteration: 0  Process: /sv1/line__153 File: <tests>/vc_ways.vhd(150)
+# ** Note: 0 1 4
+#    Time: 0 ns  Iteration: 0  Process: /sv1/line__153 File: <tests>/vc_ways.vhd(150)
+# ** Note: 1 F 4
+#    Time: 0 ns  Iteration: 0  Process: /sv1/line__153 File: <tests>/vc_ways.vhd(150)
+# Loading li1
+# ** Note: 00000001
+#    Time: 0 ns  Iteration: 0  Process: /li1/line__165 File: <tests>/vc_ways.vhd(162)
+# ** Note: 00000002
+#    Time: 0 ns  Iteration: 0  Process: /li1/line__165 File: <tests>/vc_ways.vhd(162)
+# ** Note: ZZ01
+#    Time: 0 ns  Iteration: 0  Process: /li1/line__165 File: <tests>/vc_ways.vhd(162)
+# ** Note: 0006
+#    Time: 0 ns  Iteration: 0  Process: /li1/line__165 File: <tests>/vc_ways.vhd(162)
+# Loading sl1
+# ** Note: 000 101010100
+#    Time: 0 ns  Iteration: 0  Process: /sl1/line__186 File: <tests>/vc_ways.vhd(186)
+# Loading cd1
+# ** Note: 4 true 8
+#    Time: 0 ns  Iteration: 0  Process: /cd1/u1/line__191 File: <tests>/vc_ways.vhd(191)
+# ** Note: 8 true 16
+#    Time: 0 ns  Iteration: 0  Process: /cd1/u2/line__191 File: <tests>/vc_ways.vhd(191)
+# ** Note: 2 false 1
+#    Time: 0 ns  Iteration: 0  Process: /cd1/u3/line__191 File: <tests>/vc_ways.vhd(191)

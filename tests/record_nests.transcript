@@ -1,0 +1,20 @@
+# vsim -c -do do <tests>/record_nests.do <tests>
+-- Compiling package nrp
+-- Compiling entity nr_in
+-- Compiling architecture a
+-- Compiling entity nr1
+-- Compiling architecture a
+-- Compiling package rap
+-- Compiling package body rap
+-- Compiling entity ra1
+-- Compiling architecture a
+# Loading nr1
+# ** Note: BEEF 3 8
+#    Time: 1 ns  Iteration: 1  Process: /nr1/u/line__13 File: <tests>/record_nests.vhd(15)
+# ** Note: 5A15
+#    Time: 5 ns  Iteration: 0  Process: /nr1/line__28 File: <tests>/record_nests.vhd(31)
+# Loading ra1
+# ** Note: ZZZZZZZZZZZZZZZZ ZZZZ 'Z'ZZZZZZZZ
+#    Time: 1 ns  Iteration: 0  Process: /ra1/line__57 File: <tests>/record_nests.vhd(61)
+# ** Note: 1111111111111111 1111 '1'11111111
+#    Time: 1 ns  Iteration: 0  Process: /ra1/line__57 File: <tests>/record_nests.vhd(63)

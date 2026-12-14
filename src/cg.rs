@@ -2187,37 +2187,47 @@ impl<'a> Fx<'_, 'a, '_> {
         };
         let mut ty = self.mark_at(&mark, d)?;
         if let Ty::Rec(r) = &ty {
-            // `rec(a(7 downto 0), b(0 to 3))`: a constraint for each named element.
-            let (mut fields, mut off) = (r.fields.clone(), 0);
-            for c in constraints.iter().flatten() {
-                let name = c.children().next().map(|n| n.text().to_string());
-                let key = name
-                    .as_deref()
-                    .map(|n| identifier_key(n.trim()).to_string());
-                let Some(f) = fields.iter_mut().find(|f| Some(&f.0) == key.as_ref()) else {
-                    return self.err(c, "constraint on what is not an element of the record");
-                };
-                let ranges: Vec<_> = args(c).into_iter().map(Some).collect();
-                let [first, rest @ ..] = ranges.as_slice() else {
-                    return self.err(c, "missing constraint");
-                };
-                f.2 = self.constrain(&f.2.clone(), first.as_ref(), rest)?;
-            }
-            for f in &mut fields {
-                f.1 = off;
-                if f.2.constrained() {
-                    off += f.2.size();
-                }
-            }
-            return Ok(Ty::Rec(Rc::new(Rec {
-                base: r.base,
-                fields,
-            })));
+            let given: Vec<SyntaxNode> = constraints.into_iter().flatten().collect();
+            return self.constrain_record(&r.clone(), &given);
         }
         if let [first, rest @ ..] = constraints.as_slice() {
             ty = self.constrain(&ty, first.as_ref(), rest)?;
         }
         Ok(ty)
+    }
+
+    /// `rec(a(7 downto 0), b(0 to 3), c(d(1 to 2)))`: a constraint for each named element,
+    /// those of an element that is a record written the same way.
+    fn constrain_record(&mut self, r: &Rec, constraints: &[SyntaxNode]) -> R<Ty> {
+        let (mut fields, mut off) = (r.fields.clone(), 0);
+        for c in constraints {
+            let name = c.children().next().map(|n| n.text().to_string());
+            let key = name
+                .as_deref()
+                .map(|n| identifier_key(n.trim()).to_string());
+            let Some(f) = fields.iter_mut().find(|f| Some(&f.0) == key.as_ref()) else {
+                return self.err(c, "constraint on what is not an element of the record");
+            };
+            if let Ty::Rec(inner) = &f.2 {
+                f.2 = self.constrain_record(&inner.clone(), &args(c))?;
+                continue;
+            }
+            let ranges: Vec<_> = args(c).into_iter().map(Some).collect();
+            let [first, rest @ ..] = ranges.as_slice() else {
+                return self.err(c, "missing constraint");
+            };
+            f.2 = self.constrain(&f.2.clone(), first.as_ref(), rest)?;
+        }
+        for f in &mut fields {
+            f.1 = off;
+            if f.2.constrained() {
+                off += f.2.size();
+            }
+        }
+        Ok(Ty::Rec(Rc::new(Rec {
+            base: r.base,
+            fields,
+        })))
     }
 
     /// An array type with a range for its index, and others for the indexes of its elements.
@@ -4173,6 +4183,42 @@ impl<'a> Fx<'_, 'a, '_> {
     }
 
     fn aggregate(&mut self, n: &SyntaxNode, want: Option<&Ty>) -> R<(Ty, V)> {
+        // A record with elements of any length: each is as long as the value given for it.
+        let sized;
+        let mut want = want;
+        if let Some(Ty::Rec(r)) = want.filter(|w| !w.constrained()) {
+            let mut fields = r.fields.clone();
+            let assocs = (n.children()).filter(|c| c.kind() == K::ELEMENT_ASSOCIATION);
+            for (pos, assoc) in assocs.enumerate() {
+                let Some(value) = assoc.children().last() else {
+                    continue;
+                };
+                let named = |c: SyntaxNode| {
+                    let key = identifier_key(&c.text().to_string());
+                    r.fields.iter().position(|f| f.0 == *key)
+                };
+                let at: Vec<usize> = match child(&assoc, K::CHOICES) {
+                    None => vec![pos],
+                    Some(c) if has(&c, K::OTHERS_KW) => vec![],
+                    Some(c) => c.children().filter_map(named).collect(),
+                };
+                for i in at {
+                    if let Some(f) = fields.get_mut(i).filter(|f| !f.2.constrained()) {
+                        f.2 = self.type_of(&value, Some(&f.2.clone()))?;
+                    }
+                }
+            }
+            let mut off = 0;
+            for f in fields.iter_mut().filter(|f| f.2.constrained()) {
+                f.1 = off;
+                off += f.2.size();
+            }
+            sized = Ty::Rec(Rc::new(Rec {
+                base: r.base,
+                fields,
+            }));
+            want = Some(&sized);
+        }
         if let Some(Ty::Rec(r)) = want {
             let out = self.temp(want.unwrap().size());
             let mut done = vec![false; r.fields.len()];
@@ -4225,7 +4271,6 @@ impl<'a> Fx<'_, 'a, '_> {
         }
         // `string'(1 => c)` or `t'(a, b)`: the bounds come from the aggregate itself.
         let open;
-        let mut want = want;
         if let Some(a) = want
             .and_then(|w| w.arr())
             .filter(|a| a.len == UNCONSTRAINED)
@@ -5573,12 +5618,22 @@ impl<'a> Fx<'_, 'a, '_> {
                 files.extend(units.iter().filter(first).map(|p| p.file));
             }
             let saved = self.cx.file;
-            let mut used = vec![];
-            for file in files {
+            let (mut used, mut at) = (vec![], 0);
+            while let Some(&file) = files.get(at) {
+                at += 1;
                 self.cx.file = file;
                 let root = self.cx.roots[file as usize].clone();
                 let clauses = root.descendants().filter(|c| c.kind() == K::USE_CLAUSE);
                 used.extend(clauses.flat_map(|c| named(self, &c)));
+                // `context lib.c;`: the clauses of that context too.
+                for c in (root.descendants()).filter(|c| c.kind() == K::CONTEXT_REFERENCE) {
+                    let tokens = c.descendants_with_tokens().filter_map(|e| e.into_token());
+                    let names = tokens.filter(|t| t.kind() == K::IDENT);
+                    for d in names.flat_map(|t| self.targets(&t)).collect::<Vec<_>>() {
+                        let file = self.cx.an.decl(d).map(|d| d.file);
+                        files.extend(file.filter(|f| !files.contains(f)));
+                    }
+                }
             }
             self.cx.file = saved;
             used.sort();

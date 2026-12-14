@@ -472,6 +472,11 @@ fn vc_ways() {
     transcript("vc_ways", 0);
 }
 
+#[test]
+fn record_nests() {
+    transcript("record_nests", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

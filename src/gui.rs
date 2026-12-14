@@ -283,6 +283,18 @@ const TABS: [(Tab, &str); 9] = [
     (Tab::Architecture, "Architecture"),
 ];
 
+/// The height of a row of traces for the next frame. With `fill`, the `units` rows that
+/// were drawn `tall` high in `drawn` points share the `room` there is, between the height
+/// that was set and six times it: taller than that, a lone signal is harder to read.
+fn filling(fill: bool, set: f32, tall: f32, units: f32, drawn: f32, room: f32) -> f32 {
+    if !fill || units <= 0.0 {
+        return set;
+    }
+    // What is not rows of traces: the dividers and the space between rows.
+    let other = drawn - units * tall;
+    ((room - other) / units).floor().clamp(set, 6.0 * set)
+}
+
 /// The time a cursor set at `at` takes: the nearest of the changes around it when that one
 /// is within `reach`.
 fn snapped(at: u64, edges: [Option<u64>; 2], reach: u64) -> u64 {
@@ -622,6 +634,10 @@ struct App {
     /// Names in the wave view without their path.
     // shortcut: not kept for the next start; save it beside the theme when asked for.
     short: bool,
+    /// Rows of traces grow to fill the height of the view when there are few of them.
+    fill: bool,
+    /// The height of a row of traces in this frame.
+    tall: f32,
     layout: Layout,
     /// The colour of the signals that were given one, as `tint` reads it.
     tints: HashMap<usize, String>,
@@ -2790,6 +2806,8 @@ impl App {
                     ui.label("Signal");
                     ui.toggle_value(&mut self.short, "short names")
                         .on_hover_text("Signal names without their path");
+                    ui.toggle_value(&mut self.fill, "fill")
+                        .on_hover_text("Few signals: their rows grow to fill the height");
                 },
             );
             let layout = egui::Layout::left_to_right(egui::Align::Center);
@@ -2832,7 +2850,9 @@ impl App {
             }
         });
         ui.separator();
-        egui::ScrollArea::vertical()
+        // How many rows of traces are drawn, a curve for the three it takes.
+        let mut units = 0.0;
+        let seen = egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
                 let mut hidden = false;
@@ -2928,8 +2948,8 @@ impl App {
                         let name = egui::Label::new(text)
                             .truncate()
                             .sense(egui::Sense::click_and_drag());
-                        let name = cell(ui, (self.layout.names, self.layout.row), name)
-                            .on_hover_text(path);
+                        let name =
+                            cell(ui, (self.layout.names, self.tall), name).on_hover_text(path);
                         if name.clicked() {
                             let (more, range) =
                                 ui.input(|i| (i.modifiers.command, i.modifiers.shift));
@@ -3039,11 +3059,12 @@ impl App {
                         let radix = self.radix.get(&v).or(self.all.as_ref()).cloned();
                         let value = self.value(v, radix.as_deref());
                         let side = if self.layout.right { -1.0 } else { 1.0 };
-                        let size = (side * self.layout.values, self.layout.row);
+                        let size = (side * self.layout.values, self.tall);
                         cell(ui, size, egui::Label::new(value).truncate());
                         // A curve needs room to be read.
                         let tall = if self.analog.contains(&v) { 3.0 } else { 1.0 };
-                        let size = egui::vec2(ui.available_width(), self.layout.row * tall);
+                        units += tall;
+                        let size = egui::vec2(ui.available_width(), self.tall * tall);
                         let (trace, painter) =
                             ui.allocate_painter(size, egui::Sense::click_and_drag());
                         if ui.is_rect_visible(trace.rect) {
@@ -3076,18 +3097,15 @@ impl App {
                                 false => sig.left + bit as i64,
                             };
                             let name = format!("      ({index})");
-                            cell(
-                                ui,
-                                (self.layout.names, self.layout.row),
-                                egui::Label::new(name),
-                            );
+                            cell(ui, (self.layout.names, self.tall), egui::Label::new(name));
                             let value = values.chars().nth(bit).map(String::from);
                             cell(
                                 ui,
-                                (self.layout.values, self.layout.row),
+                                (self.layout.values, self.tall),
                                 egui::Label::new(value.unwrap_or_default()),
                             );
-                            let size = egui::vec2(ui.available_width(), self.layout.row);
+                            units += 1.0;
+                            let size = egui::vec2(ui.available_width(), self.tall);
                             let (trace, painter) =
                                 ui.allocate_painter(size, egui::Sense::click_and_drag());
                             if ui.is_rect_visible(trace.rect) {
@@ -3121,6 +3139,8 @@ impl App {
                     ui.label("No signal yet: double click one in Objects, or `add wave <signal>`.");
                 }
             });
+        let (drawn, room) = (seen.content_size.y, seen.inner_rect.height());
+        self.tall = filling(self.fill, self.layout.row, self.tall, units, drawn, room);
         if let Some(row) = remove {
             self.remove(Some(row));
         }
@@ -3457,6 +3477,7 @@ impl eframe::App for App {
             egui::ThemePreference::System => "system",
         };
         let short = if self.short { "short\n" } else { "" };
+        let short = format!("{short}{}", if self.fill { "" } else { "fixed rows\n" });
         let out: String = (self.detached.iter())
             .map(|tab| format!("out {tab:?}\n"))
             .collect();
@@ -3670,6 +3691,12 @@ pub fn run(
             viewed: (1.0, egui::Vec2::ZERO, egui::Vec2::ZERO),
             flow: false,
             short,
+            fill: !saved
+                .as_deref()
+                .unwrap_or_default()
+                .lines()
+                .any(|l| l.trim() == "fixed rows"),
+            tall: 20.0,
             layout: Layout {
                 names: 220.0,
                 values: 110.0,
@@ -3741,6 +3768,12 @@ mod tests {
         assert_eq!(snapped(96, [Some(50), Some(100)], 5), 100);
         assert_eq!(snapped(96, [Some(50), Some(100)], 3), 96);
         assert_eq!(snapped(96, [None, None], 5), 96);
+        // Four rows of 20 and 30 of dividers in 300: the rows share the 270 that is left.
+        assert_eq!(filling(true, 20.0, 20.0, 4.0, 110.0, 300.0), 67.0);
+        // Not below the height that was set, nor above six times it, nor when turned off.
+        assert_eq!(filling(true, 20.0, 20.0, 40.0, 830.0, 300.0), 20.0);
+        assert_eq!(filling(true, 20.0, 20.0, 1.0, 20.0, 300.0), 120.0);
+        assert_eq!(filling(false, 20.0, 67.0, 4.0, 298.0, 300.0), 20.0);
     }
 
     #[test]

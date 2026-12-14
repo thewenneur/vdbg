@@ -4,7 +4,7 @@
 
 use num_bigint::BigInt;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -210,6 +210,17 @@ struct Force {
     live: bool,
 }
 
+/// A port that is a source of its actual: the bytes `off..` of `net` that it is, its
+/// default value, and the processes of its instance (`procs.0..procs.1`). The drivers of
+/// these processes start from the default value of the port, not from the value the
+/// actual was declared with; a port that none of them drives holds its default value.
+pub struct PortInit {
+    pub net: u32,
+    pub off: usize,
+    pub default: Vec<u8>,
+    pub procs: (u32, u32),
+}
+
 #[derive(Default)]
 pub struct Kernel {
     pub now: u64,
@@ -224,6 +235,8 @@ pub struct Kernel {
     pub waits: Vec<Wait>,
     /// Functions that compute initial values, run once before the processes.
     pub inits: Vec<usize>,
+    /// The ports of mode out, inout or buffer, where each one meets its actual.
+    pub port_inits: Vec<PortInit>,
     /// While the design is compiled: the process whose code is being made, or `NONE`.
     pub compiling: Option<u32>,
     /// Implicit signals that follow an expression (GUARD): the function that computes
@@ -900,6 +913,7 @@ impl Kernel {
             // SAFETY: `f` is a finalized function of this signature.
             unsafe { std::mem::transmute::<usize, extern "C" fn() -> i64>(f)() };
         }
+        let (declared, firsts) = self.port_values();
         // Before any event, the last value is the first one, and S'delayed has it too.
         for t in 0..self.tracks.len() {
             let track = &self.tracks[t];
@@ -934,6 +948,14 @@ impl Kernel {
             d.base = lo;
             // SAFETY: as in `net_bytes`.
             d.val = unsafe { std::slice::from_raw_parts(n.cur.add(lo), hi - lo) }.to_vec();
+            // A driver starts from the value its signal was declared with, or from the
+            // default value of the port that its process assigns.
+            if let Some(was) = declared.get(&d.net) {
+                d.val.copy_from_slice(&was[lo..hi]);
+            }
+            for (&(_, b), &v) in firsts.range((i as u32, 0)..(i as u32 + 1, 0)) {
+                d.val[b - lo] = v;
+            }
             d.next = d.val.clone();
             n.cover.extend(d.spans.iter().map(|s| (s.0, s.1, i as u32)));
         }
@@ -954,6 +976,94 @@ impl Kernel {
             cur.copy_from_slice(&new);
             prev.copy_from_slice(&new);
         }
+    }
+
+    /// The first values that ports give: see [`PortInit`]. Gives the nets concerned their
+    /// first value, and returns the value each was declared with and, for the drivers that
+    /// start from another one, that value by driver and byte.
+    #[allow(clippy::type_complexity)]
+    fn port_values(&mut self) -> (HashMap<u32, Vec<u8>>, BTreeMap<(u32, usize), u8>) {
+        let ports = std::mem::take(&mut self.port_inits);
+        let (mut declared, mut firsts) = (HashMap::new(), BTreeMap::new());
+        let mut of_net: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (i, p) in ports.iter().enumerate() {
+            of_net.entry(p.net).or_default().push(i);
+        }
+        // The bytes that a port nobody drives holds, and their value.
+        let mut held: BTreeMap<(u32, usize), u8> = BTreeMap::new();
+        for (i, p) in ports.iter().enumerate() {
+            let inside = |proc: u32| p.procs.0 <= proc && proc < p.procs.1;
+            for (b, &v) in (p.off..).zip(&p.default) {
+                let mut driven = false;
+                for &d in &self.nets[p.net as usize].drivers {
+                    let owners = &self.drivers[d as usize].owners;
+                    if owners.iter().any(|o| inside(o.0) && o.1 <= b && b < o.2) {
+                        // A port further in, bound later, gives its own value instead.
+                        firsts.insert((d, b), v);
+                        driven = true;
+                    }
+                }
+                // Not a source of its own when a port further in is on this byte.
+                let further = |q: &PortInit| {
+                    p.procs.0 <= q.procs.0
+                        && q.procs.1 <= p.procs.1
+                        && q.off <= b
+                        && b < q.off + q.default.len()
+                };
+                let later = of_net[&p.net].iter().filter(|j| **j > i);
+                if !driven && !later.into_iter().any(|j| further(&ports[*j])) {
+                    held.insert((p.net, b), v);
+                }
+            }
+        }
+        // A byte that is resolved takes such a port as one more driver, which never
+        // changes; another byte just starts from the value, when nothing drives it.
+        let mut fixed: HashMap<u32, u32> = HashMap::new();
+        for (&(net, b), &v) in &held {
+            let n = &self.nets[net as usize];
+            let resolved = n.resolved || n.logic.get(b) == Some(&true) || !n.user.is_empty();
+            let spans = (n.drivers.iter()).flat_map(|d| &self.drivers[*d as usize].spans);
+            let driven = spans.into_iter().any(|s| s.0 <= b && b < s.1);
+            declared
+                .entry(net)
+                .or_insert_with(|| self.net_bytes(net as usize).0.to_vec());
+            if resolved {
+                let d = *fixed.entry(net).or_insert_with(|| self.add_driver(net));
+                self.drivers[d as usize].spans.push((b, b + 1));
+                firsts.insert((d, b), v);
+            } else if !driven {
+                self.net_bytes(net as usize).0[b] = v;
+            }
+        }
+        // The first value of each net that a driver does not start from its own value.
+        let mut nets: Vec<u32> = firsts
+            .keys()
+            .map(|k| self.drivers[k.0 as usize].net)
+            .collect();
+        nets.sort_unstable();
+        nets.dedup();
+        for net in nets {
+            let was = declared
+                .entry(net)
+                .or_insert_with(|| self.net_bytes(net as usize).0.to_vec());
+            let n = &self.nets[net as usize];
+            let (mut new, mut owner) = (self.net_bytes(net as usize).0.to_vec(), vec![NONE; n.len]);
+            for &d in &n.drivers {
+                for b in (self.drivers[d as usize].spans.iter()).flat_map(|s| s.0..s.1) {
+                    let v = firsts.get(&(d, b)).copied().unwrap_or(was[b]);
+                    if owner[b] == NONE {
+                        new[b] = v;
+                    } else if n.resolved || n.logic.get(b) == Some(&true) {
+                        new[b] = RESOLVE[new[b] as usize * 9 + v as usize];
+                    } else if d < owner[b] {
+                        new[b] = v;
+                    }
+                    owner[b] = owner[b].min(d);
+                }
+            }
+            self.net_bytes(net as usize).0.copy_from_slice(&new);
+        }
+        (declared, firsts)
     }
 
     /// Runs until `until` (exclusive), a `finish`, or until nothing is scheduled. True when

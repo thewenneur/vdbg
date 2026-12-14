@@ -1690,9 +1690,12 @@ impl Kernel {
         for r in (net.user.iter()).filter(|r| r.off >= lo && r.off + r.size <= hi) {
             let mut vals = vec![];
             let mut count = 0i64;
-            for &(from, to, d) in &net.cover {
-                let drv = &self.drivers[d as usize];
-                if from <= r.off && r.off + r.size <= to && !drv.quiet {
+            // A driver counts when it drives a part of the value: a process may assign a
+            // composite resolved as one value element by element.
+            for drv in net.drivers.iter().map(|d| &self.drivers[*d as usize]) {
+                let (end, held) = (r.off + r.size, drv.base + drv.val.len());
+                let drives = drv.spans.iter().any(|s| s.0 < end && r.off < s.1);
+                if drives && drv.base <= r.off && end <= held && !drv.quiet {
                     vals.extend_from_slice(&drv.val[r.off - drv.base..][..r.size]);
                     count += 1;
                 }
@@ -1721,7 +1724,13 @@ impl Kernel {
         {
             let (cur, prev) = self.net_bytes(i);
             let net = &self.nets[i];
-            let (lo, hi) = net.touched;
+            let (mut lo, mut hi) = net.touched;
+            // A value resolved as a whole is computed again when a part of it changes.
+            for r in &net.user {
+                if r.off < hi && lo < r.off + r.size {
+                    (lo, hi) = (lo.min(r.off), hi.max(r.off + r.size));
+                }
+            }
             new.clear();
             new.extend_from_slice(&cur[lo..hi]);
             match net.drivers.as_slice() {

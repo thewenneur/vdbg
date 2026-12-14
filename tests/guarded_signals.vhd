@@ -124,3 +124,40 @@ begin
     wait;
   end process;
 end;
+
+-- A composite resolved as one value, driven element by element.
+entity gs3 is end;
+architecture a of gs3 is
+  type arrbit is array (1 to 3) of bit;
+  type comp_vect is array (positive range <>) of arrbit;
+  function f(bb : comp_vect) return arrbit is
+    variable r : arrbit := "000";
+  begin
+    for i in bb'range loop
+      for j in 1 to 3 loop
+        r(j) := r(j) or bb(i)(j);
+      end loop;
+    end loop;
+    return r;
+  end;
+  signal x : f arrbit;
+  signal p : bit := '1';
+  signal q, r : bit := '0';
+begin
+  process (p, q, r)
+  begin
+    x(1) <= p; x(2) <= q; x(3) <= r;
+  end process;
+  x <= "001" after 2 ns;
+  process
+  begin
+    report bit'image(x(1)) & bit'image(x(2)) & bit'image(x(3));
+    wait for 1 ns;
+    p <= '0'; q <= '1';
+    wait for 1 ns;
+    report bit'image(x(1)) & bit'image(x(2)) & bit'image(x(3));
+    wait for 2 ns;
+    report bit'image(x(1)) & bit'image(x(2)) & bit'image(x(3));
+    wait;
+  end process;
+end;

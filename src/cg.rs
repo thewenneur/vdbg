@@ -1417,35 +1417,6 @@ impl<'a> Fx<'_, 'a, '_> {
         found.iter().flat_map(given).collect()
     }
 
-    /// shortcut: vfl resolves no method called inside the body of a protected type (fixed
-    /// by its pull request 161): the methods of the object's type that have the name.
-    /// Remove when vdbg pins a vfl that has the fix.
-    fn or_methods(&self, head: &SyntaxNode, ids: Vec<DeclId>) -> Vec<DeclId> {
-        if !ids.is_empty() || head.kind() != K::SELECTED_NAME {
-            return ids;
-        }
-        let object = head
-            .children()
-            .next()
-            .and_then(|prefix| self.target(&prefix));
-        let ty = object.and_then(|(_, decl)| self.cx.an.base_type(decl.subtype?));
-        let members = ty.and_then(|t| self.cx.an.decl(t)?.members.clone());
-        let name = last_ident(head).map(|t| identifier_key(t.text()));
-        let (Some(members), Some(name)) = (members, name) else {
-            return ids;
-        };
-        let subprogram = |d: &&DeclId| {
-            (self.cx.an.decl(**d))
-                .is_some_and(|x| matches!(x.kind, DeclKind::Function | DeclKind::Procedure))
-        };
-        members
-            .get(&name)
-            .iter()
-            .filter(subprogram)
-            .copied()
-            .collect()
-    }
-
     /// The name of the function that `head` calls, as the built-in functions are known by
     /// theirs: a generic of a package that stands for one of them has its name.
     fn fn_name(&self, head: &SyntaxNode) -> String {
@@ -3074,7 +3045,6 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             K::NAME | K::SELECTED_NAME => {
                 let ids = last_ident(n).map(|t| self.targets(&t)).unwrap_or_default();
-                let ids = self.or_methods(n, ids);
                 let Some(&first) = ids.first() else {
                     let p = self.place(n)?;
                     return Ok(self.load(&p));
@@ -3146,7 +3116,6 @@ impl<'a> Fx<'_, 'a, '_> {
                     .filter(|_| named)
                     .map(|t| self.targets(&t))
                     .unwrap_or_default();
-                let ids = self.or_methods(&head, ids);
                 let ids: Vec<DeclId> = ids.iter().flat_map(|d| self.aliased(*d)).collect();
                 if ids.iter().any(|d| {
                     self.cx
@@ -8657,10 +8626,9 @@ impl<'a> Fx<'_, 'a, '_> {
                 } else {
                     callee.clone()
                 };
-                let ids = last_ident(&head)
+                let mut ids = last_ident(&head)
                     .map(|t| self.targets(&t))
                     .unwrap_or_default();
-                let mut ids = self.or_methods(&head, ids);
                 // A function of the same profile (`AffirmIf` of OSVVM) is not what a
                 // statement calls.
                 ids.retain(|d| {

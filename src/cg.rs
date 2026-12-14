@@ -376,6 +376,10 @@ struct Cx<'a> {
     boolean: DeclId,
     bit: DeclId,
     string: DeclId,
+    /// The formals of calls being expanded that are given part by part: the association
+    /// that stands for the formal, and the variable of the call site.
+    parts: HashMap<vfl_syntax::TextRange, usize>,
+    bit_vector: DeclId,
     character: DeclId,
 }
 
@@ -555,6 +559,13 @@ fn elements(call: &SyntaxNode) -> Vec<SyntaxNode> {
     child(call, K::ASSOCIATION_LIST)
         .map(|l| l.children().collect())
         .unwrap_or_default()
+}
+
+/// Whether an association of a call gives a part of a formal: `p(1) => a`.
+fn part_of_formal(e: &SyntaxNode) -> bool {
+    has(e, K::ARROW)
+        && e.parent().is_some_and(|p| p.kind() == K::ASSOCIATION_LIST)
+        && e.children().next().is_some_and(|f| f.kind() != K::NAME)
 }
 
 /// A subprogram specification, to match a declaration with its body.
@@ -1833,7 +1844,8 @@ impl<'a> Fx<'_, 'a, '_> {
             };
             let count = fx.load_at(V::K(buf as i64), &Ty::Int(0));
             let values = fx.load_at(V::K(buf as i64 + 8), &Ty::Int(0));
-            let ty = fx.sized(&a, V::K(0), false, count);
+            // From the left bound of the index subtype, as for any open array.
+            let ty = fx.sized(&a, V::K(a.left), false, count);
             fx.passed = Some(Obj::At(values, ty));
             let Some((ty, v)) = fx.expand(n, c)? else {
                 return fx.err(n, "a resolution function returns a value");
@@ -1850,9 +1862,16 @@ impl<'a> Fx<'_, 'a, '_> {
 
     /// `(a, b) := v`: the variables of the aggregate take the value's elements in order,
     /// a vector taking as many elements as it has.
-    /// shortcut: positional targets of a known size, variables only; add choices, signals
-    /// and run-time sizes when a design needs them.
-    fn spread(&mut self, n: &SyntaxNode, target: &SyntaxNode, value: &SyntaxNode) -> R<()> {
+    /// With `signal` (delay and flags of `assign`), the targets are signals.
+    /// shortcut: positional targets of a known size; add choices and run-time sizes when
+    /// a design needs them.
+    fn spread(
+        &mut self,
+        n: &SyntaxNode,
+        target: &SyntaxNode,
+        value: &SyntaxNode,
+        signal: Option<(V, i64)>,
+    ) -> R<()> {
         let mut places = vec![];
         for assoc in (target.children()).filter(|c| c.kind() == K::ELEMENT_ASSOCIATION) {
             let named = child(&assoc, K::CHOICES).is_some();
@@ -1860,8 +1879,13 @@ impl<'a> Fx<'_, 'a, '_> {
                 return self.unsupported(n, "an aggregate target with choices");
             };
             let p = self.place(&el)?;
-            if p.sig.is_some() || p.konst.is_some() {
-                return self.err(n, &format!("`{}` is not a variable", el.text()));
+            if p.sig.is_some() != signal.is_some() || p.konst.is_some() {
+                let what = if signal.is_some() {
+                    "signal"
+                } else {
+                    "variable"
+                };
+                return self.err(n, &format!("`{}` is not a {what}", el.text()));
             }
             if p.ty.dynamic() || !p.ty.constrained() {
                 return self.unsupported(n, "an aggregate target of a size the code computes");
@@ -1895,7 +1919,10 @@ impl<'a> Fx<'_, 'a, '_> {
             } else {
                 self.load_at(at, &p.ty)
             };
-            self.store(p.addr, 0, &p.ty, v);
+            match signal {
+                Some((delay, flags)) => self.assign(n, &p, (p.ty.clone(), v), delay, flags)?,
+                None => self.store(p.addr, 0, &p.ty, v),
+            }
             off += p.ty.size() as i64;
         }
         Ok(())
@@ -2119,7 +2146,11 @@ impl<'a> Fx<'_, 'a, '_> {
                 K::PHYSICAL_TYPE_DEF => Ok(Ty::Time),
                 K::RANGE_TYPE_DEF => {
                     let Some(range) = def.descendants().find(|c| c.kind() == K::RANGE_EXPR) else {
-                        return fx.unsupported(&def, "this range type");
+                        // `type index is range table'range`.
+                        return match def.children().next().map(|r| fx.range(&r)) {
+                            Some(Ok((V::K(left), ..))) => Ok(Ty::Int(left)),
+                            _ => fx.unsupported(&def, "this range type"),
+                        };
                     };
                     let Some(left) = range.children().next() else {
                         return fx.err(&def, "empty range");
@@ -2142,10 +2173,9 @@ impl<'a> Fx<'_, 'a, '_> {
                         .filter(|c| c.kind() == K::SUBTYPE_INDICATION)
                         .last();
                     let elem = fx.subtype(&elem.ok_or("internal: array without element type")?)?;
-                    let indexes: Vec<_> = def
-                        .children()
-                        .take_while(|c| c.kind() != K::SUBTYPE_INDICATION)
-                        .collect();
+                    // An index may be a subtype indication too: `positive range 1 to 8`.
+                    let mut indexes: Vec<_> = def.children().collect();
+                    indexes.pop();
                     // Several dimensions are an array of arrays: the last index is the innermost.
                     let mut ty = elem;
                     for index in indexes.iter().rev() {
@@ -2207,13 +2237,14 @@ impl<'a> Fx<'_, 'a, '_> {
             return self.err(ind, "missing type mark");
         };
         let mut ty = self.marked(&inner)?;
-        if let (Ty::Int(_), Some(rc)) = (&ty, child(ind, K::RANGE_CONSTRAINT))
-            && let Some(left) = rc
-                .descendants()
-                .find(|c| c.kind() == K::RANGE_EXPR)
-                .and_then(|r| r.children().next())
-        {
-            ty = Ty::Int(self.kint(&left)?);
+        if let (Ty::Int(_), Some(rc)) = (&ty, child(ind, K::RANGE_CONSTRAINT)) {
+            let range = rc.descendants().find(|c| c.kind() == K::RANGE_EXPR);
+            if let Some(left) = range.as_ref().and_then(|r| r.children().next()) {
+                ty = Ty::Int(self.kint(&left)?);
+            } else if let Some(named) = rc.children().next() {
+                // `integer range table'range`.
+                ty = Ty::Int(self.krange(&named)?.0);
+            }
         }
         Ok(ty)
     }
@@ -2346,7 +2377,14 @@ impl<'a> Fx<'_, 'a, '_> {
         }
         let node = self.decl_node(decl, &[K::SUBTYPE_DECL, K::TYPE_DECL])?;
         self.in_file(decl.file, |fx| {
-            if let Some(range) = node.descendants().find(|c| c.kind() == K::RANGE_EXPR) {
+            if node.descendants().any(|c| c.kind() == K::RANGE_EXPR) {
+                // Through the indication, which types the bounds of an enumeration.
+                let whole = child(&node, K::SUBTYPE_INDICATION);
+                let range = whole.or(node.descendants().find(|c| c.kind() == K::RANGE_EXPR));
+                return fx.range(&range.unwrap()).map(Some);
+            }
+            // `type index is range table'range`.
+            if let Some(range) = child(&node, K::RANGE_TYPE_DEF).and_then(|d| d.children().next()) {
                 return fx.range(&range).map(Some);
             }
             // A subtype without a range of its own has the one of its type.
@@ -2472,18 +2510,35 @@ impl<'a> Fx<'_, 'a, '_> {
                 }
             }
             K::SUBTYPE_INDICATION => {
-                // `natural range 0 to 7` or a type mark.
+                // `natural range 0 to 7`, `integer range v'range`, or a type mark.
+                let ranged = |c: &SyntaxNode| {
+                    c.kind() == K::ATTRIBUTE_NAME && attr_name(c).ends_with("range")
+                };
                 let inner = n
                     .descendants()
                     .find(|c| c.kind() == K::RANGE_EXPR)
+                    .or(n.descendants().find(ranged))
                     .or(n.children().next());
                 let Some(inner) = inner else {
                     return self.err(n, "empty range");
                 };
+                // `bit range '0' to '1'`: the bounds are of the type that is named.
+                let mark = n.children().next().filter(|m| *m != inner);
+                let bounds: Vec<_> = inner.children().collect();
+                if let (K::RANGE_EXPR, Some(mark), [l, r]) = (inner.kind(), mark, &bounds[..])
+                    && let Ok(ty @ Ty::Enum(_)) = self.prefix_ty(&mark)
+                {
+                    let (l, r) = (self.expr(l, Some(&ty))?.1, self.expr(r, Some(&ty))?.1);
+                    return Ok((l, has(&inner, K::DOWNTO_KW), r));
+                }
                 self.range(&inner)
             }
             K::NAME | K::SELECTED_NAME => match self.prefix_ty(n)? {
-                Ty::Enum(d) => Ok((V::K(0), false, V::K(self.cx.literals(d)?.len() as i64 - 1))),
+                Ty::Enum(d) => match self.type_range(n)? {
+                    // `subtype low is character range 'a' to 'd'`.
+                    Some(range) => Ok(range),
+                    None => Ok((V::K(0), false, V::K(self.cx.literals(d)?.len() as i64 - 1))),
+                },
                 Ty::Int(_) => match self.type_range(n)? {
                     Some(range) => Ok(range),
                     None => self.unsupported(n, "a range given by this name"),
@@ -2892,12 +2947,20 @@ impl<'a> Fx<'_, 'a, '_> {
                         kind == Some(DeclKind::Function)
                     });
                 // `x'attr(1)` for an attribute of the design: its value, indexed below.
-                let user = match head.children().next() {
+                let mut user = match head.children().next() {
                     Some(prefix) if head.kind() == K::ATTRIBUTE_NAME => {
                         self.user_attribute(&prefix, &attr_name(&head))?
                     }
                     _ => None,
                 };
+                if function && self.indexes_result(&ids, n) {
+                    // `f(1)`: the function called without arguments, then indexed.
+                    let (ty, addr) = self.call_function(&head, &ids, None, None)?;
+                    if !ty.composite() {
+                        return self.err(n, "no function accepts these arguments");
+                    }
+                    user = Some((ty, addr));
+                }
                 if user.is_none() && (function || head.kind() == K::ATTRIBUTE_NAME) {
                     let (ty, addr) = self.expr(n, None)?;
                     if !ty.composite() {
@@ -3563,14 +3626,37 @@ impl<'a> Fx<'_, 'a, '_> {
                     .and_then(|(m, e)| m.checked_mul(10i64.checked_pow(e)?)))
             }
             K::BASED_LITERAL => {
-                let mut it = text.split('#');
+                // `16#f.f#e1`: base, digits, and an exponent that is a power of the base.
+                // A colon may stand for the sharp sign.
+                let mut it = text.split(['#', ':']);
                 let base = it
                     .next()
                     .and_then(|b| b.parse::<u32>().ok())
                     .filter(|b| (2..=16).contains(b));
-                int(base
-                    .zip(it.next())
-                    .and_then(|(b, digits)| i64::from_str_radix(digits, b).ok()))
+                let digits = it.next().unwrap_or("");
+                let exp = it.next().map(|e| e.trim_start_matches('e'));
+                let exp = exp
+                    .filter(|e| !e.is_empty())
+                    .map_or(Some(0), |e| e.parse::<i32>().ok());
+                let (Some(base), Some(exp)) = (base, exp) else {
+                    return self.err(n, "malformed number");
+                };
+                let Some((whole, part)) = digits.split_once('.') else {
+                    let value = i64::from_str_radix(digits, base).ok();
+                    let scale = u32::try_from(exp)
+                        .ok()
+                        .and_then(|e| (base as i64).checked_pow(e));
+                    return int(value.zip(scale).and_then(|(v, s)| v.checked_mul(s)));
+                };
+                let mut value = 0.0;
+                for (i, c) in whole.chars().chain(part.chars()).enumerate() {
+                    let Some(digit) = c.to_digit(base) else {
+                        return self.err(n, "malformed number");
+                    };
+                    let place = whole.len() as i32 - 1 - i as i32 + exp;
+                    value += digit as f64 * (base as f64).powi(place);
+                }
+                Ok((Ty::Real, V::K(value.to_bits() as i64)))
             }
             K::CHAR_LITERAL => {
                 // Without a type from the context: a character.
@@ -3590,9 +3676,13 @@ impl<'a> Fx<'_, 'a, '_> {
             K::STRING_LITERAL | K::BIT_STRING_LITERAL => {
                 let chars: Vec<char> = if t.kind() == K::STRING_LITERAL {
                     let s = t.text();
-                    s[1..s.len() - 1].replace("\"\"", "\"").chars().collect()
+                    // Between `"` or (an old replacement character) `%`.
+                    let quote = &s[..1];
+                    (s[1..s.len() - 1].replace(&quote.repeat(2), quote))
+                        .chars()
+                        .collect()
                 } else {
-                    match bit_string(&text) {
+                    match bit_string(&text.replace('%', "\"")) {
                         Some(bits) => bits,
                         None => return self.err(n, "malformed bit string literal"),
                     }
@@ -3617,10 +3707,22 @@ impl<'a> Fx<'_, 'a, '_> {
                     }),
                     _ => None,
                 };
+                // Without a context, `b"1100" and b"1010"` are of `bit_vector`.
+                let bits = Arr {
+                    base: self.cx.bit_vector,
+                    elem: Ty::Enum(self.cx.bit),
+                    left: 0,
+                    ..string.clone()
+                };
+                let alone = if t.kind() == K::STRING_LITERAL {
+                    &string
+                } else {
+                    &bits
+                };
                 let a = want
                     .and_then(|w| w.arr())
                     .or(lone.as_ref())
-                    .unwrap_or(&string);
+                    .unwrap_or(alone);
                 let Ty::Enum(e) = a.elem else {
                     return self.err(
                         n,
@@ -4705,7 +4807,9 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             "length" | "left" | "right" | "high" | "low" => {
                 let ty = self.dim_ty(n, args)?;
-                if let (Ty::Int(_), Some((left, down, right))) = (&ty, self.type_range(&prefix)?) {
+                if let (Ty::Int(_) | Ty::Real | Ty::Time, Some((left, down, right))) =
+                    (&ty, self.type_range(&prefix)?)
+                {
                     let v = match attr.as_str() {
                         "left" => left,
                         "right" => right,
@@ -4749,8 +4853,6 @@ impl<'a> Fx<'_, 'a, '_> {
                     (Ty::Enum(d), "right" | "high") => {
                         Ok((ty.clone(), V::K(self.cx.literals(*d)?.len() as i64 - 1)))
                     }
-                    // shortcut: a subtype of real answers with the bounds of real, as a
-                    // type keeps no range of reals; keep one when a design reads them.
                     (Ty::Time, "left" | "low") => Ok((ty, V::K(i64::MIN))),
                     (Ty::Time, "right" | "high") => Ok((ty, V::K(i64::MAX))),
                     (Ty::Real, "left" | "low") => Ok((ty, V::K(f64::MIN.to_bits() as i64))),
@@ -5431,6 +5533,10 @@ impl<'a> Fx<'_, 'a, '_> {
         want: Option<&Ty>,
     ) -> R<(Ty, V)> {
         let head = call.and_then(|c| c.children().next()).unwrap_or(n.clone());
+        if let Some(call) = call.filter(|c| self.indexes_result(ids, c)) {
+            let p = self.place(call)?;
+            return Ok(self.load(&p));
+        }
         self.on_object(&head, |fx| fx.call_function(n, ids, call, want))
     }
 
@@ -5761,6 +5867,15 @@ impl<'a> Fx<'_, 'a, '_> {
         // An enumeration literal of the same name (`Send`) is not what a call means.
         let named = named.map(|found| found.into_iter().filter(subprogram).collect::<Vec<_>>());
         named.filter(|found| !found.is_empty()).unwrap_or(vec![d])
+    }
+
+    /// Whether `f(1)` is an element of what `f` returns when called without arguments:
+    /// no function of that name takes this many, and one takes none.
+    fn indexes_result(&self, ids: &[DeclId], call: &SyntaxNode) -> bool {
+        let given = args(call).len();
+        given > 0
+            && !ids.iter().any(|d| self.takes(*d, given))
+            && ids.iter().any(|d| self.takes(*d, 0))
     }
 
     /// Whether the function `d` can be called with `given` arguments.
@@ -6327,10 +6442,33 @@ impl<'a> Fx<'_, 'a, '_> {
             for (i, e) in elements.iter().enumerate() {
                 let pos = match !operands && has(e, K::ARROW) {
                     true => {
-                        let name = identifier_key(&e.children().next()?.text().to_string());
-                        formals
-                            .iter()
-                            .position(|f| identifier_key(f.0.text()) == name)?
+                        let formal = e.children().next()?;
+                        // `p(1) => a, p.low => b`: the association itself stands for the
+                        // parts of `p`, see `parts_in`.
+                        let whole = formal.kind() == K::NAME;
+                        let name = match whole {
+                            true => formal.text().to_string(),
+                            false => formal.first_token()?.text().to_string(),
+                        };
+                        let named = |name: &str| {
+                            let name = identifier_key(name);
+                            formals
+                                .iter()
+                                .position(|f| identifier_key(f.0.text()) == name)
+                        };
+                        // `to_real(p) => a`: a conversion of the formal `p`.
+                        let converted = || match &args(&formal)[..] {
+                            [of] if formal.kind() == K::CALL_EXPR && of.kind() == K::NAME => {
+                                named(&of.text().to_string())
+                            }
+                            _ => None,
+                        };
+                        let pos = named(&name).or_else(converted)?;
+                        if !whole {
+                            actuals.get_mut(pos)?.get_or_insert(e.clone());
+                            continue;
+                        }
+                        pos
                     }
                     false => i,
                 };
@@ -6479,7 +6617,169 @@ impl<'a> Fx<'_, 'a, '_> {
 
     /// Expands a call of a user subprogram in place: binds the parameters,
     /// then compiles the body here. A function's result is returned.
-    fn expand(
+    fn expand(&mut self, n: &SyntaxNode, c: Candidate) -> R<Option<(Ty, V)>> {
+        let parts = self.parts_in(&c)?;
+        let done = self.expand_whole(n, c);
+        for (at, ..) in &parts {
+            self.cx.parts.remove(at);
+        }
+        let done = done?;
+        for (_, addr, off, ty, actual, conversion) in parts.into_iter().filter(|p| p.3.is_some()) {
+            // `p => f(a)`, on the way back: `a` is the variable.
+            let head = actual.children().next().and_then(|h| last_ident(&h));
+            let converts = head.map(|t| self.targets(&t)).is_some_and(|ids| {
+                let kind = |d: &DeclId| self.cx.an.decl(*d).map(|x| x.kind);
+                let callable = [DeclKind::Function, DeclKind::Type, DeclKind::Subtype];
+                !ids.is_empty()
+                    && ids
+                        .iter()
+                        .all(|d| kind(d).is_some_and(|k| callable.contains(&k)))
+            });
+            let actual = match &args(&actual)[..] {
+                [inner] if actual.kind() == K::CALL_EXPR && converts => inner.clone(),
+                _ => actual,
+            };
+            let (ty, p) = (ty.unwrap(), self.place(&actual)?);
+            if p.sig.is_some() || p.konst.is_some() {
+                return self.err(&actual, "this part of a parameter needs a variable");
+            }
+            if let Some(formal) = conversion {
+                // `f(p) => a`: `a` takes `f` of what the procedure left in `p`.
+                // shortcut: a function; add conversions to a type when a design has them.
+                let head = formal.children().next().and_then(|h| last_ident(&h));
+                let ids = head.map(|t| self.targets(&t)).unwrap_or_default();
+                self.passed = Some(Obj::Mem(addr, ty));
+                let found = self.overload(&formal, &ids, std::slice::from_ref(&formal));
+                let value = match found {
+                    Ok(Some(c)) => self.expand(&formal, c),
+                    _ => self.unsupported(&formal, "this conversion of a formal"),
+                };
+                self.passed = None;
+                let Some((t, v)) = value? else {
+                    return self.err(&formal, "a conversion returns a value");
+                };
+                self.same_size(&actual, &p.ty, &t)?;
+                self.store(p.addr, 0, &p.ty, v);
+                continue;
+            }
+            // A composite value is its address.
+            let from = V::K((addr + off as usize) as i64);
+            let v = match ty.composite() {
+                true => from,
+                false => self.load_at(from, &ty),
+            };
+            self.store(p.addr, 0, &ty, v);
+        }
+        Ok(done)
+    }
+
+    /// `p(1) => a, p(2) => b`: a formal whose parts are given one by one is a variable of
+    /// this call site, filled here from the actuals. Returns, for each part, the
+    /// association that stands for the formal, the variable, and where and what to give
+    /// back to the actual after the call (a type for `out` and `inout` only).
+    /// shortcut: variables and constants of a size known when compiled; not signals.
+    #[allow(clippy::type_complexity)]
+    fn parts_in(
+        &mut self,
+        c: &Candidate,
+    ) -> R<
+        Vec<(
+            vfl_syntax::TextRange,
+            usize,
+            u32,
+            Option<Ty>,
+            SyntaxNode,
+            Option<SyntaxNode>,
+        )>,
+    > {
+        let mut parts = vec![];
+        for (((id, decl), first), fty) in c.2.iter().zip(&c.3).zip(&c.4) {
+            let Some(first) = first.as_ref().filter(|a| part_of_formal(a)) else {
+                continue;
+            };
+            let at = first.text_range();
+            if self.cx.parts.contains_key(&at) {
+                continue;
+            }
+            if has(decl, K::SIGNAL_KW) || !fty.constrained() || fty.dynamic() {
+                return self.unsupported(first, "this formal given part by part");
+            }
+            let addr = self.cx.k.alloc(fty.size().max(1) as usize) as usize;
+            self.cx.parts.insert(at, addr);
+            let key = identifier_key(id.text()).to_string();
+            let list = first
+                .parent()
+                .ok_or("internal: association without a list")?;
+            for e in list.children().filter(part_of_formal) {
+                let (Some(formal), Some(actual)) = (e.children().next(), e.children().last())
+                else {
+                    continue;
+                };
+                let named = |n: &SyntaxNode| {
+                    (n.first_token()).is_some_and(|t| *identifier_key(t.text()) == *key)
+                };
+                // A part of the formal, or a conversion of the whole of it.
+                let of = args(&formal).into_iter().next().filter(|_| !named(&formal));
+                if !named(of.as_ref().unwrap_or(&formal)) {
+                    continue;
+                }
+                let (off, ty) = match of {
+                    Some(_) => (0, fty.clone()),
+                    None => self.part(fty, &formal)?,
+                };
+                if !has(decl, K::OUT_KW) {
+                    let (t, v) = self.expr(&actual, Some(&ty))?;
+                    self.same_size(&actual, &ty, &t)?;
+                    self.store(V::K(addr as i64), off as i64, &ty, v);
+                }
+                let back = (has(decl, K::OUT_KW) || has(decl, K::INOUT_KW)).then_some(ty);
+                let conversion = of.map(|_| formal);
+                parts.push((at, addr, off, back, actual, conversion));
+            }
+        }
+        Ok(parts)
+    }
+
+    /// Where the part `formal` (`p.low`, `p(1, 2)`, `p(1)(2)`) of a value of type `ty`
+    /// lies in it, and its type.
+    fn part(&mut self, ty: &Ty, formal: &SyntaxNode) -> R<(u32, Ty)> {
+        let Some(prefix) = formal
+            .children()
+            .next()
+            .filter(|_| formal.kind() != K::NAME)
+        else {
+            return Ok((0, ty.clone()));
+        };
+        let (mut off, mut ty) = self.part(ty, &prefix)?;
+        match (formal.kind(), &ty) {
+            (K::SELECTED_NAME, Ty::Rec(r)) => {
+                let key = last_ident(formal).map(|t| identifier_key(t.text()).to_string());
+                let field = r.fields.iter().find(|f| Some(f.0.to_string()) == key);
+                let Some(field) = field else {
+                    return self.err(formal, "no such element");
+                };
+                Ok((off + field.1, field.2.clone()))
+            }
+            (K::CALL_EXPR, Ty::Arr(_)) => {
+                for index in args(formal) {
+                    let Some(a) = ty.arr().cloned() else {
+                        return self.err(formal, "too many indexes");
+                    };
+                    let i = self.kint(&index)?;
+                    let pos = if a.down { a.left - i } else { i - a.left };
+                    if pos < 0 || pos >= a.len as i64 {
+                        return self.err(&index, "index out of range");
+                    }
+                    off += pos as u32 * a.elem.size();
+                    ty = a.elem.clone();
+                }
+                Ok((off, ty))
+            }
+            _ => self.unsupported(formal, "this formal"),
+        }
+    }
+
+    fn expand_whole(
         &mut self,
         n: &SyntaxNode,
         (file, body, formals, actuals, types): Candidate,
@@ -6492,7 +6792,7 @@ impl<'a> Fx<'_, 'a, '_> {
             && self.cx.cur_inst.get(&g) != Some(&inst)
         {
             let outer = self.cx.cur_inst.insert(g, inst);
-            let done = self.expand(n, (file, body, formals, actuals, types));
+            let done = self.expand_whole(n, (file, body, formals, actuals, types));
             match outer {
                 Some(o) => self.cx.cur_inst.insert(g, o),
                 None => self.cx.cur_inst.remove(&g),
@@ -6524,6 +6824,10 @@ impl<'a> Fx<'_, 'a, '_> {
                 None => {
                     let init = after(decl, K::COLON_EQ).ok_or("internal: no default")?;
                     self.in_file(file, |fx| fx.constant_inline(Some(fty), &init))?
+                }
+                // Given part by part: the variable that `parts_in` filled.
+                Some(a) if self.cx.parts.contains_key(&a.text_range()) => {
+                    Obj::Mem(self.cx.parts[&a.text_range()], fty.clone())
                 }
                 // A protected object is passed as itself.
                 Some(a) if matches!(fty, Ty::Prot(_)) => match self.protected(&a)? {
@@ -9201,14 +9505,33 @@ impl<'a> Fx<'_, 'a, '_> {
                 let Some(target) = parts(n).next() else {
                     return self.err(n, "assignment without a target");
                 };
-                if target.kind() == K::AGGREGATE {
-                    return self.unsupported(n, "an aggregate as assignment target");
-                }
-                let p = self.place(&target)?;
                 let transport = n
                     .descendants()
                     .any(|d| d.kind() == K::DELAY_MECHANISM && has(&d, K::TRANSPORT_KW))
                     as i64;
+                if target.kind() == K::AGGREGATE {
+                    // `(a, b) <= v after 1 ns;`: each signal takes its elements.
+                    let Some(w) = child(n, K::WAVEFORM) else {
+                        return self.unsupported(n, "a condition on an aggregate target");
+                    };
+                    let elements = w.children().filter(|c| c.kind() == K::WAVEFORM_ELEMENT);
+                    for (i, el) in elements.enumerate() {
+                        let Some(value) = el.children().next() else {
+                            continue;
+                        };
+                        let delay = match after(&el, K::AFTER_KW) {
+                            Some(d) => match self.expr(&d, None)? {
+                                (Ty::Time, v) => v,
+                                _ => return self.err(&d, "expected a time"),
+                            },
+                            None => V::K(0),
+                        };
+                        let flags = transport | ((i > 0) as i64) << 1;
+                        self.spread(n, &target, &value, Some((delay, flags)))?;
+                    }
+                    return Ok(());
+                }
+                let p = self.place(&target)?;
                 if let Some(w) = child(n, K::WAVEFORM) {
                     return self.waveform(&p, &w, transport);
                 }
@@ -9269,7 +9592,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     return self.err(n, "malformed assignment");
                 };
                 if target.kind() == K::AGGREGATE {
-                    return self.spread(n, &target, &value);
+                    return self.spread(n, &target, &value, None);
                 }
                 let p = self.place(&target)?;
                 if p.sig.is_some() || p.konst.is_some() {
@@ -10080,9 +10403,11 @@ pub fn build(
         vl: vl::State::default(),
         vars: HashSet::new(),
         probe: None,
+        parts: HashMap::new(),
         boolean: standard("boolean")?,
         bit: standard("bit")?,
         string: standard("string")?,
+        bit_vector: standard("bit_vector")?,
         character: standard("character")?,
     };
     // The generic packages: `package p is generic (...)`, and the body of each.

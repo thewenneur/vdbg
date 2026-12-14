@@ -1,0 +1,49 @@
+# vsim -c -do do <tests>/type_forms.do <tests>
+-- Compiling entity tf1
+-- Compiling architecture a
+-- Compiling package tf_index
+-- Compiling entity tf2
+-- Compiling architecture a
+-- Compiling entity tf3
+-- Compiling architecture a
+# Loading tf1
+# ** Note: 8'1''0' 6 3
+#    Time: 0 ns  Iteration: 0  Process: /tf1/line__20 File: <tests>/type_forms.vhd(28)
+# ** Note: 240 2 31 truetruetrue
+#    Time: 0 ns  Iteration: 0  Process: /tf1/line__20 File: <tests>/type_forms.vhd(30)
+# ** Note: 10100101 '1'7
+#    Time: 1 ns  Iteration: 0  Process: /tf1/line__20 File: <tests>/type_forms.vhd(35)
+# ** Note: 00001111 '1'7
+#    Time: 3 ns  Iteration: 0  Process: /tf1/line__20 File: <tests>/type_forms.vhd(37)
+# Loading tf2
+# ** Note: 1
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(70)
+# ** Note: 2
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(72)
+# ** Note: 3
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(74)
+# ** Note: 4
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(76)
+# ** Note: 5
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(78)
+# ** Note: 6
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(80)
+# ** Note: 7
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(82)
+# ** Note: 8
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(84)
+# ** Note: done
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(86)
+# ** Note: 2.000000e+012.000000e+015.000000e-01
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__90 File: <tests>/type_forms.vhd(99)
+# ** Note: 3123
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__90 File: <tests>/type_forms.vhd(100)
+# ** Note: a%b38
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__90 File: <tests>/type_forms.vhd(101)
+# Loading tf3
+# ** Note: 1211
+#    Time: 0 ns  Iteration: 0  Process: /tf3/line__126 File: <tests>/type_forms.vhd(143)
+# ** Note: 8778
+#    Time: 0 ns  Iteration: 0  Process: /tf3/line__126 File: <tests>/type_forms.vhd(146)
+# ** Note: 41
+#    Time: 0 ns  Iteration: 0  Process: /tf3/line__126 File: <tests>/type_forms.vhd(147)

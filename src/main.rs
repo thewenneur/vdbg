@@ -1797,7 +1797,16 @@ impl tcl::Host for Session {
             ("batch_mode", []) => return Some(Ok(u8::from(!self.window).to_string())),
             // The wave view: `wave zoom full | in [f] | out [f] | range <from> <to>`,
             // `wave cursor time -time <t>`, `wave seetime <t>`, and what a saved `wave.do` has.
-            ("wave", ["zoom", "full"] | ["zoomfull"]) => window("zoom full".into()),
+            ("wave", ["zoom", "full"] | ["zoomfull"]) | ("WaveZoomFull", _) => {
+                window("zoom full".into())
+            }
+            // `configure wave -namecolwidth 220 -justifyvalue left ...`: how the wave view is
+            // laid out, one option and its value at a time.
+            ("configure", ["wave", options @ ..]) => {
+                for option in options.chunks(2) {
+                    window(format!("configure {}", option.join(" ")));
+                }
+            }
             ("wave", ["zoom", way @ ("in" | "out"), factor @ ..]) => {
                 let factor = factor.first().and_then(|f| f.parse().ok()).unwrap_or(2.0);
                 window(format!("zoom {way} {factor}"));

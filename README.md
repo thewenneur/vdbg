@@ -180,6 +180,12 @@ written for ModelSim still runs.
   signal of the wave view differs from the saved run, its trace is red, and
   **< Diff** and **Diff >** move the cursor from one difference to the next;
   `dataset close` ends that.
+  `configure wave` lays the view out: `-namecolwidth` and `-valuecolwidth`
+  (the widths of the two columns), `-signalnamewidth` (0 for whole paths,
+  else names alone), `-timelineunits` (the unit of the ruler),
+  `-justifyvalue left | right`, `-rowmargin` (the height of the rows) and
+  `-snapdistance` (a cursor set within that many points of a change of the
+  signal goes to it). `WaveZoomFull` shows the whole run.
   A `wave.do` saved by ModelSim loads with `do`: its `WaveRestoreZoom` and
   `WaveRestoreCursors` set the view and the cursor. `wave zoom full | in |
   out | range <from> <to>`, `wave cursor time -time <t>`, `delete wave

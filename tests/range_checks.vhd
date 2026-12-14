@@ -53,6 +53,7 @@ begin
   begin
     report level'image(s) & level'image(v) & level'image(b.l) & real'image(r) & real'image(b.r);
     report std_logic'image(x) & std_logic'image(u);
+    report level'image(upper'low) & level'image(upper'high) & level'image(upper'left);
     wait;
   end process;
 end;

@@ -4969,8 +4969,10 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             "length" | "left" | "right" | "high" | "low" => {
                 let ty = self.dim_ty(n, args)?;
-                if let (Ty::Int(..) | Ty::Real(..) | Ty::Time, Some((left, down, right))) =
-                    (&ty, self.type_range(&prefix)?)
+                if let (
+                    Ty::Int(..) | Ty::Enum(..) | Ty::Real(..) | Ty::Time,
+                    Some((left, down, right)),
+                ) = (&ty, self.type_range(&prefix)?)
                 {
                     let v = match attr.as_str() {
                         "left" => left,

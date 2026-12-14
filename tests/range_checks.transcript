@@ -8,6 +8,8 @@
 #    Time: 0 ns  Iteration: 0  Process: /rc0/line__50 File: <tests>/range_checks.vhd(54)
 # ** Note: 'X''U'
 #    Time: 0 ns  Iteration: 0  Process: /rc0/line__50 File: <tests>/range_checks.vhd(55)
+# ** Note: midhighmid
+#    Time: 0 ns  Iteration: 0  Process: /rc0/line__50 File: <tests>/range_checks.vhd(56)
 # Loading rc1
 # ** Note: 9
 #    Time: 0 ns  Iteration: 0  Process: /rc1/line__8 File: <tests>/range_checks.vhd(15)

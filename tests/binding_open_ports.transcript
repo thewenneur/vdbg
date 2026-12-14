@@ -1,0 +1,10 @@
+# vsim -c -do do <tests>/binding_open_ports.do <tests>
+-- Compiling entity bop_leaf
+-- Compiling architecture a
+-- Compiling entity bop1
+-- Compiling architecture a
+# Loading bop1
+# ** Note: done
+#    Time: 1 ns  Iteration: 0  Process: /bop1/line__27 File: <tests>/binding_open_ports.vhd(30)
+# 42
+# 37

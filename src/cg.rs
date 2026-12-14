@@ -908,24 +908,38 @@ impl<'a> Cx<'a> {
             .ok_or_else(|| "internal: empty design unit".into())
     }
 
-    fn find_entity(&self, name: &str) -> Option<UnitId> {
+    /// The library of the unit being compiled.
+    fn library(&self) -> Option<&str> {
+        let here = self.an.units().iter().find(|u| u.file == self.file);
+        here.map(|u| u.library.as_str())
+    }
+
+    /// The unit of this kind and name: the one of `library` when several libraries have
+    /// one, then the one of `work`.
+    fn unit_in(&self, kind: DeclKind, name: &str, library: Option<&str>) -> Option<UnitId> {
         let units = self.an.units().iter().enumerate();
-        let mut found = units.filter(|(_, u)| u.kind == DeclKind::Entity && u.name == name);
-        // An entity of the same name in `work` wins over other libraries.
-        let all: Vec<_> = found.by_ref().collect();
-        all.iter()
-            .find(|(_, u)| u.library == "work")
-            .or(all.first())
-            .map(|(i, _)| *i as UnitId)
+        let all: Vec<_> = units
+            .filter(|(_, u)| u.kind == kind && u.name == name)
+            .collect();
+        let of = |l: &str| all.iter().rfind(|(_, u)| u.library.eq_ignore_ascii_case(l));
+        (library.and_then(of).or(of("work")).or(all.first())).map(|(i, _)| *i as UnitId)
+    }
+
+    fn find_entity(&self, name: &str) -> Option<UnitId> {
+        self.unit_in(DeclKind::Entity, name, self.library())
     }
 
     /// A configuration unit: its entity, the architecture it names and its block
     /// configuration.
     fn configuration(&self, name: &str) -> R<Binding> {
-        let mut units = self.an.units().iter().enumerate();
-        let found = units.rfind(|(_, u)| u.kind == DeclKind::Configuration && u.name == name);
-        let (unit, info) = found.ok_or_else(|| format!("no configuration `{name}`"))?;
-        let node = self.unit_node(unit as UnitId)?;
+        self.configuration_in(name, self.library())
+    }
+
+    fn configuration_in(&self, name: &str, library: Option<&str>) -> R<Binding> {
+        let unit = self.unit_in(DeclKind::Configuration, name, library);
+        let unit = unit.ok_or_else(|| format!("no configuration `{name}`"))?;
+        let info = &self.an.units()[unit as usize];
+        let node = self.unit_node(unit)?;
         let key = |n: Option<SyntaxNode>| {
             n.as_ref()
                 .and_then(last_ident)
@@ -934,7 +948,7 @@ impl<'a> Cx<'a> {
         let entity = key(child(&node, K::NAME).or(child(&node, K::SELECTED_NAME)))
             .ok_or("internal: configuration without an entity")?;
         let ent = self
-            .find_entity(&entity)
+            .unit_in(DeclKind::Entity, &entity, Some(&info.library))
             .ok_or_else(|| format!("no entity `{entity}` for the configuration `{name}`"))?;
         let block = child(&node, K::BLOCK_CONFIGURATION);
         Ok(Binding {
@@ -1154,8 +1168,10 @@ fn instance(
     let result = compile(cx, NONE, |fx| {
         fx.cx.file = fx.cx.an.units()[ent as usize].file;
         let entity = fx.cx.unit_node(ent)?;
-        for decl in entity
-            .descendants()
+        // Its own generics and ports: not the parameters of a subprogram it declares.
+        for decl in (entity.children())
+            .filter(|c| matches!(c.kind(), K::GENERIC_CLAUSE | K::PORT_CLAUSE))
+            .flat_map(|c| c.descendants())
             .filter(|d| d.kind() == K::INTERFACE_OBJECT_DECL)
         {
             let is_port = decl.ancestors().any(|a| a.kind() == K::PORT_CLAUSE);
@@ -1242,6 +1258,18 @@ fn instance(
                 "{}: entity has no generic or port `{name}`",
                 fx.cx.path
             ));
+        }
+        // The declarations and statements of the entity are of this instance, as those of
+        // the architecture.
+        let ends = [K::GENERIC_CLAUSE, K::PORT_CLAUSE, K::LABEL];
+        let mut statements = false;
+        for el in entity.children_with_tokens() {
+            match el.as_node() {
+                None => statements |= el.kind() == K::BEGIN_KW,
+                Some(c) if ends.contains(&c.kind()) => {}
+                Some(c) if statements => fx.concurrent(c)?,
+                Some(c) => fx.decl(c)?,
+            }
         }
         fx.cx.file = fx.cx.an.units()[arch as usize].file;
         let body = fx.cx.unit_node(arch)?;
@@ -6923,7 +6951,8 @@ impl<'a> Fx<'_, 'a, '_> {
         if self.string_fn(n) {
             // shortcut: the function writes its result straight into the message, whatever its
             // length; a report inside such a function would mix with it. Needs dynamic strings.
-            self.text_call = Some(n.text_range());
+            // A call still binding its parameters (its text argument is built now) keeps its mark.
+            let pending = self.text_call.replace(n.text_range());
             self.cx.wanted = Some(Ty::Arr(Rc::new(Arr {
                 base: self.cx.string,
                 elem: Ty::Enum(self.cx.character),
@@ -6935,7 +6964,7 @@ impl<'a> Fx<'_, 'a, '_> {
             let done = self.expr(n, None);
             self.cx.wanted = None;
             // A function compiled apart, as it calls itself, gives its result as a value.
-            if self.text_call.take().is_some() {
+            if std::mem::replace(&mut self.text_call, pending).is_some() {
                 let (ty, v) = done?;
                 let bytes = self.size_v(&ty);
                 self.call(rt::rt_msg_str as *const () as usize, &[v, bytes]);
@@ -9487,6 +9516,10 @@ pub fn build(
     plusargs: &[String],
     debug: bool,
 ) -> R<Design> {
+    // `lib.top`: the unit of that library, when others have one of the name.
+    let library = top.split('(').next().and_then(|n| n.rsplit_once('.'));
+    let library = library.map(|(l, _)| l.to_string());
+    let top = &top[library.as_ref().map_or(0, |l| l.len() + 1)..];
     let mut flags = settings::builder();
     flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
     // The verifier checks the code this file builds: worth its time in debug builds only.
@@ -9624,12 +9657,12 @@ pub fn build(
         Some((n, a)) => (n, Some(identifier_key(a.trim_end_matches(')')))),
         None => (top, None),
     };
-    let name = identifier_key(name.rsplit('.').next().unwrap_or(name));
+    let (name, library) = (identifier_key(name), library.as_deref());
     // The top is an entity, or a configuration of one.
-    let (ent, arch) = match cx.find_entity(&name) {
+    let (ent, arch) = match cx.unit_in(DeclKind::Entity, &name, library) {
         Some(ent) => (ent, arch.map(|a| a.to_string())),
         None => {
-            let b = (cx.configuration(&name))
+            let b = (cx.configuration_in(&name, library))
                 .map_err(|_| format!("no entity `{name}` in the compiled libraries"))?;
             cx.next_config = b.config;
             (b.ent, b.arch)

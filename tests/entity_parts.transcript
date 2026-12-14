@@ -1,0 +1,27 @@
+# vsim -c -do do <tests>/entity_parts.do <tests>
+-- Compiling entity ep_sub
+-- Compiling architecture a
+-- Compiling entity ep1
+-- Compiling architecture a
+-- Compiling entity ep2
+-- Compiling architecture a
+# Loading ep1
+# ** Error: too big: 14 in :ep1:u2:
+#    Time: 0 ns  Iteration: 0  Process: /ep1/u2/line__10 File: <tests>/entity_parts.vhd(10)
+# ** Note: :ep1:u1: 7
+#    Time: 1 ns  Iteration: 0  Process: /ep1/u1/line__15 File: <tests>/entity_parts.vhd(15)
+# ** Note: :ep1:u2: 15
+#    Time: 1 ns  Iteration: 0  Process: /ep1/u2/line__15 File: <tests>/entity_parts.vhd(15)
+# Loading ep2
+# ** Note: aaaaaa
+#    Time: 0 ns  Iteration: 0  Process: /ep2/line__40 File: <tests>/entity_parts.vhd(37)
+# ** Note: 7aaaaaa
+#    Time: 0 ns  Iteration: 0  Process: /ep2/line__40 File: <tests>/entity_parts.vhd(37)
+# ** Note: <7aaaaaa> aaaaaa
+#    Time: 0 ns  Iteration: 0  Process: /ep2/line__40 File: <tests>/entity_parts.vhd(37)
+# ** Note: A: aaaaaa D
+#    Time: 0 ns  Iteration: 0  Process: /ep2/line__40 File: <tests>/entity_parts.vhd(37)
+# ** Note: 7A: aaaaaa D
+#    Time: 0 ns  Iteration: 0  Process: /ep2/line__40 File: <tests>/entity_parts.vhd(37)
+# ** Note: <7A: aaaaaa D> A: aaaaaa D
+#    Time: 0 ns  Iteration: 0  Process: /ep2/line__40 File: <tests>/entity_parts.vhd(37)

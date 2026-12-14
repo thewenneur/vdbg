@@ -1068,9 +1068,8 @@ impl Session {
             .filter_map(is_verilog)
             .collect();
         // `work.tb`, as ModelSim takes it.
-        let top = top.rsplit('.').next().unwrap_or(&top);
-        self.load(&library_files(&[]), &verilog, top, &generics, &plusargs)?;
-        out!("# Loading {top}");
+        self.load(&library_files(&[]), &verilog, &top, &generics, &plusargs)?;
+        out!("# Loading {}", top.rsplit('.').next().unwrap_or(&top));
         Ok(scripts)
     }
 
@@ -1084,7 +1083,9 @@ impl Session {
         plusargs: &[String],
     ) -> Result<(), String> {
         // With Verilog, what an entity needs is not all in the text of VHDL.
-        let (analysis, errors) = analyze(files, |_| true, verilog.is_empty().then_some(top))?;
+        // `lib.top`: the code generator takes the unit of that library.
+        let bare = top.rsplit('.').next().unwrap_or(top);
+        let (analysis, errors) = analyze(files, |_| true, verilog.is_empty().then_some(bare))?;
         if errors > 0 {
             return Err("vsim: the design has errors".into());
         }
@@ -2053,9 +2054,8 @@ fn run_project(args: &[String]) -> Result<u8, String> {
         project.root.dir.display()
     );
     let mut session = Session::default();
-    let top = top.rsplit('.').next().unwrap_or(&top);
-    session.load(&files, &verilog, top, &generics, &plusargs)?;
-    out!("# Loading {top}");
+    session.load(&files, &verilog, &top, &generics, &plusargs)?;
+    out!("# Loading {}", top.rsplit('.').next().unwrap_or(&top));
     Ok(session.interact(&script, console))
 }
 

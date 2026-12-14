@@ -477,6 +477,18 @@ fn record_nests() {
     transcript("record_nests", 0);
 }
 
+/// Declarations and statements of an entity, per instance; text parameters handed on.
+#[test]
+fn entity_parts() {
+    transcript("entity_parts", 0);
+}
+
+/// Units of the same name in two libraries.
+#[test]
+fn lib_names() {
+    transcript("lib_names", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

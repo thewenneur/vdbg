@@ -1,0 +1,23 @@
+# vsim -c -do do <tests>/lib_names.do <tests>
+-- Compiling entity ln_sub
+-- Compiling architecture a
+-- Compiling entity ln_top
+-- Compiling architecture a
+-- Compiling configuration ln_cfg
+-- Compiling entity ln_sub
+-- Compiling architecture a
+-- Compiling entity ln_top
+-- Compiling architecture a
+-- Compiling configuration ln_cfg
+# Loading ln_top
+# ** Note: sub of library a
+#    Time: 0 ns  Iteration: 0  Process: /ln_top/u/line__5 File: <tests>/lib_names_a.vhd(5)
+# Loading ln_top
+# ** Note: sub of library b
+#    Time: 0 ns  Iteration: 0  Process: /ln_top/u/line__5 File: <tests>/lib_names_b.vhd(5)
+# Loading ln_cfg
+# ** Note: sub of library a
+#    Time: 0 ns  Iteration: 0  Process: /ln_top/u/line__5 File: <tests>/lib_names_a.vhd(5)
+# Loading ln_cfg
+# ** Note: sub of library b
+#    Time: 0 ns  Iteration: 0  Process: /ln_top/u/line__5 File: <tests>/lib_names_b.vhd(5)

@@ -581,6 +581,9 @@ fn analyze(
         extra::DECLARED_BEFORE,
         extra::STANDARD_FEATURE,
         extra::END_NAME,
+        extra::CONFORMANCE,
+        extra::TYPE_USE,
+        extra::INTERFACE_OBJECT,
     ];
     let mut found: Vec<vfl_sema::Diagnostic> = (analysis.diagnostics().iter())
         .filter(|d| fatal.contains(&d.code))

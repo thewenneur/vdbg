@@ -1,0 +1,4 @@
+# vsim -c -do do <tests>/no_value.do <tests>
+-- Compiling entity nv1
+-- Compiling architecture a
+# ** Error: (vsim) <tests>/no_value.vhd(14): `lbl` is a label: it has no value to use here

@@ -3104,6 +3104,29 @@ impl<'a> Fx<'_, 'a, '_> {
                         let (ty, v) = self.text_value(n)?;
                         Obj::At(v, ty)
                     }
+                    // What names no value: an error of the design, not something missing here.
+                    None if matches!(
+                        decl.kind,
+                        DeclKind::Label
+                            | DeclKind::Entity
+                            | DeclKind::Architecture
+                            | DeclKind::Configuration
+                            | DeclKind::Component
+                            | DeclKind::Package
+                            | DeclKind::PackageBody
+                            | DeclKind::Type
+                            | DeclKind::Subtype
+                            | DeclKind::Procedure
+                            | DeclKind::Attribute
+                    ) =>
+                    {
+                        let (name, kind) = (n.text(), decl.kind.describe());
+                        let article = if kind.starts_with(['a', 'e']) { "an" } else { "a" };
+                        return self.err(
+                            n,
+                            &format!("`{name}` is {article} {kind}: it has no value to use here"),
+                        );
+                    }
                     None => {
                         return self
                             .unsupported(n, &format!("`{}` ({})", n.text(), decl.kind.describe()));

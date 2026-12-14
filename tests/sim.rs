@@ -591,6 +591,12 @@ fn illegal() {
     transcript("illegal", 1);
 }
 
+/// A label used as a value: the message says what it is, not that it is unsupported.
+#[test]
+fn no_value() {
+    transcript("no_value", 1);
+}
+
 /// Arrays of records with open elements.
 #[test]
 fn record_arrays() {

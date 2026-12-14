@@ -1,0 +1,10 @@
+# vsim -c -do do <tests>/physical_types.do <tests>
+-- Compiling entity ph1
+-- Compiling architecture a
+# Loading ph1
+# ** Note: a foot is 304800 um, 304 mm
+#    Time: 0 ns  Iteration: 0  Process: /ph1/line__15 File: <tests>/physical_types.vhd(18)
+# ** Note: v = 6250 um
+#    Time: 0 ns  Iteration: 0  Process: /ph1/line__15 File: <tests>/physical_types.vhd(20)
+# ** Note: d = 9575 um, more than a mm: true
+#    Time: 1 ns  Iteration: 0  Process: /ph1/line__15 File: <tests>/physical_types.vhd(23)

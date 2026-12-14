@@ -502,6 +502,12 @@ fn raw_files() {
     transcript("raw_files", 0);
 }
 
+/// A physical type of the design, as GHDL 4.1 computes it.
+#[test]
+fn physical_types() {
+    transcript("physical_types", 0);
+}
+
 /// Arrays of records with open elements.
 #[test]
 fn record_arrays() {

@@ -340,7 +340,8 @@ the design.
   declarative part: each instance has its own constants, types and variables.
   A generic may be a type (`type element`) or a subprogram (`function match(...)
   return boolean`, also with `is <>`), given a user's or a built-in one.
-- Types: enumerations, integers, `time`, `real`, records, arrays (of scalars,
+- Types: enumerations, integers, `time` and the physical types of the design (`'image`
+  writes them as a time), `real`, records, arrays (of scalars,
   arrays or records, also indexed by an enumeration type); record elements of an
   unconstrained type, sized where the record is used (`rec(data(7 downto 0))`);
   subtypes with a resolution function of the design, on a scalar or on the elements

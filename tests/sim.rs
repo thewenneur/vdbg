@@ -522,6 +522,13 @@ fn enum_loops() {
     transcript("enum_loops", 0);
 }
 
+/// Forms of types, literals and targets from the conformance suite: the same lines as
+/// GHDL 4.1.
+#[test]
+fn type_forms() {
+    transcript("type_forms", 0);
+}
+
 /// Arrays of records with open elements.
 #[test]
 fn record_arrays() {

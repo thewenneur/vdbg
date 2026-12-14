@@ -1,0 +1,12 @@
+# vsim -c -do do <tests>/type_forms.do <tests>
+-- Compiling entity tf1
+-- Compiling architecture a
+# Loading tf1
+# ** Note: 8'1''0' 6 3
+#    Time: 0 ns  Iteration: 0  Process: /tf1/line__20 File: <tests>/type_forms.vhd(28)
+# ** Note: 240 2 31 truetruetrue
+#    Time: 0 ns  Iteration: 0  Process: /tf1/line__20 File: <tests>/type_forms.vhd(30)
+# ** Note: 10100101 '1'7
+#    Time: 1 ns  Iteration: 0  Process: /tf1/line__20 File: <tests>/type_forms.vhd(35)
+# ** Note: 00001111 '1'7
+#    Time: 3 ns  Iteration: 0  Process: /tf1/line__20 File: <tests>/type_forms.vhd(37)

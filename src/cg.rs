@@ -1850,9 +1850,16 @@ impl<'a> Fx<'_, 'a, '_> {
 
     /// `(a, b) := v`: the variables of the aggregate take the value's elements in order,
     /// a vector taking as many elements as it has.
-    /// shortcut: positional targets of a known size, variables only; add choices, signals
-    /// and run-time sizes when a design needs them.
-    fn spread(&mut self, n: &SyntaxNode, target: &SyntaxNode, value: &SyntaxNode) -> R<()> {
+    /// With `signal` (delay and flags of `assign`), the targets are signals.
+    /// shortcut: positional targets of a known size; add choices and run-time sizes when
+    /// a design needs them.
+    fn spread(
+        &mut self,
+        n: &SyntaxNode,
+        target: &SyntaxNode,
+        value: &SyntaxNode,
+        signal: Option<(V, i64)>,
+    ) -> R<()> {
         let mut places = vec![];
         for assoc in (target.children()).filter(|c| c.kind() == K::ELEMENT_ASSOCIATION) {
             let named = child(&assoc, K::CHOICES).is_some();
@@ -1860,8 +1867,13 @@ impl<'a> Fx<'_, 'a, '_> {
                 return self.unsupported(n, "an aggregate target with choices");
             };
             let p = self.place(&el)?;
-            if p.sig.is_some() || p.konst.is_some() {
-                return self.err(n, &format!("`{}` is not a variable", el.text()));
+            if p.sig.is_some() != signal.is_some() || p.konst.is_some() {
+                let what = if signal.is_some() {
+                    "signal"
+                } else {
+                    "variable"
+                };
+                return self.err(n, &format!("`{}` is not a {what}", el.text()));
             }
             if p.ty.dynamic() || !p.ty.constrained() {
                 return self.unsupported(n, "an aggregate target of a size the code computes");
@@ -1895,7 +1907,10 @@ impl<'a> Fx<'_, 'a, '_> {
             } else {
                 self.load_at(at, &p.ty)
             };
-            self.store(p.addr, 0, &p.ty, v);
+            match signal {
+                Some((delay, flags)) => self.assign(n, &p, (p.ty.clone(), v), delay, flags)?,
+                None => self.store(p.addr, 0, &p.ty, v),
+            }
             off += p.ty.size() as i64;
         }
         Ok(())
@@ -2142,10 +2157,9 @@ impl<'a> Fx<'_, 'a, '_> {
                         .filter(|c| c.kind() == K::SUBTYPE_INDICATION)
                         .last();
                     let elem = fx.subtype(&elem.ok_or("internal: array without element type")?)?;
-                    let indexes: Vec<_> = def
-                        .children()
-                        .take_while(|c| c.kind() != K::SUBTYPE_INDICATION)
-                        .collect();
+                    // An index may be a subtype indication too: `positive range 1 to 8`.
+                    let mut indexes: Vec<_> = def.children().collect();
+                    indexes.pop();
                     // Several dimensions are an array of arrays: the last index is the innermost.
                     let mut ty = elem;
                     for index in indexes.iter().rev() {
@@ -2472,14 +2486,27 @@ impl<'a> Fx<'_, 'a, '_> {
                 }
             }
             K::SUBTYPE_INDICATION => {
-                // `natural range 0 to 7` or a type mark.
+                // `natural range 0 to 7`, `integer range v'range`, or a type mark.
+                let ranged = |c: &SyntaxNode| {
+                    c.kind() == K::ATTRIBUTE_NAME && attr_name(c).ends_with("range")
+                };
                 let inner = n
                     .descendants()
                     .find(|c| c.kind() == K::RANGE_EXPR)
+                    .or(n.descendants().find(ranged))
                     .or(n.children().next());
                 let Some(inner) = inner else {
                     return self.err(n, "empty range");
                 };
+                // `bit range '0' to '1'`: the bounds are of the type that is named.
+                let mark = n.children().next().filter(|m| *m != inner);
+                let bounds: Vec<_> = inner.children().collect();
+                if let (K::RANGE_EXPR, Some(mark), [l, r]) = (inner.kind(), mark, &bounds[..])
+                    && let Ok(ty @ Ty::Enum(_)) = self.prefix_ty(&mark)
+                {
+                    let (l, r) = (self.expr(l, Some(&ty))?.1, self.expr(r, Some(&ty))?.1);
+                    return Ok((l, has(&inner, K::DOWNTO_KW), r));
+                }
                 self.range(&inner)
             }
             K::NAME | K::SELECTED_NAME => match self.prefix_ty(n)? {
@@ -3563,14 +3590,37 @@ impl<'a> Fx<'_, 'a, '_> {
                     .and_then(|(m, e)| m.checked_mul(10i64.checked_pow(e)?)))
             }
             K::BASED_LITERAL => {
-                let mut it = text.split('#');
+                // `16#f.f#e1`: base, digits, and an exponent that is a power of the base.
+                // A colon may stand for the sharp sign.
+                let mut it = text.split(['#', ':']);
                 let base = it
                     .next()
                     .and_then(|b| b.parse::<u32>().ok())
                     .filter(|b| (2..=16).contains(b));
-                int(base
-                    .zip(it.next())
-                    .and_then(|(b, digits)| i64::from_str_radix(digits, b).ok()))
+                let digits = it.next().unwrap_or("");
+                let exp = it.next().map(|e| e.trim_start_matches('e'));
+                let exp = exp
+                    .filter(|e| !e.is_empty())
+                    .map_or(Some(0), |e| e.parse::<i32>().ok());
+                let (Some(base), Some(exp)) = (base, exp) else {
+                    return self.err(n, "malformed number");
+                };
+                let Some((whole, part)) = digits.split_once('.') else {
+                    let value = i64::from_str_radix(digits, base).ok();
+                    let scale = u32::try_from(exp)
+                        .ok()
+                        .and_then(|e| (base as i64).checked_pow(e));
+                    return int(value.zip(scale).and_then(|(v, s)| v.checked_mul(s)));
+                };
+                let mut value = 0.0;
+                for (i, c) in whole.chars().chain(part.chars()).enumerate() {
+                    let Some(digit) = c.to_digit(base) else {
+                        return self.err(n, "malformed number");
+                    };
+                    let place = whole.len() as i32 - 1 - i as i32 + exp;
+                    value += digit as f64 * (base as f64).powi(place);
+                }
+                Ok((Ty::Real, V::K(value.to_bits() as i64)))
             }
             K::CHAR_LITERAL => {
                 // Without a type from the context: a character.
@@ -9201,14 +9251,33 @@ impl<'a> Fx<'_, 'a, '_> {
                 let Some(target) = parts(n).next() else {
                     return self.err(n, "assignment without a target");
                 };
-                if target.kind() == K::AGGREGATE {
-                    return self.unsupported(n, "an aggregate as assignment target");
-                }
-                let p = self.place(&target)?;
                 let transport = n
                     .descendants()
                     .any(|d| d.kind() == K::DELAY_MECHANISM && has(&d, K::TRANSPORT_KW))
                     as i64;
+                if target.kind() == K::AGGREGATE {
+                    // `(a, b) <= v after 1 ns;`: each signal takes its elements.
+                    let Some(w) = child(n, K::WAVEFORM) else {
+                        return self.unsupported(n, "a condition on an aggregate target");
+                    };
+                    let elements = w.children().filter(|c| c.kind() == K::WAVEFORM_ELEMENT);
+                    for (i, el) in elements.enumerate() {
+                        let Some(value) = el.children().next() else {
+                            continue;
+                        };
+                        let delay = match after(&el, K::AFTER_KW) {
+                            Some(d) => match self.expr(&d, None)? {
+                                (Ty::Time, v) => v,
+                                _ => return self.err(&d, "expected a time"),
+                            },
+                            None => V::K(0),
+                        };
+                        let flags = transport | ((i > 0) as i64) << 1;
+                        self.spread(n, &target, &value, Some((delay, flags)))?;
+                    }
+                    return Ok(());
+                }
+                let p = self.place(&target)?;
                 if let Some(w) = child(n, K::WAVEFORM) {
                     return self.waveform(&p, &w, transport);
                 }
@@ -9269,7 +9338,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     return self.err(n, "malformed assignment");
                 };
                 if target.kind() == K::AGGREGATE {
-                    return self.spread(n, &target, &value);
+                    return self.spread(n, &target, &value, None);
                 }
                 let p = self.place(&target)?;
                 if p.sig.is_some() || p.konst.is_some() {

@@ -1,0 +1,14 @@
+# vsim -c -do do <tests>/formal_conversions.do <tests>
+-- Compiling entity fc_inner
+-- Compiling architecture a
+-- Compiling entity fc1
+-- Compiling architecture a
+# Loading fc1
+# ** Note: inside: io = 0, d = 3
+#    Time: 2 ns  Iteration: 0  Process: /fc1/u/line__14 File: <tests>/formal_conversions.vhd(17)
+# ** Note: odd = false, twice = 6, both = true
+#    Time: 3 ns  Iteration: 0  Process: /fc1/line__50 File: <tests>/formal_conversions.vhd(53)
+# ** Note: inside: io = 1
+#    Time: 4 ns  Iteration: 0  Process: /fc1/u/line__14 File: <tests>/formal_conversions.vhd(20)
+# ** Note: odd = true, twice = 8, both = true
+#    Time: 6 ns  Iteration: 0  Process: /fc1/line__50 File: <tests>/formal_conversions.vhd(57)

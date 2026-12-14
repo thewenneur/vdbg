@@ -2586,11 +2586,24 @@ pub extern "C" fn rt_arr_shift(
 }
 
 /// The order of two arrays of one-byte elements: element by element from the left, and a
-/// prefix comes before what it starts. `op`: 2 < 3 <= 4 > 5 >=.
+/// prefix comes before what it starts. `op`: 2 < 3 <= 4 > 5 >=, and 10 more for elements
+/// that are integers of eight bytes.
 pub extern "C" fn rt_arr_cmp(op: i64, a: i64, alen: i64, b: i64, blen: i64) -> i64 {
     // SAFETY: compiled code passes buffers of the given lengths.
     let (a, b) = unsafe { (bytes(a, alen), bytes(b, blen)) };
-    [a < b, a <= b, a > b, a >= b][(op - 2).clamp(0, 3) as usize] as i64
+    let order = match op >= 10 {
+        true => {
+            let wide = |x: &[u8]| -> Vec<i64> {
+                let each = x.chunks_exact(8);
+                each.map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                    .collect()
+            };
+            wide(a).cmp(&wide(b))
+        }
+        false => a.cmp(b),
+    };
+    [order.is_lt(), order.is_le(), order.is_gt(), order.is_ge()][(op % 10 - 2).clamp(0, 3) as usize]
+        as i64
 }
 
 /// `?=` of two std_ulogic vectors of the same length (`negate` for `?/=`).

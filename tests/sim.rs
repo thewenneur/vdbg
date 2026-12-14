@@ -515,6 +515,13 @@ fn user_attributes() {
     transcript("user_attributes", 0);
 }
 
+/// Loops over enumerations, arrays of integers in order, a component left unbound: the
+/// same lines as GHDL 4.1.
+#[test]
+fn enum_loops() {
+    transcript("enum_loops", 0);
+}
+
 /// Arrays of records with open elements.
 #[test]
 fn record_arrays() {

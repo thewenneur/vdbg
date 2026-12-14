@@ -9606,10 +9606,10 @@ impl<'a> Fx<'_, 'a, '_> {
             };
             done?;
         }
-        if let (Obj::Sig { net: seen, .. }, Obj::Sig { net, .. }) = (&port, &driven) {
-            if seen != net {
-                self.cx.split.insert(*seen, *net);
-            }
+        if let (Obj::Sig { net: seen, .. }, Obj::Sig { net, .. }) = (&port, &driven)
+            && seen != net
+        {
+            self.cx.split.insert(*seen, *net);
         }
         maps[1].insert(key, port);
         Ok(())

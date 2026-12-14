@@ -540,6 +540,7 @@ fn type_forms() {
 #[test]
 fn guarded_signals() {
     transcript("guarded_signals", 0);
+}
 
 /// Conversions on the formal of a port map.
 #[test]

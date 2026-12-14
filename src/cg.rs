@@ -1804,16 +1804,29 @@ impl<'a> Fx<'_, 'a, '_> {
                 .filter(|d| self.cx.std_name(*d).is_none())
                 .collect();
             let first = own.first().copied();
-            let fitting = own.into_iter().find(|d| {
-                let ret =
-                    (self.body_of(*d).ok()).and_then(|(file, b)| self.returned(ind, file, &b));
-                ret.is_some_and(|r| self.compatible(elem, &r))
-            });
+            let returns = |fx: &mut Self, d: &DeclId, ty: &Ty| {
+                let ret = (fx.body_of(*d).ok()).and_then(|(file, b)| fx.returned(ind, file, &b));
+                ret.is_some_and(|r| fx.compatible(ty, &r))
+            };
+            // A function that makes one value of the whole type: a record, or an array
+            // resolved as one value.
+            if ty.composite()
+                && ty.constrained()
+                && !ty.dynamic()
+                && let Some(f) = own.iter().find(|d| returns(self, d, ty))
+            {
+                out.push((off, ty.size(), *f));
+                return Ok(());
+            }
+            let fitting = own.into_iter().find(|d| returns(self, d, elem));
             let Some(f) = fitting.or(first) else {
                 return Ok(());
             };
             if elem.composite() {
-                return self.unsupported(ind, "a resolution function for a composite value");
+                return self.unsupported(
+                    ind,
+                    "a resolution function for the composite elements of an array",
+                );
             }
             out.extend((0..count).map(|i| (off + i * elem.size(), elem.size(), f)));
             return Ok(());
@@ -1877,7 +1890,8 @@ impl<'a> Fx<'_, 'a, '_> {
         if let Some(made) = self.cx.resolver_fns.get(&f) {
             return Ok(*made);
         }
-        let buf = self.cx.k.alloc(24) as usize;
+        // The count, the address of the values, then room for the result.
+        let mut buf = 0;
         let (_, id) = function(self.cx, NONE, |fx| {
             // `n` stands for the one actual: the drivers' values, passed below.
             let Some(c) = fx.overload(n, &[f], std::slice::from_ref(n))? else {
@@ -1886,6 +1900,10 @@ impl<'a> Fx<'_, 'a, '_> {
             let Some(Ty::Arr(a)) = c.4.first().cloned() else {
                 return fx.err(n, "a resolution function takes an array of values");
             };
+            if !a.elem.constrained() || a.elem.dynamic() {
+                return fx.unsupported(n, "a resolution function for values of this type");
+            }
+            buf = fx.cx.k.alloc(16 + a.elem.size().max(8) as usize) as usize;
             let count = fx.load_at(V::K(buf as i64), &Ty::Int(0));
             let values = fx.load_at(V::K(buf as i64 + 8), &Ty::Int(0));
             // From the left bound of the index subtype, as for any open array.

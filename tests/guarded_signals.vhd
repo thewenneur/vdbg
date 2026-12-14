@@ -77,3 +77,50 @@ begin
     wait;
   end process;
 end;
+
+-- A resolution function for a record and for an array taken as one value.
+entity gs2 is end;
+architecture a of gs2 is
+  type pair is record
+    n : integer;
+    ok : boolean;
+  end record;
+  type pairs is array (natural range <>) of pair;
+  function sum (s : pairs) return pair is
+    variable r : pair := (0, true);
+  begin
+    for i in s'range loop
+      r.n := r.n + s(i).n;
+      r.ok := r.ok and s(i).ok;
+    end loop;
+    return r;
+  end;
+  subtype total is sum pair;
+  subtype word is bit_vector(3 downto 0);
+  type words is array (natural range <>) of word;
+  function any (s : words) return word is
+    variable r : word := "0000";
+  begin
+    for i in s'range loop
+      r := r or s(i);
+    end loop;
+    return r;
+  end;
+  subtype wired is any word;
+  signal t : total := (5, true);
+  signal w : wired;
+begin
+  t <= (1, true) after 1 ns, (10, false) after 3 ns;
+  t <= (2, true) after 2 ns;
+  w <= "0001", "0100" after 2 ns;
+  w <= "1000" after 1 ns;
+  process
+  begin
+    for i in 1 to 4 loop
+      report integer'image(t.n) & " " & boolean'image(t.ok) & " " & integer'image(w'length)
+        & bit'image(w(3)) & bit'image(w(2)) & bit'image(w(0));
+      wait for 1 ns;
+    end loop;
+    wait;
+  end process;
+end;

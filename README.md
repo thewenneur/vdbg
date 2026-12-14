@@ -347,8 +347,9 @@ the design.
   writes them as a time), `real`, records, arrays (of scalars,
   arrays or records, also indexed by an enumeration type); record elements of an
   unconstrained type, sized where the record is used (`rec(data(7 downto 0))`);
-  subtypes with a resolution function of the design, on a scalar or on the elements
-  of an array or of a record; an aggregate as the target of a variable assignment
+  subtypes with a resolution function of the design, on a scalar, on the elements
+  of an array or of a record, or on a record or an array as one value (when each
+  process drives the whole of it); an aggregate as the target of a variable assignment
   (`(a, b) := v`);
   `std_logic_1164` (resolution with several drivers, logical operators,
   `rising_edge`, `falling_edge`), `numeric_std` (`+ - * / rem mod`,

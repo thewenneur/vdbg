@@ -32,3 +32,9 @@
 #    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(84)
 # ** Note: done
 #    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(86)
+# ** Note: 2.000000e+012.000000e+015.000000e-01
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__90 File: <tests>/type_forms.vhd(99)
+# ** Note: 3123
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__90 File: <tests>/type_forms.vhd(100)
+# ** Note: a%b38
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__90 File: <tests>/type_forms.vhd(101)

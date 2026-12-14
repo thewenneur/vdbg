@@ -86,4 +86,20 @@ begin
     report "done";
     wait;
   end process;
+
+  process
+    subtype down is real range 20.0 downto 0.5;
+    type table is array (3 to 12) of integer;
+    type index is range table'range;
+    subtype part is integer range table'range;
+    variable p : part;
+    constant old : string := %a%%b%;
+    constant hex : bit_vector := x%f0%;
+  begin
+    report real'image(down'left) & real'image(down'high) & real'image(down'low);
+    report integer'image(integer(index'left)) & integer'image(integer(index'high)) & integer'image(p);
+    report old & integer'image(old'length) & integer'image(hex'length);
+    assert (b"1100" and b"1010") = b"1000" report "bit strings" severity failure;
+    wait;
+  end process;
 end;

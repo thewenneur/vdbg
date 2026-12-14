@@ -376,6 +376,7 @@ struct Cx<'a> {
     boolean: DeclId,
     bit: DeclId,
     string: DeclId,
+    bit_vector: DeclId,
     character: DeclId,
 }
 
@@ -1833,7 +1834,8 @@ impl<'a> Fx<'_, 'a, '_> {
             };
             let count = fx.load_at(V::K(buf as i64), &Ty::Int(0));
             let values = fx.load_at(V::K(buf as i64 + 8), &Ty::Int(0));
-            let ty = fx.sized(&a, V::K(0), false, count);
+            // From the left bound of the index subtype, as for any open array.
+            let ty = fx.sized(&a, V::K(a.left), false, count);
             fx.passed = Some(Obj::At(values, ty));
             let Some((ty, v)) = fx.expand(n, c)? else {
                 return fx.err(n, "a resolution function returns a value");
@@ -2134,7 +2136,11 @@ impl<'a> Fx<'_, 'a, '_> {
                 K::PHYSICAL_TYPE_DEF => Ok(Ty::Time),
                 K::RANGE_TYPE_DEF => {
                     let Some(range) = def.descendants().find(|c| c.kind() == K::RANGE_EXPR) else {
-                        return fx.unsupported(&def, "this range type");
+                        // `type index is range table'range`.
+                        return match def.children().next().map(|r| fx.range(&r)) {
+                            Some(Ok((V::K(left), ..))) => Ok(Ty::Int(left)),
+                            _ => fx.unsupported(&def, "this range type"),
+                        };
                     };
                     let Some(left) = range.children().next() else {
                         return fx.err(&def, "empty range");
@@ -2221,13 +2227,14 @@ impl<'a> Fx<'_, 'a, '_> {
             return self.err(ind, "missing type mark");
         };
         let mut ty = self.marked(&inner)?;
-        if let (Ty::Int(_), Some(rc)) = (&ty, child(ind, K::RANGE_CONSTRAINT))
-            && let Some(left) = rc
-                .descendants()
-                .find(|c| c.kind() == K::RANGE_EXPR)
-                .and_then(|r| r.children().next())
-        {
-            ty = Ty::Int(self.kint(&left)?);
+        if let (Ty::Int(_), Some(rc)) = (&ty, child(ind, K::RANGE_CONSTRAINT)) {
+            let range = rc.descendants().find(|c| c.kind() == K::RANGE_EXPR);
+            if let Some(left) = range.as_ref().and_then(|r| r.children().next()) {
+                ty = Ty::Int(self.kint(&left)?);
+            } else if let Some(named) = rc.children().next() {
+                // `integer range table'range`.
+                ty = Ty::Int(self.krange(&named)?.0);
+            }
         }
         Ok(ty)
     }
@@ -2365,6 +2372,10 @@ impl<'a> Fx<'_, 'a, '_> {
                 let whole = child(&node, K::SUBTYPE_INDICATION);
                 let range = whole.or(node.descendants().find(|c| c.kind() == K::RANGE_EXPR));
                 return fx.range(&range.unwrap()).map(Some);
+            }
+            // `type index is range table'range`.
+            if let Some(range) = child(&node, K::RANGE_TYPE_DEF).and_then(|d| d.children().next()) {
+                return fx.range(&range).map(Some);
             }
             // A subtype without a range of its own has the one of its type.
             let mark = child(&node, K::SUBTYPE_INDICATION).and_then(|i| i.children().next());
@@ -3647,9 +3658,13 @@ impl<'a> Fx<'_, 'a, '_> {
             K::STRING_LITERAL | K::BIT_STRING_LITERAL => {
                 let chars: Vec<char> = if t.kind() == K::STRING_LITERAL {
                     let s = t.text();
-                    s[1..s.len() - 1].replace("\"\"", "\"").chars().collect()
+                    // Between `"` or (an old replacement character) `%`.
+                    let quote = &s[..1];
+                    (s[1..s.len() - 1].replace(&quote.repeat(2), quote))
+                        .chars()
+                        .collect()
                 } else {
-                    match bit_string(&text) {
+                    match bit_string(&text.replace('%', "\"")) {
                         Some(bits) => bits,
                         None => return self.err(n, "malformed bit string literal"),
                     }
@@ -3674,10 +3689,22 @@ impl<'a> Fx<'_, 'a, '_> {
                     }),
                     _ => None,
                 };
+                // Without a context, `b"1100" and b"1010"` are of `bit_vector`.
+                let bits = Arr {
+                    base: self.cx.bit_vector,
+                    elem: Ty::Enum(self.cx.bit),
+                    left: 0,
+                    ..string.clone()
+                };
+                let alone = if t.kind() == K::STRING_LITERAL {
+                    &string
+                } else {
+                    &bits
+                };
                 let a = want
                     .and_then(|w| w.arr())
                     .or(lone.as_ref())
-                    .unwrap_or(&string);
+                    .unwrap_or(alone);
                 let Ty::Enum(e) = a.elem else {
                     return self.err(
                         n,
@@ -4762,7 +4789,9 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             "length" | "left" | "right" | "high" | "low" => {
                 let ty = self.dim_ty(n, args)?;
-                if let (Ty::Int(_), Some((left, down, right))) = (&ty, self.type_range(&prefix)?) {
+                if let (Ty::Int(_) | Ty::Real | Ty::Time, Some((left, down, right))) =
+                    (&ty, self.type_range(&prefix)?)
+                {
                     let v = match attr.as_str() {
                         "left" => left,
                         "right" => right,
@@ -4806,8 +4835,6 @@ impl<'a> Fx<'_, 'a, '_> {
                     (Ty::Enum(d), "right" | "high") => {
                         Ok((ty.clone(), V::K(self.cx.literals(*d)?.len() as i64 - 1)))
                     }
-                    // shortcut: a subtype of real answers with the bounds of real, as a
-                    // type keeps no range of reals; keep one when a design reads them.
                     (Ty::Time, "left" | "low") => Ok((ty, V::K(i64::MIN))),
                     (Ty::Time, "right" | "high") => Ok((ty, V::K(i64::MAX))),
                     (Ty::Real, "left" | "low") => Ok((ty, V::K(f64::MIN.to_bits() as i64))),
@@ -10159,6 +10186,7 @@ pub fn build(
         boolean: standard("boolean")?,
         bit: standard("bit")?,
         string: standard("string")?,
+        bit_vector: standard("bit_vector")?,
         character: standard("character")?,
     };
     // The generic packages: `package p is generic (...)`, and the body of each.

@@ -2570,6 +2570,16 @@ pub extern "C" fn rt_index(pos: i64, len: i64, loc: i64) -> i64 {
     pos
 }
 
+/// A value outside of the range of its subtype stops the simulation.
+pub extern "C" fn rt_range(v: i64, left: i64, right: i64, loc: i64) -> i64 {
+    let k = k();
+    let loc = k.locs[loc as usize].clone();
+    let way = if left > right { "downto" } else { "to" };
+    k.fatal(&format!(
+        "(vsim-3421) Value {v} is out of range {left} {way} {right} at {loc}"
+    ));
+}
+
 /// Memory for a value that must outlive the statement (a parameter of a procedure that
 /// waits): `cell` holds the address and the size of what this call site was given last,
 /// which is given again when it is large enough.

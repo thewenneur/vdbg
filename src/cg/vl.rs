@@ -2705,15 +2705,15 @@ impl Fx<'_, '_, '_> {
                         // The count lives in memory: the body may suspend the process.
                         let left = V::K(self.cx.k.alloc(8) as i64);
                         let times = self.vint(sc, count)?;
-                        self.store(left, 0, &Ty::Int(0), times);
+                        self.store(left, 0, &WORD, times);
                         self.jump_to_new(head);
-                        let now = self.load_at(left, &Ty::Int(0));
+                        let now = self.load_at(left, &WORD);
                         let go = self.b.create_block();
                         let more = self.ibin(Op::Gt, now, V::K(0));
                         self.branch(more, go, exit);
                         self.b.switch_to_block(go);
                         let less = self.ibin(Op::Sub, now, V::K(1));
-                        self.store(left, 0, &Ty::Int(0), less);
+                        self.store(left, 0, &WORD, less);
                         self.cx.vl.loops.push((head, exit));
                         self.vstmt(sc, body)?;
                         self.cx.vl.loops.pop();
@@ -4100,7 +4100,7 @@ fn instantiate(cx: &mut Cx, sc: &Scope, n: &VNode) -> R<()> {
         };
         let arch = cx.find_arch(entity, None)?;
         let integer =
-            |(name, v): (&String, &i64)| (name.to_lowercase(), Obj::Const(*v, Ty::Int(0)));
+            |(name, v): (&String, &i64)| (name.to_lowercase(), Obj::Const(*v, WORD));
         let wire = |(name, s): (&String, &Sig)| (name.to_lowercase(), (s.net, s.off, s.w));
         let (generics, wires) = (
             params.iter().map(integer).collect(),

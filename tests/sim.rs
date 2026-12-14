@@ -555,6 +555,12 @@ fn unresolved_sources() {
     transcript("unresolved_sources", 2);
 }
 
+/// A value outside of the range of its integer subtype stops the simulation.
+#[test]
+fn range_checks() {
+    transcript("range_checks", 3);
+}
+
 /// Arrays of records with open elements.
 #[test]
 fn record_arrays() {

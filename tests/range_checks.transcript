@@ -1,0 +1,12 @@
+# vsim -c -do do <tests>/range_checks.do <tests>
+-- Compiling entity rc1
+-- Compiling architecture a
+# Loading rc1
+# ** Note: 9
+#    Time: 0 ns  Iteration: 0  Process: /rc1/line__8 File: <tests>/range_checks.vhd(15)
+# ** Note: 4
+#    Time: 0 ns  Iteration: 0  Process: /rc1/line__8 File: <tests>/range_checks.vhd(15)
+# ** Note: 970
+#    Time: 1 ns  Iteration: 0  Process: /rc1/line__8 File: <tests>/range_checks.vhd(24)
+# ** Fatal: (vsim-3421) Value 200 is out of range 0 to 9 at <tests>/range_checks.vhd(25)
+#    Time: 1 ns  Process: /rc1/line__8

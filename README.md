@@ -62,7 +62,9 @@ written for ModelSim still runs.
   tab), and a command line that takes every
   command of "Scripts" below (`run 100 ns`, `examine`, `force`, `bp`, `do
   file.do`...), with the up and down arrows for the commands typed before.
-  **Script** tab: an editor to write or open a script and run it.
+  **Script** tab: an editor to write or open a script and run it. The page
+  icon of the toolbar opens the file chooser of the system and runs the Tcl
+  or `.do` file chosen there (`do <file>`).
 - **Design**: the hierarchy as a tree; a click on a scope lists its signals
   in Objects, a right click adds them all to the waves.
 - **Objects**: the signals of that scope with their value at the cursor, or,

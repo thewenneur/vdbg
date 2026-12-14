@@ -276,6 +276,18 @@ const TABS: [(Tab, &str); 9] = [
     (Tab::Architecture, "Architecture"),
 ];
 
+/// A script chosen in the file chooser of the system.
+/// shortcut: the window waits while the chooser is open, which is fine while nothing
+/// runs; make it asynchronous if scripts must be chosen during a run.
+fn script_file() -> Option<String> {
+    let chosen = rfd::FileDialog::new()
+        .set_title("Run a script")
+        .add_filter("Scripts", &["tcl", "do"])
+        .add_filter("All files", &["*"])
+        .pick_file()?;
+    Some(chosen.to_string_lossy().into_owned())
+}
+
 /// What a button drawn as a picture shows.
 #[derive(Clone, Copy)]
 enum Icon {
@@ -290,6 +302,7 @@ enum Icon {
     ZoomOut,
     Fit,
     Up,
+    Script,
     /// The change of a signal before the cursor (`false`) or after it.
     Edge(bool),
     /// The difference with the other run before the cursor or after it.
@@ -382,6 +395,17 @@ fn icon(ui: &mut egui::Ui, icon: Icon, what: &str) -> egui::Response {
             line(&[(-0.2, -0.55), (-0.2, 0.15)]);
         }
         Icon::ZoomOut => glass(),
+        Icon::Script => {
+            // A page, and the triangle of Run on it.
+            line(&[
+                (-0.8, -1.0),
+                (0.8, -1.0),
+                (0.8, 1.0),
+                (-0.8, 1.0),
+                (-0.8, -1.0),
+            ]);
+            full(&[(-0.3, -0.5), (-0.3, 0.5), (0.45, 0.0)]);
+        }
         Icon::Up => {
             line(&[(0.0, 0.9), (0.0, -0.2)]);
             full(&[(0.0, -1.0), (-0.8, 0.0), (0.8, 0.0)]);
@@ -1241,6 +1265,18 @@ impl App {
             }
             if icon(ui, Icon::Break, "Break: stops the run").clicked() {
                 rt::STOP.store(true, Ordering::Relaxed);
+            }
+            if icon(
+                ui,
+                Icon::Script,
+                "Run a script: choose a Tcl or .do file (do <file>)",
+            )
+            .clicked()
+                && let Some(file) = script_file()
+            {
+                self.script_file = file;
+                self.send(&format!("do {{{}}}", self.script_file));
+                self.tab = Tab::Shell;
             }
             ui.separator();
             if icon(ui, Icon::ZoomIn, "Zoom in (+)").clicked() {
@@ -2567,6 +2603,11 @@ impl App {
                 ui.separator();
                 ui.label("File:");
                 ui.add(egui::TextEdit::singleline(&mut self.script_file).desired_width(300.0));
+                if ui.button("...").on_hover_text("Choose a file").clicked()
+                    && let Some(file) = script_file()
+                {
+                    self.script_file = file;
+                }
                 if ui.button("Open").clicked() {
                     match std::fs::read_to_string(&self.script_file) {
                         Ok(text) => self.script = text,

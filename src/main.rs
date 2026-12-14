@@ -2060,7 +2060,8 @@ fn run_project(args: &[String]) -> Result<u8, String> {
     let generics =
         cli::generics(&asked.generics, &asked.forced).map_err(|e| format!("run: {e}"))?;
     let (top, plusargs) = (asked.top, asked.plusargs);
-    if script.is_empty() {
+    // With the window the design waits for commands; without it, it runs to its end.
+    if script.is_empty() && !asked.gui {
         script.push("run -all; quit".into());
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
@@ -2098,6 +2099,31 @@ fn run_project(args: &[String]) -> Result<u8, String> {
         files.len() + verilog.len(),
         project.root.dir.display()
     );
+    #[cfg(feature = "gui")]
+    if asked.gui {
+        // As `vsim` does: the session has a thread of its own, the window keeps the main one.
+        let (files, verilog, top, script) =
+            (files.clone(), verilog.clone(), top.clone(), script.clone());
+        let (generics, plusargs) = (generics.clone(), plusargs.clone());
+        let session = move |commands: mpsc::Receiver<String>| {
+            let mut session = Session {
+                debug: true,
+                window: true,
+                ..Session::default()
+            };
+            match session.load(&files, &verilog, &top, &generics, &plusargs) {
+                Ok(()) => out!("# Loading {}", top.rsplit('.').next().unwrap_or(&top)),
+                Err(e) => out!("# ** Error: {e}"),
+            }
+            let code = session.interact(&script, |_| commands.recv().ok());
+            session.save_waves();
+            code
+        };
+        match gui::run(session) {
+            Ok(code) => return Ok(code),
+            Err(e) => println!("# No window ({e}): running on the command line."),
+        }
+    }
     let mut session = Session::default();
     session.load(&files, &verilog, &top, &generics, &plusargs)?;
     out!("# Loading {}", top.rsplit('.').next().unwrap_or(&top));

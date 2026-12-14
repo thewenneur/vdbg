@@ -797,7 +797,7 @@ fn wildcards(files: &[PathBuf]) -> Vec<PathBuf> {
 /// What a `-do` runs: a file is done as `do <file>`, so that it knows its own name
 /// (`info script`); anything else is commands.
 fn do_script(given: &String) -> String {
-    match Path::new(given).is_file() {
+    match Path::new(&tcl::home(given)).is_file() {
         true => format!("do {{{given}}}"),
         false => given.clone(),
     }
@@ -1712,7 +1712,7 @@ impl tcl::Host for Session {
             },
             // `do file.do a b`: the script sees its arguments as `$1`, `$2` and their count as `$argc`.
             ("do", [file, params @ ..]) => {
-                let text = match std::fs::read_to_string(file) {
+                let text = match std::fs::read_to_string(tcl::home(file)) {
                     Ok(text) => text,
                     Err(e) => return fail(format!("do: cannot read `{file}`: {e}")),
                 };

@@ -390,7 +390,9 @@ the design.
   `'pred`, `'leftof`, `'rightof`, `'value`, `'ascending`, `'pos`, `'val`), of names
   (`'simple_name`, `'path_name`, `'instance_name`) and of signals (`'last_value`,
   `'last_event`, `'last_active`, `'active`, `'stable`, `'quiet`, `'driving_value`, and
-  the signals `'delayed`, `'transaction`, `'stable` and `'quiet`). `to_01`, `to_x01`, `to_x01z`, `to_ux01`,
+  the signals `'delayed`, `'transaction`, `'stable` and `'quiet`). The attributes that the
+  design declares (`attribute pin of clk : signal is 12;` read as `clk'pin`, also given to
+  `others` or `all` of a class). `to_01`, `to_x01`, `to_x01z`, `to_ux01`,
   `is_x`, `std_match`, `find_leftmost`, `find_rightmost`, `to_bstring`, `to_ostring`,
   `to_string(real, digits)`, `to_string(time, unit)`.
 

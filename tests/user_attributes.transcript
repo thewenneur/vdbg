@@ -1,0 +1,21 @@
+# vsim -c -do do <tests>/user_attributes.do <tests>
+-- Compiling entity ua1
+-- Compiling architecture a
+-- Compiling entity ua2
+-- Compiling architecture a
+# Loading ua1
+# ** Note: pins 12 3
+#    Time: 0 ns  Iteration: 0  Process: /ua1/line__27 File: <tests>/user_attributes.vhd(29)
+# ** Note: places 10 15 25
+#    Time: 0 ns  Iteration: 0  Process: /ua1/line__27 File: <tests>/user_attributes.vhd(30)
+# ** Note: notes five, the body
+#    Time: 0 ns  Iteration: 0  Process: /ua1/line__27 File: <tests>/user_attributes.vhd(32)
+# ** Note: bits '1''0''1'
+#    Time: 0 ns  Iteration: 0  Process: /ua1/line__27 File: <tests>/user_attributes.vhd(33)
+# Loading ua2
+# ** Note: 13 1 1 1
+#    Time: 0 ns  Iteration: 0  Process: /ua2/line__57 File: <tests>/user_attributes.vhd(59)
+# ** Note: -2147483648 lomid
+#    Time: 0 ns  Iteration: 0  Process: /ua2/line__57 File: <tests>/user_attributes.vhd(61)
+# ** Note: '1''1'
+#    Time: 0 ns  Iteration: 0  Process: /ua2/line__57 File: <tests>/user_attributes.vhd(62)

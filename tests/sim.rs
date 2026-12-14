@@ -508,6 +508,13 @@ fn physical_types() {
     transcript("physical_types", 0);
 }
 
+/// Attributes of the design, and the bounds of values of open array types: the same lines
+/// as GHDL 4.1.
+#[test]
+fn user_attributes() {
+    transcript("user_attributes", 0);
+}
+
 /// Arrays of records with open elements.
 #[test]
 fn record_arrays() {

@@ -2058,7 +2058,10 @@ pub extern "C" fn rt_disconnect(drv: i64, delay: i64, flags: i64) -> i64 {
 /// the transactions already scheduled (a later element of one waveform).
 pub extern "C" fn rt_assign(drv: i64, off: i64, src: i64, len: i64, delay: i64, flags: i64) -> i64 {
     let k = k();
-    let at = k.now + delay.max(0) as u64;
+    if delay < 0 {
+        k.fatal("(vsim-3432) the delay of a signal assignment is negative");
+    }
+    let at = k.now + delay as u64;
     let d = &mut k.drivers[drv as usize];
     // SAFETY: compiled code passes a buffer of `len` bytes.
     let value = unsafe { bytes(src, len) };
@@ -2568,6 +2571,30 @@ pub extern "C" fn rt_index(pos: i64, len: i64, loc: i64) -> i64 {
         k.fatal(&format!("index out of range at {loc}"));
     }
     pos
+}
+
+/// A value outside of the range of its subtype stops the simulation.
+pub extern "C" fn rt_range(v: i64, left: i64, right: i64, loc: i64) -> i64 {
+    let k = k();
+    let loc = k.locs[loc as usize].clone();
+    let way = if left > right { "downto" } else { "to" };
+    k.fatal(&format!(
+        "(vsim-3421) Value {v} is out of range {left} {way} {right} at {loc}"
+    ));
+}
+
+/// The same for a real number: the three are the bits of an `f64`.
+pub extern "C" fn rt_real_range(v: i64, left: i64, right: i64, loc: i64) -> i64 {
+    let [x, l, r] = [v, left, right].map(|b| f64::from_bits(b as u64));
+    if x < l.min(r) || x > l.max(r) {
+        let k = k();
+        let loc = k.locs[loc as usize].clone();
+        let way = if l > r { "downto" } else { "to" };
+        k.fatal(&format!(
+            "(vsim-3421) Value {x:e} is out of range {l:e} {way} {r:e} at {loc}"
+        ));
+    }
+    0
 }
 
 /// Memory for a value that must outlive the statement (a parameter of a procedure that
@@ -3794,7 +3821,9 @@ pub extern "C" fn rt_map(dst: i64, src: i64, len: i64, table: i64) -> i64 {
 }
 
 pub extern "C" fn rt_pow(a: i64, b: i64) -> i64 {
-    a.wrapping_pow(b.max(0) as u32)
+    // Past 64 bits it stays at the largest value, which no integer subtype holds: the
+    // range check of what takes the result stops the simulation.
+    a.saturating_pow(b.clamp(0, u32::MAX as i64) as u32)
 }
 
 // Verilog. A value is a vector of std_ulogic bytes, the most significant bit first;

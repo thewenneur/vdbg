@@ -589,7 +589,8 @@ fn analyze(
         .collect();
     for (f, file) in analysis.files().iter().enumerate() {
         let std = files.iter().find(|i| i.2 == file.path).map(|i| i.1);
-        if let (true, Some(std)) = (report(&file.path), std) {
+        // At the load (`top` is given) the files are those that vcom has checked.
+        if let (true, Some(std), None) = (report(&file.path), std, top) {
             let on = |id: &str| illegal.contains(&id);
             // A function without a `return` is legal: it fails when it is called.
             // shortcut: told apart by its message; ask vfl for a code of its own if it changes.

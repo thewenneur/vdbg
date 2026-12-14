@@ -461,6 +461,12 @@ fn scoreboard() {
     transcript("scoreboard", 0);
 }
 
+/// `to_string` as a value, initial values of a computed length, `(x'range => v)` actuals.
+#[test]
+fn text_values() {
+    transcript("text_values", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

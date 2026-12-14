@@ -327,6 +327,10 @@ struct Cx<'a> {
     deferred: Vec<(usize, FuncId, cranelift_codegen::Context)>,
     /// The result type that the context of the function call being resolved wants.
     wanted: Option<Ty>,
+    /// Set while `untyped` asks whether a text has a known length: a text function of
+    /// the packages is then no value, so that a text given to a procedure that waits is
+    /// still built where it is used (a value of a computed size does not outlive a wait).
+    texts_only: bool,
     making: Vec<(DeclId, usize)>,
     partial: Vec<Vec<(DeclId, Obj)>>,
     /// Objects in memory whose value is only known when the simulation runs.
@@ -3117,6 +3121,15 @@ impl<'a> Fx<'_, 'a, '_> {
                     .map(|t| self.targets(&t))
                     .unwrap_or_default();
                 let ids: Vec<DeclId> = ids.iter().flat_map(|d| self.aliased(*d)).collect();
+                // `to_string(x)` of the packages as a value: built as a text.
+                let name = self.fn_name(&head);
+                if (text_radix(&name).is_some() || name == "justify")
+                    && ids.iter().any(|d| self.cx.std_name(*d).is_some())
+                    && !self.cx.texts_only
+                    && !self.string_fn(n)
+                {
+                    return self.text_value(n);
+                }
                 if ids.iter().any(|d| {
                     self.cx
                         .an
@@ -4154,8 +4167,13 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                     Some(c) => {
                         for choice in c.children() {
+                            let ranged = tokens(&choice)
+                                .last()
+                                .is_some_and(|t| t.text().to_ascii_lowercase().ends_with("range"));
                             let (l, down, len) = match choice.kind() {
                                 K::RANGE_EXPR => self.krange(&choice)?,
+                                // `(x'range => '0')`: as long as `x`.
+                                K::ATTRIBUTE_NAME if ranged => self.krange(&choice)?,
                                 _ => (self.kindex(&choice, a)?, false, 1),
                             };
                             let r = if down {
@@ -5556,10 +5574,12 @@ impl<'a> Fx<'_, 'a, '_> {
     /// for it never runs: it may call a function that is still being compiled.
     fn untyped(&mut self, n: &SyntaxNode) -> bool {
         let level = std::mem::replace(&mut self.cx.scratches, usize::MAX);
+        let outer = std::mem::replace(&mut self.cx.texts_only, true);
         let tried = scratch(self.cx, |fx| {
             fx.cx.scratches = level;
             Ok((fx.expr(n, None)?.0, false))
         });
+        self.cx.texts_only = outer;
         self.cx.scratches = level;
         tried.is_err()
     }
@@ -7128,7 +7148,10 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                     if let Some(init) = &init {
                         let (t, v) = self.expr(init, Some(&ty))?;
-                        if t.size() != ty.size() {
+                        if t.dynamic() {
+                            // A length that the code computes is checked when it runs.
+                            self.same_size(init, &t, &ty)?;
+                        } else if t.size() != ty.size() {
                             return self.err(init, "initial value of the wrong length");
                         }
                         self.store(V::K(addr as i64), 0, &ty, v);
@@ -9143,6 +9166,7 @@ pub fn build(
         compiling: vec![],
         deferred: vec![],
         wanted: None,
+        texts_only: false,
         making: vec![],
         partial: vec![],
         texts: HashMap::new(),

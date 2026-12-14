@@ -88,6 +88,8 @@ pub struct Net {
     pub drivers: Vec<u32>,
     pub waits: Vec<u32>,
     pub resolved: bool,
+    /// A guarded signal: 1 for `bus`, 2 for `register`; its drivers can be disconnected.
+    pub kind: u8,
     /// Of a record: the bytes that are std_ulogic elements, resolved though the net is not.
     pub logic: Vec<bool>,
     /// The elements that a resolution function of the design computes from their drivers.
@@ -150,6 +152,9 @@ pub struct Driver {
     next: Vec<u8>,
     /// Whether the driver drives every byte of the net.
     full: bool,
+    /// Disconnected by a `null` transaction, until the next value: the net is resolved
+    /// without it.
+    quiet: bool,
     pending: VecDeque<(u64, u32, Vec<u8>)>,
     /// The processes that assign through this driver, with the bytes each one drives.
     owners: Vec<(u32, usize, usize)>,
@@ -553,6 +558,7 @@ impl Kernel {
             drivers: vec![],
             waits: vec![],
             resolved,
+            kind: 0,
             logic: vec![],
             user: vec![],
             dirty: false,
@@ -669,6 +675,7 @@ impl Kernel {
             spans: vec![],
             next: vec![],
             full: false,
+            quiet: false,
             pending: VecDeque::new(),
             owners: vec![],
         });
@@ -962,7 +969,7 @@ impl Kernel {
         for n in &mut self.nets {
             let lone = matches!(n.drivers.as_slice(), [d] if self.drivers[*d as usize].full);
             // A resolution function of the design is called for one driver too.
-            if lone && n.user.is_empty() {
+            if lone && n.user.is_empty() && n.kind == 0 {
                 n.cover = vec![];
             }
             n.cover.sort();
@@ -1129,6 +1136,11 @@ impl Kernel {
                         {
                             let pending = &mut self.drivers[d as usize].pending;
                             let (_, off, bytes) = pending.pop_front().unwrap();
+                            if off == NONE {
+                                // A `null` transaction.
+                                updates.push((d, NONE, 0));
+                                continue;
+                            }
                             let at = off as usize - self.drivers[d as usize].base;
                             self.drivers[d as usize].next[at..at + bytes.len()]
                                 .copy_from_slice(&bytes);
@@ -1646,9 +1658,17 @@ impl Kernel {
         let mut dirty = vec![];
         for (d, off, len) in updates {
             let drv = &mut self.drivers[d as usize];
-            let r = off as usize..(off + len) as usize;
-            let own = r.start - drv.base..r.end - drv.base;
-            drv.val[own.clone()].copy_from_slice(&drv.next[own]);
+            // A `null` transaction disconnects the driver; a value connects it again.
+            drv.quiet = off == NONE;
+            let r = match drv.quiet {
+                true => drv.base..drv.base + drv.val.len(),
+                false => {
+                    let r = off as usize..(off + len) as usize;
+                    let own = r.start - drv.base..r.end - drv.base;
+                    drv.val[own.clone()].copy_from_slice(&drv.next[own]);
+                    r
+                }
+            };
             let net = &mut self.nets[drv.net as usize];
             if !net.dirty {
                 net.dirty = true;
@@ -1671,13 +1691,15 @@ impl Kernel {
             let mut vals = vec![];
             let mut count = 0i64;
             for &(from, to, d) in &net.cover {
-                if from <= r.off && r.off + r.size <= to {
-                    let drv = &self.drivers[d as usize];
+                let drv = &self.drivers[d as usize];
+                if from <= r.off && r.off + r.size <= to && !drv.quiet {
                     vals.extend_from_slice(&drv.val[r.off - drv.base..][..r.size]);
                     count += 1;
                 }
             }
-            if count == 0 {
+            // Without a driver the signal keeps its value, but a `bus`: its function tells
+            // what no driver makes.
+            if count == 0 && net.kind != 1 {
                 continue;
             }
             // SAFETY: `buf` is 24 bytes of kernel memory set aside for this function,
@@ -1703,7 +1725,7 @@ impl Kernel {
             new.clear();
             new.extend_from_slice(&cur[lo..hi]);
             match net.drivers.as_slice() {
-                [d] if self.drivers[*d as usize].full => {
+                [d] if self.drivers[*d as usize].full && net.kind == 0 => {
                     new.copy_from_slice(&self.drivers[*d as usize].val[lo..hi])
                 }
                 _ => {
@@ -1713,6 +1735,9 @@ impl Kernel {
                     let from = net.cover.partition_point(|c| c.0 + net.widest <= lo);
                     for &(from, to, d) in net.cover[from..].iter().take_while(|c| c.0 < hi) {
                         let drv = &self.drivers[d as usize];
+                        if drv.quiet {
+                            continue;
+                        }
                         for b in from.max(lo)..to.min(hi) {
                             let (v, i) = (drv.val[b - drv.base], b - lo);
                             if owner[i] == NONE {
@@ -1723,6 +1748,12 @@ impl Kernel {
                                 new[i] = v;
                             }
                             owner[i] = owner[i].min(d);
+                        }
+                    }
+                    if net.kind == 1 && net.resolved {
+                        // A `bus` of std_logic that nothing drives is 'Z'.
+                        for (v, _) in new.iter_mut().zip(&owner).filter(|(_, o)| **o == NONE) {
+                            *v = 4;
                         }
                     }
                 }
@@ -1937,6 +1968,27 @@ static MATCH: [u8; 81] = table(
 
 // Helpers called by compiled code. Every argument and result is an i64.
 
+/// Schedules a `null` transaction on a driver: it stops driving its signal, `delay` from
+/// now. `flags` as for `rt_assign`.
+/// shortcut: the whole driver, and what was scheduled later is dropped; add the elements
+/// of a composite one by one and the pulse rejection of inertial delay when a design needs them.
+pub extern "C" fn rt_disconnect(drv: i64, delay: i64, flags: i64) -> i64 {
+    let k = k();
+    let at = k.now + delay.max(0) as u64;
+    let d = &mut k.drivers[drv as usize];
+    if flags & 2 == 0 {
+        d.pending.retain(|p| p.0 < at);
+    }
+    if delay <= 0 {
+        k.delta_q.push((drv as u32, NONE, 0));
+    } else {
+        d.pending.push_back((at, NONE, vec![]));
+        k.seq += 1;
+        k.timed.push(Reverse((at, k.seq, Ev::Drv(drv as u32))));
+    }
+    0
+}
+
 /// Schedules `len` bytes at `src` on a driver. `flags`: 1 transport, 2 keep
 /// the transactions already scheduled (a later element of one waveform).
 pub extern "C" fn rt_assign(drv: i64, off: i64, src: i64, len: i64, delay: i64, flags: i64) -> i64 {
@@ -1949,7 +2001,8 @@ pub extern "C" fn rt_assign(drv: i64, off: i64, src: i64, len: i64, delay: i64, 
         // shortcut: a pending transaction that overlaps the assigned bytes is dropped whole;
         // upgrade with per-element waveforms when a design depends on it.
         let overlaps = |p: &(u64, u32, Vec<u8>)| {
-            (p.1 as i64) < off + len && off < p.1 as i64 + p.2.len() as i64
+            // A `null` transaction is one on the whole driver.
+            p.1 == NONE || (p.1 as i64) < off + len && off < p.1 as i64 + p.2.len() as i64
         };
         d.pending.retain(|p| !overlaps(p) || p.0 < at);
         if flags & 1 == 0 {
@@ -1971,6 +2024,7 @@ pub extern "C" fn rt_assign(drv: i64, off: i64, src: i64, len: i64, delay: i64, 
     let r = off as usize - d.base..(off + len) as usize - d.base;
     if delay <= 0
         && d.pending.is_empty()
+        && !d.quiet
         && d.val[r.clone()] == *value
         && d.next[r.clone()] == *value
         // Unless an attribute of the signal counts its transactions.

@@ -1,0 +1,29 @@
+# vsim -c -do do <tests>/guarded_signals.do <tests>
+-- Compiling entity gs1
+-- Compiling architecture a
+-- Compiling entity gs2
+-- Compiling architecture a
+# Loading gs1
+# ** Note: nothing drives: b='0' r='0' l='Z' g='0'
+#    Time: 1 ns  Iteration: 0  Process: /gs1/line__50 File: <tests>/guarded_signals.vhd(53)
+# ** Note: one drives: b='1' r='1' l='1' g='Z'
+#    Time: 6 ns  Iteration: 0  Process: /gs1/line__50 File: <tests>/guarded_signals.vhd(53)
+# ** Note: both drive: b='0' r='1' l='X' g='Z'
+#    Time: 11 ns  Iteration: 0  Process: /gs1/line__50 File: <tests>/guarded_signals.vhd(53)
+# ** Note: one leaves, 1 ns: b='0' r='1' l='0' g='Z'
+#    Time: 12 ns  Iteration: 0  Process: /gs1/line__50 File: <tests>/guarded_signals.vhd(53)
+# ** Note: one left: b='0' r='1' l='0' g='Z'
+#    Time: 16 ns  Iteration: 0  Process: /gs1/line__50 File: <tests>/guarded_signals.vhd(53)
+# ** Note: none, guard on: b='Z' r='1' l='Z' g='1'
+#    Time: 21 ns  Iteration: 0  Process: /gs1/line__50 File: <tests>/guarded_signals.vhd(53)
+# ** Note: guard off: b='Z' r='1' l='Z' g='Z'
+#    Time: 26 ns  Iteration: 0  Process: /gs1/line__50 File: <tests>/guarded_signals.vhd(53)
+# Loading gs2
+# ** Note: 10 true 4'0''0''0'
+#    Time: 0 ns  Iteration: 0  Process: /gs2/line__117 File: <tests>/guarded_signals.vhd(120)
+# ** Note: 6 true 4'1''0''1'
+#    Time: 1 ns  Iteration: 0  Process: /gs2/line__117 File: <tests>/guarded_signals.vhd(120)
+# ** Note: 3 true 4'1''1''0'
+#    Time: 2 ns  Iteration: 0  Process: /gs2/line__117 File: <tests>/guarded_signals.vhd(120)
+# ** Note: 12 false 4'1''1''0'
+#    Time: 3 ns  Iteration: 0  Process: /gs2/line__117 File: <tests>/guarded_signals.vhd(120)

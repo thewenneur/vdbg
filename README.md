@@ -295,7 +295,10 @@ the design.
 
 - Entities, architectures, generics, ports, component and entity
   instantiation, `for ... generate` and `if ... generate`, `block` with its
-  generics and ports, guarded blocks and guarded assignments. `-g<name>=<value>` sets every generic of
+  generics and ports, guarded blocks and guarded assignments, guarded signals
+  (`bus` and `register`) with `null` transactions and disconnection
+  specifications (the whole driver of a process is disconnected, not single
+  elements of a composite signal). `-g<name>=<value>` sets every generic of
   that name that no generic map sets, `-g/tb/dut/<name>=<value>` the one of an
   instance, and `-G` also replaces what a generic map gives. The value is of any
   type: numbers (`16#FF#`, `2.5`), `10ns`, enumeration literals,
@@ -344,8 +347,9 @@ the design.
   writes them as a time), `real`, records, arrays (of scalars,
   arrays or records, also indexed by an enumeration type); record elements of an
   unconstrained type, sized where the record is used (`rec(data(7 downto 0))`);
-  subtypes with a resolution function of the design, on a scalar or on the elements
-  of an array or of a record; an aggregate as the target of a variable assignment
+  subtypes with a resolution function of the design, on a scalar, on the elements
+  of an array or of a record, or on a record or an array as one value (when each
+  process drives the whole of it); an aggregate as the target of a variable assignment
   (`(a, b) := v`);
   `std_logic_1164` (resolution with several drivers, logical operators,
   `rising_edge`, `falling_edge`), `numeric_std` (`+ - * / rem mod`,

@@ -535,6 +535,13 @@ fn type_forms() {
     transcript("type_forms", 0);
 }
 
+/// Guarded signals, `null` transactions and disconnection specifications: the same lines
+/// as GHDL 4.1.
+#[test]
+fn guarded_signals() {
+    transcript("guarded_signals", 0);
+}
+
 /// Arrays of records with open elements.
 #[test]
 fn record_arrays() {

@@ -379,6 +379,9 @@ struct Cx<'a> {
     /// The formals of calls being expanded that are given part by part: the association
     /// that stands for the formal, and the variable of the call site.
     parts: HashMap<vfl_syntax::TextRange, usize>,
+    /// The time of the disconnection specification of each guarded signal, by net;
+    /// under `NONE`, the one of `others` or `all`.
+    disconnects: HashMap<u32, i64>,
     bit_vector: DeclId,
     character: DeclId,
 }
@@ -1801,16 +1804,29 @@ impl<'a> Fx<'_, 'a, '_> {
                 .filter(|d| self.cx.std_name(*d).is_none())
                 .collect();
             let first = own.first().copied();
-            let fitting = own.into_iter().find(|d| {
-                let ret =
-                    (self.body_of(*d).ok()).and_then(|(file, b)| self.returned(ind, file, &b));
-                ret.is_some_and(|r| self.compatible(elem, &r))
-            });
+            let returns = |fx: &mut Self, d: &DeclId, ty: &Ty| {
+                let ret = (fx.body_of(*d).ok()).and_then(|(file, b)| fx.returned(ind, file, &b));
+                ret.is_some_and(|r| fx.compatible(ty, &r))
+            };
+            // A function that makes one value of the whole type: a record, or an array
+            // resolved as one value.
+            if ty.composite()
+                && ty.constrained()
+                && !ty.dynamic()
+                && let Some(f) = own.iter().find(|d| returns(self, d, ty))
+            {
+                out.push((off, ty.size(), *f));
+                return Ok(());
+            }
+            let fitting = own.into_iter().find(|d| returns(self, d, elem));
             let Some(f) = fitting.or(first) else {
                 return Ok(());
             };
             if elem.composite() {
-                return self.unsupported(ind, "a resolution function for a composite value");
+                return self.unsupported(
+                    ind,
+                    "a resolution function for the composite elements of an array",
+                );
             }
             out.extend((0..count).map(|i| (off + i * elem.size(), elem.size(), f)));
             return Ok(());
@@ -1874,7 +1890,8 @@ impl<'a> Fx<'_, 'a, '_> {
         if let Some(made) = self.cx.resolver_fns.get(&f) {
             return Ok(*made);
         }
-        let buf = self.cx.k.alloc(24) as usize;
+        // The count, the address of the values, then room for the result.
+        let mut buf = 0;
         let (_, id) = function(self.cx, NONE, |fx| {
             // `n` stands for the one actual: the drivers' values, passed below.
             let Some(c) = fx.overload(n, &[f], std::slice::from_ref(n))? else {
@@ -1883,6 +1900,10 @@ impl<'a> Fx<'_, 'a, '_> {
             let Some(Ty::Arr(a)) = c.4.first().cloned() else {
                 return fx.err(n, "a resolution function takes an array of values");
             };
+            if !a.elem.constrained() || a.elem.dynamic() {
+                return fx.unsupported(n, "a resolution function for values of this type");
+            }
+            buf = fx.cx.k.alloc(16 + a.elem.size().max(8) as usize) as usize;
             let count = fx.load_at(V::K(buf as i64), &Ty::Int(0));
             let values = fx.load_at(V::K(buf as i64 + 8), &Ty::Int(0));
             // From the left bound of the index subtype, as for any open array.
@@ -8237,6 +8258,32 @@ impl<'a> Fx<'_, 'a, '_> {
             | K::PACKAGE_INSTANTIATION_DECL
             | K::NAME
             | K::SELECTED_NAME => return Ok(()),
+            // `disconnect s : t after 5 ns;`: when a guarded assignment whose guard turns
+            // false stops driving `s`.
+            // shortcut: `others` and `all` hold for every guarded signal of the design
+            // declared after them, whatever its type; keep them by region if a design mixes them.
+            K::DISCONNECTION_SPEC => {
+                let Some(time) = after(n, K::AFTER_KW) else {
+                    return self.err(n, "a disconnection specification without a time");
+                };
+                let time = self.kint(&time)?;
+                let mut names = n
+                    .children_with_tokens()
+                    .take_while(|c| c.kind() != K::COLON);
+                let named: Vec<SyntaxNode> = names.by_ref().filter_map(|c| c.into_node()).collect();
+                if named.is_empty() {
+                    self.cx.disconnects.insert(NONE, time);
+                }
+                for name in named {
+                    // shortcut: by its name, as vfl gives no reference here (vfl PR 166).
+                    let key = identifier_key(&name.text().to_string()).to_string();
+                    match self.signal_named(n, &key)? {
+                        Some((net, _)) => self.cx.disconnects.insert(net, time),
+                        None => return self.err(&name, "expected a signal declared here"),
+                    };
+                }
+                return Ok(());
+            }
             _ => return self.unsupported(n, "this declaration"),
         }
         self.set_loc(n);
@@ -8268,6 +8315,9 @@ impl<'a> Fx<'_, 'a, '_> {
                     if let Some(init) = &init {
                         self.init_net(net, &ty, init)?;
                     }
+                    // A guarded signal: its drivers can be disconnected.
+                    self.cx.k.nets[net as usize].kind =
+                        has(n, K::BUS_KW) as u8 + 2 * has(n, K::REGISTER_KW) as u8;
                     let mut found = vec![];
                     self.resolutions(&ind, &ty, 0, &mut found)?;
                     for (off, size, f) in found {
@@ -8550,18 +8600,15 @@ impl<'a> Fx<'_, 'a, '_> {
             let net = self.cx.new_net(format!("{}/guard", self.cx.path), &ty)?;
             // vfl declares the implicit signal at the keyword `block`.
             let own = self.decl_at(&keyword).ok();
-            // In the condition of an inner block, `guard` is the guard of the outer one.
-            if let (Some(d), Some((_, outer, _))) = (own, self.cx.guard.clone()) {
+            // In the condition of an inner block, `guard` is the guard of the outer one,
+            // or a signal of that name.
+            let outer = match self.cx.guard.clone() {
+                Some((_, outer, _)) => Some((outer, 0)),
+                None => self.signal_named(n, "guard")?,
+            };
+            if let (Some(d), Some((net, off))) = (own, outer) {
                 let ty = ty.clone();
-                self.cx.define(
-                    d,
-                    Obj::Sig {
-                        net: outer,
-                        off: 0,
-                        ty,
-                    },
-                    false,
-                );
+                self.cx.define(d, Obj::Sig { net, off, ty }, false);
             }
             let drv = self.cx.k.add_driver(net);
             self.cx.k.drive(drv, 0, 1);
@@ -8666,16 +8713,36 @@ impl<'a> Fx<'_, 'a, '_> {
                     .any(|t| t.kind() == K::GUARDED_KW);
                 if guarded {
                     // `s <= guarded x;` assigns while the guard of the block is true.
-                    let Some((_, net, _)) = fx.cx.guard.clone() else {
-                        return fx.err(n, "a guarded assignment outside of a guarded block");
+                    let (net, off) = match fx.cx.guard.clone() {
+                        Some((_, net, _)) => (net, 0),
+                        None => fx.named_guard(n)?,
                     };
-                    fx.reads.push((net, 0, 1));
-                    let cur = fx.cx.k.nets[net as usize].cur as i64;
+                    fx.reads.push((net, off, 1));
+                    let cur = fx.cx.k.nets[net as usize].cur as i64 + off as i64;
                     let open = fx.load_at(V::K(cur), &fx.bool_ty());
-                    let (then, done) = (fx.b.create_block(), fx.b.create_block());
-                    fx.branch(open, then, done);
+                    let (then, quiet) = (fx.b.create_block(), fx.b.create_block());
+                    let done = fx.b.create_block();
+                    fx.branch(open, then, quiet);
                     fx.b.switch_to_block(then);
                     fx.stmt(n)?;
+                    fx.b.ins().jump(done, &[]);
+                    // While the guard is false, the driver of a guarded signal is
+                    // disconnected, after the time of its disconnection specification.
+                    fx.b.switch_to_block(quiet);
+                    let mut before = n.children_with_tokens().take_while(|c| c.kind() != K::LTE);
+                    let target = before.by_ref().filter_map(|c| c.into_node()).last();
+                    let target = match target {
+                        Some(t) => Some(fx.place(&t)?),
+                        None => None,
+                    };
+                    let kind = |s: u32| fx.cx.k.nets[s as usize].kind;
+                    if let Some((p, s)) = target.and_then(|p| p.sig.map(|s| (p, s)))
+                        && kind(s) != 0
+                    {
+                        let after = fx.cx.disconnects.get(&s).or(fx.cx.disconnects.get(&NONE));
+                        let after = V::K(after.copied().unwrap_or(0));
+                        fx.disconnect(n, &p, after, 0)?;
+                    }
                     fx.jump_to_new(done);
                 } else {
                     fx.stmt(n)?;
@@ -10116,9 +10183,6 @@ impl<'a> Fx<'_, 'a, '_> {
             .filter(|c| c.kind() == K::WAVEFORM_ELEMENT)
             .enumerate()
         {
-            let Some(value) = el.children().next() else {
-                continue;
-            };
             let delay = match after(&el, K::AFTER_KW) {
                 Some(d) => match self.expr(&d, None)? {
                     (Ty::Time, v) => v,
@@ -10126,10 +10190,79 @@ impl<'a> Fx<'_, 'a, '_> {
                 },
                 None => V::K(0),
             };
+            let flags = transport | ((i > 0) as i64) << 1;
+            // `s <= null after t;` disconnects the driver of a guarded signal.
+            if el.descendants_with_tokens().next().map(|t| t.kind()) == Some(K::NULL_KW)
+                || (el.first_token()).is_some_and(|t| t.kind() == K::NULL_KW)
+            {
+                self.disconnect(&el, p, delay, flags)?;
+                continue;
+            }
+            let Some(value) = el.children().next() else {
+                continue;
+            };
             let value = self.expr(&value, Some(&p.ty))?;
-            self.assign(&el, p, value, delay, transport | ((i > 0) as i64) << 1)?;
+            self.assign(&el, p, value, delay, flags)?;
         }
         Ok(())
+    }
+
+    /// A `null` transaction on the driver of a guarded signal, `delay` from now.
+    fn disconnect(&mut self, n: &SyntaxNode, p: &Place, delay: V, flags: i64) -> R<()> {
+        let Some(net) = p.sig.filter(|s| self.cx.k.nets[*s as usize].kind != 0) else {
+            return self.err(n, "`null` is for a signal declared `bus` or `register`");
+        };
+        let k = &mut self.cx.k;
+        let drv = *self.drv.entry(net).or_insert_with(|| k.add_driver(net));
+        let (_, off, len) = self.span(p, net);
+        self.cx.k.drive(drv, off as usize, (off + len) as usize);
+        let args = [V::K(drv as i64), delay, V::K(flags)];
+        self.call(rt::rt_disconnect as *const () as usize, &args);
+        Ok(())
+    }
+
+    /// The signal named `guard` that is visible at `n`, when no guarded block is around:
+    /// its net and where it lies in it.
+    fn named_guard(&mut self, n: &SyntaxNode) -> R<(u32, u32)> {
+        match self.signal_named(n, "guard")? {
+            Some(found) => Ok(found),
+            None => self.err(
+                n,
+                "a guarded assignment without a guard: no guarded block around it and no signal named `guard`",
+            ),
+        }
+    }
+
+    /// The signal called `name` declared around `n`, innermost first: its net and where
+    /// it lies in it. For names that the syntax implies, which have no reference.
+    fn signal_named(&mut self, n: &SyntaxNode, name: &str) -> R<Option<(u32, u32)>> {
+        let inner = [K::BLOCK_STMT, K::FOR_GENERATE_STMT, K::IF_GENERATE_STMT];
+        for region in n.ancestors() {
+            let own = |d: &SyntaxNode| {
+                (d.ancestors().skip(1))
+                    .take_while(|a| *a != region)
+                    .all(|a| !inner.contains(&a.kind()))
+            };
+            let signals = region
+                .descendants()
+                .filter(|d| d.kind() == K::SIGNAL_DECL && own(d));
+            for id in signals.flat_map(|d| {
+                child(&d, K::IDENT_LIST)
+                    .iter()
+                    .flat_map(idents)
+                    .collect::<Vec<_>>()
+            }) {
+                if &*identifier_key(id.text()) != name {
+                    continue;
+                }
+                let d = self.decl_at(&id)?;
+                if let Some(Obj::Sig { net, off, .. }) = self.cx.scope.get(&d).or(self.cx.global(d))
+                {
+                    return Ok(Some((*net, *off)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn assign(
@@ -10445,6 +10578,7 @@ pub fn build(
         vars: HashSet::new(),
         probe: None,
         parts: HashMap::new(),
+        disconnects: HashMap::new(),
         boolean: standard("boolean")?,
         bit: standard("bit")?,
         string: standard("string")?,

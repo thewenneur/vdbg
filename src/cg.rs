@@ -9659,10 +9659,16 @@ fn bit_string(text: &str) -> Option<Vec<char>> {
         'b' => 1,
         'o' => 3,
         'x' => 4,
+        // `12d"13"`: the number in binary, with as many bits as it needs.
+        'd' => 0,
         _ => return None,
     };
     let mut bits = vec![];
-    for c in digits.chars() {
+    if per == 0 {
+        let number: u128 = digits.replace('_', "").parse().ok()?;
+        bits = format!("{number:b}").chars().collect();
+    }
+    for c in digits.chars().filter(|_| per != 0) {
         match c.to_digit(1 << per) {
             Some(d) => bits.extend(
                 (0..per)
@@ -9920,5 +9926,7 @@ mod tests {
         assert_eq!(s("6x\"f\"").as_deref(), Some("001111"));
         assert_eq!(s("6sx\"f\"").as_deref(), Some("111111"));
         assert_eq!(s("o\"7\"").as_deref(), Some("111"));
+        assert_eq!(s("d\"1_0\"").as_deref(), Some("1010"));
+        assert_eq!(s("8d\"11\"").as_deref(), Some("00001011"));
     }
 }

@@ -329,8 +329,8 @@ the design.
   The ten test benches of OSVVM's UART verification component pass. Eight write the
   transcript file that GHDL writes; `Options1` and `Options2` have other times than
   GHDL's after a change of the baud rate (vdbg wakes `clk <= not clk after baud / 2`
-  when `baud` changes, as the LRM says; GHDL does not). The test bench
-  takes about 15 seconds to load.
+  when `baud` changes, as the LRM says; GHDL does not). `sh docs/osvvm-uart.sh` fetches
+  OsvvmLibraries 2026.09 and runs the ten. The test bench takes about 15 seconds to load.
 - Packages with generics (`package p is generic (...)`) and their instances
   (`package q is new work.p generic map (...)`), as design units and in a
   declarative part: each instance has its own constants, types and variables.

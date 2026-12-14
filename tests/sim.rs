@@ -568,6 +568,14 @@ fn expanded_names() {
     transcript("expanded_names", 0);
 }
 
+/// Forms met in the VHDL-93 conformance suite: an indexed call without arguments,
+/// enumeration indexes of a second dimension and of aggregate choices, `'base`, an
+/// access subtype with a constraint, named targets, `f.field`: the values of GHDL 4.1.
+#[test]
+fn name_forms() {
+    transcript("name_forms", 0);
+}
+
 /// Arrays of records with open elements.
 #[test]
 fn record_arrays() {

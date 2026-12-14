@@ -1,0 +1,20 @@
+# vsim -c -do do <tests>/name_forms.do <tests>
+-- Compiling entity nf1
+-- Compiling architecture a
+# Loading nf1
+# ** Note: table(2) = 2
+#    Time: 0 ns  Iteration: 0  Process: /nf1/line__30 File: <tests>/name_forms.vhd(43)
+# ** Note: grid = 31 10
+#    Time: 0 ns  Iteration: 0  Process: /nf1/line__30 File: <tests>/name_forms.vhd(46)
+# ** Note: low = truetruefalse
+#    Time: 0 ns  Iteration: 0  Process: /nf1/line__30 File: <tests>/name_forms.vhd(48)
+# ** Note: small'base'high = 2147483647, small'high = 10
+#    Time: 0 ns  Iteration: 0  Process: /nf1/line__30 File: <tests>/name_forms.vhd(49)
+# ** Note: four = 1256
+#    Time: 0 ns  Iteration: 0  Process: /nf1/line__30 File: <tests>/name_forms.vhd(52)
+# ** Note: p = '1''0'
+#    Time: 0 ns  Iteration: 0  Process: /nf1/line__30 File: <tests>/name_forms.vhd(54)
+# ** Note: n = 3, b = '0'
+#    Time: 0 ns  Iteration: 0  Process: /nf1/line__30 File: <tests>/name_forms.vhd(56)
+# ** Note: pair.a = 7
+#    Time: 0 ns  Iteration: 0  Process: /nf1/line__30 File: <tests>/name_forms.vhd(58)

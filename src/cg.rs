@@ -187,6 +187,9 @@ enum Obj {
     Mem(usize, Ty),
     /// An `out` or `inout` parameter: the address of the actual, computed by the calling code.
     At(V, Ty),
+    /// As `At`, with the address kept in memory (at this address): for a parameter of a
+    /// procedure that waits, since no value of the code survives a wait.
+    Via(usize, Ty),
     Sig {
         net: u32,
         off: u32,
@@ -579,6 +582,16 @@ fn whole(choices: &SyntaxNode) -> bool {
 }
 
 /// Expressions whose type comes from where they are used.
+/// Whether the subprogram with this body may wait: a procedure that waits, or calls one.
+fn may_wait(body: &SyntaxNode) -> bool {
+    body.children()
+        .next()
+        .is_some_and(|spec| spec.kind() == K::PROCEDURE_SPEC)
+        && body
+            .descendants()
+            .any(|c| matches!(c.kind(), K::WAIT_STMT | K::PROCEDURE_CALL_STMT))
+}
+
 fn needs_ctx(n: &SyntaxNode) -> bool {
     match n.kind() {
         K::AGGREGATE => true,
@@ -2772,12 +2785,12 @@ impl<'a> Fx<'_, 'a, '_> {
                 }
                 // A file is open or not as the simulation goes, wherever it was first used.
                 let is_file = matches!(&obj, Obj::Mem(_, Ty::File));
-                let run_time = matches!(obj, Obj::Sig { .. } | Obj::At(..))
+                let run_time = matches!(obj, Obj::Sig { .. } | Obj::At(..) | Obj::Via(..))
                     || matches!(obj, Obj::Mem(..)) && (is_file || self.cx.vars.contains(&d));
                 if let Some((local, tainted)) = &mut self.cx.probe {
                     *tainted |= run_time && !local.contains(&d);
                     // Its address is a value of the code around, which the code tried here cannot use.
-                    if matches!(obj, Obj::At(V::S(_), _)) && !local.contains(&d) {
+                    if matches!(obj, Obj::At(V::S(_), _) | Obj::Via(..)) && !local.contains(&d) {
                         return Err("not known at elaboration".into());
                     }
                 }
@@ -2792,6 +2805,10 @@ impl<'a> Fx<'_, 'a, '_> {
                         ..at(addr, &ty)
                     }),
                     Obj::At(addr, ty) => Ok(Place { addr, ..at(0, &ty) }),
+                    Obj::Via(cell, ty) => {
+                        let addr = self.load_at(V::K(cell as i64), &Ty::Int(0));
+                        Ok(Place { addr, ..at(0, &ty) })
+                    }
                     Obj::Sig { net, off, ty } => {
                         let cur = self.cx.k.nets[net as usize].cur as usize;
                         Ok(Place {
@@ -6205,6 +6222,16 @@ impl<'a> Fx<'_, 'a, '_> {
                             Obj::Mem(constant.unwrap(), ty)
                         }
                         V::K(k) if !ty.composite() => Obj::Const(k, ty),
+                        // In a procedure that may wait, the copy must last longer than the
+                        // statement: memory of this call site, as large as the largest value.
+                        _ if ty.dynamic() && may_wait(&body) => {
+                            let bytes = self.size_v(&ty);
+                            let cell = self.cx.k.alloc(16) as usize;
+                            let args = [V::K(cell as i64), bytes];
+                            let addr = self.call(rt::rt_keep as *const () as usize, &args);
+                            self.store(addr, 0, &ty, v);
+                            Obj::Via(cell, ty)
+                        }
                         _ if ty.dynamic() => {
                             let bytes = self.size_v(&ty);
                             let addr = self.temp_v(bytes);
@@ -6230,7 +6257,7 @@ impl<'a> Fx<'_, 'a, '_> {
             .iter()
             .map(|(_, obj, _)| match obj {
                 Obj::Const(k, ty) => (Some(ty.clone()), Some(*k)),
-                Obj::Mem(_, ty) | Obj::At(_, ty) | Obj::Sig { ty, .. } => {
+                Obj::Mem(_, ty) | Obj::At(_, ty) | Obj::Via(_, ty) | Obj::Sig { ty, .. } => {
                     (Some(ty.clone()).filter(|t| !t.dynamic()), None)
                 }
                 Obj::Prot(_) => (None, None),
@@ -6290,7 +6317,18 @@ impl<'a> Fx<'_, 'a, '_> {
         // minutes to compile: past a size, a call is one of a function, when it can be.
         let heavy = plain && !self.cx.inline.contains(&(key, owner.clone()));
         let recursive = inside.any(|f| f.facts == facts);
-        if apart.is_some() || recursive || heavy {
+        // A procedure that may wait and was given a value by its address in memory is
+        // expanded here: one compiled apart cannot wait.
+        let kept = bound.iter().any(|b| matches!(b.1, Obj::Via(..)));
+        if recursive {
+            for b in &mut bound {
+                if let Obj::Via(cell, ty) = &b.1 {
+                    let addr = self.load_at(V::K(*cell as i64), &Ty::Int(0));
+                    b.1 = Obj::At(addr, ty.clone());
+                }
+            }
+        }
+        if recursive || (apart.is_some() || heavy) && !kept {
             let made = match apart {
                 Some(i) => Ok(self.cx.apart[i].clone()),
                 // shortcut: a text of run-time length bound by name has no value to pass.
@@ -6321,9 +6359,7 @@ impl<'a> Fx<'_, 'a, '_> {
         // An `out` or `inout` actual whose address the code computes (`v(i)`): the address
         // does not survive a wait in the procedure, so the procedure works on a copy, given
         // back when it ends to the address kept in memory.
-        let waits = body
-            .descendants()
-            .any(|c| matches!(c.kind(), K::WAIT_STMT | K::PROCEDURE_CALL_STMT));
+        let waits = may_wait(&body);
         let mut copies = vec![];
         for (d, obj, variable) in bound {
             let (obj, variable) = match obj {
@@ -6335,6 +6371,12 @@ impl<'a> Fx<'_, 'a, '_> {
                     self.call(rt::rt_copy as *const () as usize, &args);
                     copies.push((cell, args[0], args[2]));
                     (Obj::Mem(copy as usize, ty), true)
+                }
+                // Of a size that the code computes (a slice): its address kept in memory.
+                Obj::At(addr @ V::S(_), ty) if waits => {
+                    let cell = self.cx.k.alloc(8) as usize;
+                    self.store(V::K(cell as i64), 0, &Ty::Int(0), addr);
+                    (Obj::Via(cell, ty), variable)
                 }
                 obj => (obj, variable),
             };
@@ -7572,7 +7614,7 @@ impl<'a> Fx<'_, 'a, '_> {
     ) -> R<Obj> {
         let aty = match &actual {
             Obj::Const(_, t) | Obj::Mem(_, t) | Obj::At(_, t) | Obj::Sig { ty: t, .. } => t,
-            Obj::Prot(_) => return Ok(actual),
+            Obj::Prot(_) | Obj::Via(..) => return Ok(actual),
         };
         let same_shape = ty.composite() == aty.composite();
         if !same_shape || ty.constrained() && ty.size() != aty.size() {
@@ -7598,7 +7640,7 @@ impl<'a> Fx<'_, 'a, '_> {
             Obj::Mem(a, _) => Obj::Mem(a, ty),
             Obj::At(a, _) => Obj::At(a, ty),
             Obj::Sig { net, off, .. } => Obj::Sig { net, off, ty },
-            prot @ Obj::Prot(_) => prot,
+            other @ (Obj::Prot(_) | Obj::Via(..)) => other,
         })
     }
 

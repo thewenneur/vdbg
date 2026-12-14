@@ -8,4 +8,6 @@ vsim -c dm1
 run 2 ns
 vsim -c ow1
 run 100 ns
+vsim -c ow2
+run 100 ns
 quit

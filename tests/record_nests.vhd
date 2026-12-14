@@ -118,3 +118,35 @@ begin
     wait;
   end process;
 end;
+library ieee; use ieee.std_logic_1164.all;
+entity ow2 is end;
+architecture a of ow2 is
+  signal clk : std_logic := '0';
+  signal n : integer := 2;
+  procedure send(signal c : in std_logic; d : in std_logic_vector) is
+  begin
+    wait until c = '1';
+    report "sent " & to_hstring(d) & " " & integer'image(d'length);
+    wait until c = '1';
+    report "again " & to_hstring(d);
+  end;
+  procedure recv(signal c : in std_logic; d : out std_logic_vector) is
+  begin
+    wait until c = '1';
+    d := (d'range => '1');
+  end;
+begin
+  clk <= not clk after 5 ns;
+  process
+    variable v : std_logic_vector(31 downto 0) := x"12345678";
+  begin
+    wait for 1 ns;
+    send(clk, v(n * 8 - 1 downto 0));
+    n <= 3; wait for 1 ns;
+    send(clk, v(n * 8 - 1 downto 0) xor x"0000FF");
+    recv(clk, v(n * 8 - 1 downto 8));
+    report to_hstring(v);
+    wait;
+  end process;
+  process begin wait for 7 ns; report "other " & integer'image(n) & to_string(clk); wait for 10 ns; report "other2 " & to_string(std_logic_vector'(x"AB") & clk); wait; end process;
+end;

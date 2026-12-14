@@ -2333,6 +2333,20 @@ pub extern "C" fn rt_index(pos: i64, len: i64, loc: i64) -> i64 {
     pos
 }
 
+/// Memory for a value that must outlive the statement (a parameter of a procedure that
+/// waits): `cell` holds the address and the size of what this call site was given last,
+/// which is given again when it is large enough.
+pub extern "C" fn rt_keep(cell: i64, bytes: i64) -> i64 {
+    // SAFETY: `cell` is 16 bytes that the compiler set aside, zeroed, for this call site.
+    let cell = unsafe { &mut *(cell as *mut [i64; 2]) };
+    if cell[1] < bytes.max(1) {
+        let size = (bytes.max(1) as usize).next_multiple_of(8);
+        cell[0] = Box::leak(vec![0u8; size].into_boxed_slice()).as_mut_ptr() as i64;
+        cell[1] = size as i64;
+    }
+    cell[0]
+}
+
 /// Memory that the code asked for a value whose size it computed, zeroed; `rt_tmp_free`
 /// gives it all back.
 pub extern "C" fn rt_tmp(bytes: i64) -> i64 {

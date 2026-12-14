@@ -1,5 +1,8 @@
 vlib work
-vcom -2008 $1/counter.vhd
+# The script knows its own name, and a `*` names files as a shell would.
+set SRC [file dirname [info script]]
+puts [file tail [info script]]/[expr {$SRC eq $1}]/[llength [glob $SRC/counter*.vhd]]
+vcom -2008 $SRC/count*.vhd
 vsim -c -debug -wlf all.waves counter_tb
 # What a wave.do saved by ModelSim holds: nothing of it stops a script.
 onerror {resume}

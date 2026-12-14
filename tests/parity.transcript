@@ -1,4 +1,6 @@
 # vsim -c -do do <tests>/parity.do <tests>
+# <tests>
+# parity.do/1/1
 -- Compiling entity counter
 -- Compiling architecture rtl
 -- Compiling entity counter_tb

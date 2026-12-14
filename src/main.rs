@@ -177,8 +177,7 @@ fn vlog(args: &[String]) -> Result<u8, String> {
         // Whatever the directory `vsim` runs in.
         options.push(format!("+incdir+{}", open(Path::new(dir))?.display()));
     }
-    let files = asked
-        .files
+    let files = wildcards(&asked.files)
         .iter()
         .map(|f| open(f))
         .collect::<Result<Vec<_>, _>>()?;
@@ -633,8 +632,7 @@ fn vcom(args: &[String]) -> Result<u8, String> {
         std::fs::canonicalize(path)
             .map_err(|e| format!("vcom: cannot open `{}`: {e}", path.display()))
     };
-    let files = asked
-        .files
+    let files = wildcards(&asked.files)
         .iter()
         .map(open)
         .collect::<Result<Vec<_>, _>>()?;
@@ -787,6 +785,22 @@ fn save_store(store: &wave::Store, file: &str) -> std::io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The files named, where `*.vhd` is every file of that name: a script has no shell to
+/// expand it, and ModelSim does it itself.
+fn wildcards(files: &[PathBuf]) -> Vec<PathBuf> {
+    let all = |f: &PathBuf| tcl::files(&f.to_string_lossy());
+    files.iter().flat_map(all).map(PathBuf::from).collect()
+}
+
+/// What a `-do` runs: a file is done as `do <file>`, so that it knows its own name
+/// (`info script`); anything else is commands.
+fn do_script(given: &String) -> String {
+    match Path::new(given).is_file() {
+        true => format!("do {{{given}}}"),
+        false => given.clone(),
+    }
 }
 
 /// A command for the wave view of the window; nothing without a window.
@@ -1070,8 +1084,7 @@ impl Session {
     /// `vsim [options] [top]`: loads the design of `top`. Gives the scripts of `-do`.
     fn vsim(&mut self, asked: cli::Vsim) -> Result<Vec<String>, String> {
         let console = asked.console || asked.batch;
-        let script = |cmd: &String| std::fs::read_to_string(cmd).unwrap_or_else(|_| cmd.clone());
-        let scripts: Vec<String> = asked.scripts.iter().map(script).collect();
+        let scripts: Vec<String> = asked.scripts.iter().map(do_script).collect();
         // What gives breakpoints in Questa, and a name of our own.
         self.debug |=
             asked.debug || asked.novopt || asked.voptargs.iter().any(|o| o.contains("+acc"));
@@ -1708,7 +1721,10 @@ impl tcl::Host for Session {
                     tcl.set(&(i + 1).to_string(), param);
                 }
                 // Its commands have shown their results already.
-                return Some(tcl.eval_top(self, &text).map(|_| String::new()));
+                let outer = std::mem::replace(&mut tcl.script, file.to_string());
+                let result = tcl.eval_top(self, &text).map(|_| String::new());
+                tcl.script = outer;
+                return Some(result);
             }
             ("onbreak", [handler]) => self.on_break = handler.to_string(),
             ("onbreak", []) => return Some(Ok(self.on_break.clone())),
@@ -2055,8 +2071,7 @@ fn run_project(args: &[String]) -> Result<u8, String> {
     let Some(asked) = cli::parse::<cli::Run>("run", args)? else {
         return Ok(0);
     };
-    let read = |cmd: &String| std::fs::read_to_string(cmd).unwrap_or_else(|_| cmd.clone());
-    let mut script: Vec<String> = asked.scripts.iter().map(read).collect();
+    let mut script: Vec<String> = asked.scripts.iter().map(do_script).collect();
     let generics =
         cli::generics(&asked.generics, &asked.forced).map_err(|e| format!("run: {e}"))?;
     let (top, plusargs) = (asked.top, asked.plusargs);

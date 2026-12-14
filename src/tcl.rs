@@ -47,14 +47,14 @@ enum Slot {
 }
 
 /// The commands of Tcl that this interpreter has.
-pub const COMMANDS: [&str; 62] = [
-    "dict", "scan", "open", "close", "gets", "read", "eof", "flush", "regexp", "regsub", "after",
-    "append", "array", "break", "catch", "cd", "clock", "concat", "continue", "error", "eval",
-    "exec", "exit", "expr", "file", "for", "foreach", "format", "global", "if", "incr", "info",
-    "join", "lappend", "lassign", "lindex", "linsert", "list", "llength", "lrange", "lreverse",
-    "lsearch", "lsort", "package", "proc", "puts", "pwd", "rename", "return", "set", "source",
-    "split", "string", "subst", "switch", "unset", "uplevel", "upvar", "variable", "while",
-    "lrepeat", "lreplace",
+pub const COMMANDS: [&str; 63] = [
+    "glob", "dict", "scan", "open", "close", "gets", "read", "eof", "flush", "regexp", "regsub",
+    "after", "append", "array", "break", "catch", "cd", "clock", "concat", "continue", "error",
+    "eval", "exec", "exit", "expr", "file", "for", "foreach", "format", "global", "if", "incr",
+    "info", "join", "lappend", "lassign", "lindex", "linsert", "list", "llength", "lrange",
+    "lreverse", "lsearch", "lsort", "package", "proc", "puts", "pwd", "rename", "return", "set",
+    "source", "split", "string", "subst", "switch", "unset", "uplevel", "upvar", "variable",
+    "while", "lrepeat", "lreplace",
 ];
 
 pub struct Interp {
@@ -71,6 +71,8 @@ pub struct Interp {
     pub echo: bool,
     /// The files that `open` returned, by channel name, and whether a read met their end.
     files: HashMap<String, (std::io::BufReader<std::fs::File>, bool)>,
+    /// The file that `source` or `do` is reading, as it was named: `info script`.
+    pub script: String,
 }
 
 impl Default for Interp {
@@ -83,6 +85,7 @@ impl Default for Interp {
             depth: 0,
             echo: true,
             files: HashMap::new(),
+            script: String::new(),
         }
     }
 }
@@ -130,6 +133,31 @@ pub fn list(text: &str) -> Result<Vec<String>, Flow> {
 }
 
 /// A list of these elements, quoted as Tcl quotes them.
+/// The files that a name with `*`, `?` or `[..]` in its last part stands for, in order;
+/// the name itself when it has none of them or when a file has that very name.
+// shortcut: wildcards in the file name only, not in the directories before it.
+pub fn files(pattern: &str) -> Vec<String> {
+    let path = std::path::Path::new(pattern);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !name.contains(['*', '?', '[']) || path.exists() {
+        return vec![pattern.to_string()];
+    }
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    let read = std::fs::read_dir(dir.unwrap_or(std::path::Path::new(".")));
+    let entries = read.into_iter().flatten().flatten();
+    let names = entries.filter_map(|e| e.file_name().into_string().ok());
+    let mut found: Vec<String> = names
+        .filter(|n| glob(name, n, false) && (name.starts_with('.') || !n.starts_with('.')))
+        .map(|n| dir.map_or(n.clone(), |d| d.join(&n).display().to_string()))
+        .collect();
+    found.sort();
+    // No file: the name as it is, for the error that says which.
+    if found.is_empty() {
+        return vec![pattern.to_string()];
+    }
+    found
+}
+
 pub fn join(items: &[String]) -> String {
     let quote = |(i, item): (usize, &String)| -> String {
         let braces = item.is_empty()
@@ -2030,7 +2058,8 @@ impl Interp {
                 "level" => Ok(self.level.to_string()),
                 "tclversion" => Ok("8.6".into()),
                 "patchlevel" => Ok("8.6.0".into()),
-                "script" | "nameofexecutable" | "hostname" => none,
+                "script" => Ok(self.script.clone()),
+                "nameofexecutable" | "hostname" => none,
                 other => error(format!("info {other} is not supported yet")),
             },
             ("file", 2..) => {
@@ -2089,6 +2118,21 @@ impl Interp {
                     other => error(format!("file {other} is not supported yet")),
                 }
             }
+            // `glob [-nocomplain] [--] pattern...`
+            ("glob", 1..) => {
+                let patterns = args.iter().filter(|a| !a.starts_with('-'));
+                let found: Vec<String> = (patterns.clone())
+                    .flat_map(|p| files(p))
+                    .filter(|f| std::path::Path::new(f).exists())
+                    .collect();
+                match found.is_empty() && arg(0) != "-nocomplain" {
+                    true => error(format!(
+                        "no files matched glob pattern \"{}\"",
+                        patterns.cloned().collect::<Vec<_>>().join(" ")
+                    )),
+                    false => Ok(join(&found)),
+                }
+            }
             ("pwd", 0) => match std::env::current_dir() {
                 Ok(dir) => Ok(dir.display().to_string()),
                 Err(e) => error(e.to_string()),
@@ -2101,7 +2145,12 @@ impl Interp {
                 )),
             },
             ("source", 1) => match std::fs::read_to_string(arg(0)) {
-                Ok(script) => self.eval(host, &script),
+                Ok(script) => {
+                    let outer = std::mem::replace(&mut self.script, arg(0).to_string());
+                    let result = self.eval(host, &script);
+                    self.script = outer;
+                    result
+                }
                 Err(e) => error(format!("couldn't read file \"{}\": {e}", arg(0))),
             },
             ("exec", 1..) => {

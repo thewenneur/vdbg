@@ -3138,13 +3138,13 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             K::LITERAL => self.literal(n, want),
             K::PHYSICAL_LITERAL => {
-                let unit = n
-                    .children()
-                    .last()
-                    .and_then(|u| last_ident(&u))
-                    .and_then(|t| unit_factor(&identifier_key(t.text())));
-                let Some(unit) = unit else {
-                    return self.unsupported(n, "this physical unit");
+                let name = n.children().last().and_then(|u| last_ident(&u));
+                let unit = match name.as_ref().and_then(|t| self.targets(t).first().copied()) {
+                    Some(d) => self.unit(d)?,
+                    None => match name.and_then(|t| unit_factor(&identifier_key(t.text()))) {
+                        Some(unit) => unit,
+                        None => return self.unsupported(n, "this physical unit"),
+                    },
                 };
                 let number = child(n, K::LITERAL).map_or(Ok(1.0), |l| {
                     l.text().to_string().replace('_', "").trim().parse::<f64>()
@@ -3193,10 +3193,7 @@ impl<'a> Fx<'_, 'a, '_> {
                             V::K(pos.ok_or("internal: literal not in its type")? as i64),
                         ))
                     }
-                    DeclKind::PhysicalUnit => match unit_factor(&decl.name) {
-                        Some(f) => Ok((Ty::Time, V::K(f))),
-                        None => self.unsupported(n, "this physical unit"),
-                    },
+                    DeclKind::PhysicalUnit => Ok((Ty::Time, V::K(self.unit(first)?))),
                     // A procedure of the same name may come first among the candidates.
                     DeclKind::Function | DeclKind::Alias | DeclKind::Procedure
                         if ids.iter().any(|d| {
@@ -3621,7 +3618,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 );
                 out
             }
-            (K::ABS_KW, Cls::Int) => match v {
+            (K::ABS_KW, Cls::Int | Cls::Time) => match v {
                 V::K(k) => V::K(k.wrapping_abs()),
                 V::S(s) => V::S(self.b.ins().iabs(s)),
             },
@@ -7299,6 +7296,25 @@ impl<'a> Fx<'_, 'a, '_> {
             rt::rt_file_open as *const () as usize,
             &[var, text, len, mode, V::K(loc)],
         ))
+    }
+
+    /// The number of primary units in the unit `d` of a physical type.
+    // shortcut: a value of any physical type is a `time`, so `'image` writes it in time
+    // units; give these types their own kind when a design prints them.
+    fn unit(&mut self, d: DeclId) -> R<i64> {
+        let decl = self.cx.decl(d)?;
+        if self.cx.std_name(d).is_some() {
+            return unit_factor(&decl.name).ok_or_else(|| "unknown unit of time".into());
+        }
+        let node = self.decl_node(decl, &[K::UNIT_DECL])?;
+        // `inch = 25400 um;`, or the primary unit.
+        let Some(of) = child(&node, K::PHYSICAL_LITERAL) else {
+            return Ok(1);
+        };
+        match self.in_file(decl.file, |fx| fx.expr(&of, None))? {
+            (_, V::K(units)) => Ok(units),
+            _ => self.err(&node, "a unit that is not a constant"),
+        }
     }
 
     /// The type of the values of the file `f`, when it is not a file of text.

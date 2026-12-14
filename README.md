@@ -522,8 +522,8 @@ nothing is silently ignored. The main gaps, in the order planned:
 1. Aggregates other than `(others => x)`, and signals, on arrays whose
    length is only known when the simulation runs
    (slices, variables, parameters, results, every operator and `&` work, inside
-   subprograms); binary files, `new` of an array with a descending
-   range that the type leaves open.
+   subprograms); binary files, an index, a slice or a bound of an array made
+   by `new` with a descending range that the type leaves open (its whole value works).
 2. In a subprogram that calls itself to a depth that only the running code
    decides: a `wait`, signal parameters.
 3. A protected object declared

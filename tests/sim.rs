@@ -467,6 +467,11 @@ fn text_values() {
     transcript("text_values", 0);
 }
 
+#[test]
+fn vc_ways() {
+    transcript("vc_ways", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

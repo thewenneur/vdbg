@@ -376,6 +376,9 @@ struct Cx<'a> {
     boolean: DeclId,
     bit: DeclId,
     string: DeclId,
+    /// The formals of calls being expanded that are given part by part: the association
+    /// that stands for the formal, and the variable of the call site.
+    parts: HashMap<vfl_syntax::TextRange, usize>,
     bit_vector: DeclId,
     character: DeclId,
 }
@@ -556,6 +559,13 @@ fn elements(call: &SyntaxNode) -> Vec<SyntaxNode> {
     child(call, K::ASSOCIATION_LIST)
         .map(|l| l.children().collect())
         .unwrap_or_default()
+}
+
+/// Whether an association of a call gives a part of a formal: `p(1) => a`.
+fn part_of_formal(e: &SyntaxNode) -> bool {
+    has(e, K::ARROW)
+        && e.parent().is_some_and(|p| p.kind() == K::ASSOCIATION_LIST)
+        && e.children().next().is_some_and(|f| f.kind() != K::NAME)
 }
 
 /// A subprogram specification, to match a declaration with its body.
@@ -2937,12 +2947,20 @@ impl<'a> Fx<'_, 'a, '_> {
                         kind == Some(DeclKind::Function)
                     });
                 // `x'attr(1)` for an attribute of the design: its value, indexed below.
-                let user = match head.children().next() {
+                let mut user = match head.children().next() {
                     Some(prefix) if head.kind() == K::ATTRIBUTE_NAME => {
                         self.user_attribute(&prefix, &attr_name(&head))?
                     }
                     _ => None,
                 };
+                if function && self.indexes_result(&ids, n) {
+                    // `f(1)`: the function called without arguments, then indexed.
+                    let (ty, addr) = self.call_function(&head, &ids, None, None)?;
+                    if !ty.composite() {
+                        return self.err(n, "no function accepts these arguments");
+                    }
+                    user = Some((ty, addr));
+                }
                 if user.is_none() && (function || head.kind() == K::ATTRIBUTE_NAME) {
                     let (ty, addr) = self.expr(n, None)?;
                     if !ty.composite() {
@@ -5515,6 +5533,10 @@ impl<'a> Fx<'_, 'a, '_> {
         want: Option<&Ty>,
     ) -> R<(Ty, V)> {
         let head = call.and_then(|c| c.children().next()).unwrap_or(n.clone());
+        if let Some(call) = call.filter(|c| self.indexes_result(ids, c)) {
+            let p = self.place(call)?;
+            return Ok(self.load(&p));
+        }
         self.on_object(&head, |fx| fx.call_function(n, ids, call, want))
     }
 
@@ -5845,6 +5867,15 @@ impl<'a> Fx<'_, 'a, '_> {
         // An enumeration literal of the same name (`Send`) is not what a call means.
         let named = named.map(|found| found.into_iter().filter(subprogram).collect::<Vec<_>>());
         named.filter(|found| !found.is_empty()).unwrap_or(vec![d])
+    }
+
+    /// Whether `f(1)` is an element of what `f` returns when called without arguments:
+    /// no function of that name takes this many, and one takes none.
+    fn indexes_result(&self, ids: &[DeclId], call: &SyntaxNode) -> bool {
+        let given = args(call).len();
+        given > 0
+            && !ids.iter().any(|d| self.takes(*d, given))
+            && ids.iter().any(|d| self.takes(*d, 0))
     }
 
     /// Whether the function `d` can be called with `given` arguments.
@@ -6411,10 +6442,23 @@ impl<'a> Fx<'_, 'a, '_> {
             for (i, e) in elements.iter().enumerate() {
                 let pos = match !operands && has(e, K::ARROW) {
                     true => {
-                        let name = identifier_key(&e.children().next()?.text().to_string());
-                        formals
+                        let formal = e.children().next()?;
+                        // `p(1) => a, p.low => b`: the association itself stands for the
+                        // parts of `p`, see `parts_in`.
+                        let whole = formal.kind() == K::NAME;
+                        let name = match whole {
+                            true => formal.text().to_string(),
+                            false => formal.first_token()?.text().to_string(),
+                        };
+                        let name = identifier_key(&name);
+                        let pos = formals
                             .iter()
-                            .position(|f| identifier_key(f.0.text()) == name)?
+                            .position(|f| identifier_key(f.0.text()) == name)?;
+                        if !whole {
+                            actuals.get_mut(pos)?.get_or_insert(e.clone());
+                            continue;
+                        }
+                        pos
                     }
                     false => i,
                 };
@@ -6563,7 +6607,113 @@ impl<'a> Fx<'_, 'a, '_> {
 
     /// Expands a call of a user subprogram in place: binds the parameters,
     /// then compiles the body here. A function's result is returned.
-    fn expand(
+    fn expand(&mut self, n: &SyntaxNode, c: Candidate) -> R<Option<(Ty, V)>> {
+        let parts = self.parts_in(&c)?;
+        let done = self.expand_whole(n, c);
+        for (at, ..) in &parts {
+            self.cx.parts.remove(at);
+        }
+        let done = done?;
+        for (_, addr, off, ty, actual) in parts.into_iter().filter(|p| p.3.is_some()) {
+            let (ty, p) = (ty.unwrap(), self.place(&actual)?);
+            if p.sig.is_some() || p.konst.is_some() {
+                return self.err(&actual, "this part of a parameter needs a variable");
+            }
+            // A composite value is its address.
+            let from = V::K((addr + off as usize) as i64);
+            let v = match ty.composite() {
+                true => from,
+                false => self.load_at(from, &ty),
+            };
+            self.store(p.addr, 0, &ty, v);
+        }
+        Ok(done)
+    }
+
+    /// `p(1) => a, p(2) => b`: a formal whose parts are given one by one is a variable of
+    /// this call site, filled here from the actuals. Returns, for each part, the
+    /// association that stands for the formal, the variable, and where and what to give
+    /// back to the actual after the call (a type for `out` and `inout` only).
+    /// shortcut: variables and constants of a size known when compiled; not signals.
+    #[allow(clippy::type_complexity)]
+    fn parts_in(
+        &mut self,
+        c: &Candidate,
+    ) -> R<Vec<(vfl_syntax::TextRange, usize, u32, Option<Ty>, SyntaxNode)>> {
+        let mut parts = vec![];
+        for (((id, decl), first), fty) in c.2.iter().zip(&c.3).zip(&c.4) {
+            let Some(first) = first.as_ref().filter(|a| part_of_formal(a)) else {
+                continue;
+            };
+            let at = first.text_range();
+            if self.cx.parts.contains_key(&at) {
+                continue;
+            }
+            if has(decl, K::SIGNAL_KW) || !fty.constrained() || fty.dynamic() {
+                return self.unsupported(first, "this formal given part by part");
+            }
+            let addr = self.cx.k.alloc(fty.size().max(1) as usize) as usize;
+            self.cx.parts.insert(at, addr);
+            let key = identifier_key(id.text()).to_string();
+            let list = first.parent().ok_or("internal: association without a list")?;
+            for e in list.children().filter(part_of_formal) {
+                let (Some(formal), Some(actual)) = (e.children().next(), e.children().last())
+                else {
+                    continue;
+                };
+                let named = formal.first_token().map(|t| identifier_key(t.text()).to_string());
+                if named.as_deref() != Some(key.as_str()) {
+                    continue;
+                }
+                let (off, ty) = self.part(fty, &formal)?;
+                if !has(decl, K::OUT_KW) {
+                    let (t, v) = self.expr(&actual, Some(&ty))?;
+                    self.same_size(&actual, &ty, &t)?;
+                    self.store(V::K(addr as i64), off as i64, &ty, v);
+                }
+                let back = (has(decl, K::OUT_KW) || has(decl, K::INOUT_KW)).then_some(ty);
+                parts.push((at, addr, off, back, actual));
+            }
+        }
+        Ok(parts)
+    }
+
+    /// Where the part `formal` (`p.low`, `p(1, 2)`, `p(1)(2)`) of a value of type `ty`
+    /// lies in it, and its type.
+    fn part(&mut self, ty: &Ty, formal: &SyntaxNode) -> R<(u32, Ty)> {
+        let Some(prefix) = formal.children().next().filter(|_| formal.kind() != K::NAME) else {
+            return Ok((0, ty.clone()));
+        };
+        let (mut off, mut ty) = self.part(ty, &prefix)?;
+        match (formal.kind(), &ty) {
+            (K::SELECTED_NAME, Ty::Rec(r)) => {
+                let key = last_ident(formal).map(|t| identifier_key(t.text()).to_string());
+                let field = r.fields.iter().find(|f| Some(f.0.to_string()) == key);
+                let Some(field) = field else {
+                    return self.err(formal, "no such element");
+                };
+                Ok((off + field.1, field.2.clone()))
+            }
+            (K::CALL_EXPR, Ty::Arr(_)) => {
+                for index in args(formal) {
+                    let Some(a) = ty.arr().cloned() else {
+                        return self.err(formal, "too many indexes");
+                    };
+                    let i = self.kint(&index)?;
+                    let pos = if a.down { a.left - i } else { i - a.left };
+                    if pos < 0 || pos >= a.len as i64 {
+                        return self.err(&index, "index out of range");
+                    }
+                    off += pos as u32 * a.elem.size();
+                    ty = a.elem.clone();
+                }
+                Ok((off, ty))
+            }
+            _ => self.unsupported(formal, "this formal"),
+        }
+    }
+
+    fn expand_whole(
         &mut self,
         n: &SyntaxNode,
         (file, body, formals, actuals, types): Candidate,
@@ -6576,7 +6726,7 @@ impl<'a> Fx<'_, 'a, '_> {
             && self.cx.cur_inst.get(&g) != Some(&inst)
         {
             let outer = self.cx.cur_inst.insert(g, inst);
-            let done = self.expand(n, (file, body, formals, actuals, types));
+            let done = self.expand_whole(n, (file, body, formals, actuals, types));
             match outer {
                 Some(o) => self.cx.cur_inst.insert(g, o),
                 None => self.cx.cur_inst.remove(&g),
@@ -6608,6 +6758,10 @@ impl<'a> Fx<'_, 'a, '_> {
                 None => {
                     let init = after(decl, K::COLON_EQ).ok_or("internal: no default")?;
                     self.in_file(file, |fx| fx.constant_inline(Some(fty), &init))?
+                }
+                // Given part by part: the variable that `parts_in` filled.
+                Some(a) if self.cx.parts.contains_key(&a.text_range()) => {
+                    Obj::Mem(self.cx.parts[&a.text_range()], fty.clone())
                 }
                 // A protected object is passed as itself.
                 Some(a) if matches!(fty, Ty::Prot(_)) => match self.protected(&a)? {
@@ -10183,6 +10337,7 @@ pub fn build(
         vl: vl::State::default(),
         vars: HashSet::new(),
         probe: None,
+        parts: HashMap::new(),
         boolean: standard("boolean")?,
         bit: standard("bit")?,
         string: standard("string")?,

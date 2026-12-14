@@ -4099,8 +4099,7 @@ fn instantiate(cx: &mut Cx, sc: &Scope, n: &VNode) -> R<()> {
             continue;
         };
         let arch = cx.find_arch(entity, None)?;
-        let integer =
-            |(name, v): (&String, &i64)| (name.to_lowercase(), Obj::Const(*v, WORD));
+        let integer = |(name, v): (&String, &i64)| (name.to_lowercase(), Obj::Const(*v, WORD));
         let wire = |(name, s): (&String, &Sig)| (name.to_lowercase(), (s.net, s.off, s.w));
         let (generics, wires) = (
             params.iter().map(integer).collect(),

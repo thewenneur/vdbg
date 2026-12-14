@@ -36,24 +36,24 @@ const UNCONSTRAINED: u32 = u32::MAX;
 /// An integer as the code keeps one, when its type does not matter.
 const WORD: Ty = Ty::Int(0, i64::MAX);
 /// `real`, which starts from the lowest number.
-const REAL: Ty = Ty::Real(f64::MIN.to_bits() as i64);
+const REAL: Ty = Ty::Real(f64::MIN.to_bits() as i64, f64::MAX.to_bits() as i64);
 /// An integer of any value: the result of a computation.
 const WIDE: Ty = Ty::Int(i64::MIN, i64::MAX);
 
 #[derive(Clone, Debug)]
 enum Ty {
     /// An enumeration type, by its declaration. One byte: the position. With the
-    /// position of the left bound of the subtype (the default value), which does not
-    /// make another type.
-    Enum(DeclId, u8),
+    /// positions of the bounds of the subtype (the left one is the default value; 0 and
+    /// 255 without a range), which do not make another type.
+    Enum(DeclId, u8, u8),
     /// An integer type, with the left bound of the subtype (the default value) and its
     /// right bound. Two of them are the same type when their left bounds are.
     Int(i64, i64),
     /// Femtoseconds.
     Time,
-    /// A floating point number: the bits of an `f64`. With the bits of the left bound of
-    /// the subtype (the default value), which does not make another type.
-    Real(i64),
+    /// A floating point number: the bits of an `f64`. With the bits of the bounds of the
+    /// subtype (the left one is the default value), which do not make another type.
+    Real(i64, i64),
     Arr(Rc<Arr>),
     Rec(Rc<Rec>),
     /// A text file: a handle, 0 when closed.
@@ -91,7 +91,7 @@ impl Ty {
     fn size(&self) -> u32 {
         match self {
             Ty::Enum(..) => 1,
-            Ty::Int(..) | Ty::Time | Ty::Real(_) | Ty::File | Ty::Acc(_) | Ty::Prot(_) => 8,
+            Ty::Int(..) | Ty::Time | Ty::Real(..) | Ty::File | Ty::Acc(_) | Ty::Prot(_) => 8,
             Ty::Arr(a) if a.dynamic != 0 => {
                 UNSIZED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // For whoever adds the missing support: where the size was asked for.
@@ -137,11 +137,11 @@ impl Ty {
 
     fn default_init(&self, buf: &mut [u8]) {
         match self {
-            Ty::Enum(_, left) => buf[0] = *left,
+            Ty::Enum(_, left, _) => buf[0] = *left,
             Ty::Int(left, _) => buf.copy_from_slice(&left.to_le_bytes()),
             Ty::Time => buf.copy_from_slice(&i64::MIN.to_le_bytes()),
             Ty::File | Ty::Acc(_) | Ty::Prot(_) => buf.fill(0),
-            Ty::Real(left) => buf.copy_from_slice(&left.to_le_bytes()),
+            Ty::Real(left, _) => buf.copy_from_slice(&left.to_le_bytes()),
             Ty::Arr(a) => buf
                 .chunks_mut(a.elem.size().max(1) as usize)
                 .for_each(|c| a.elem.default_init(c)),
@@ -155,12 +155,12 @@ impl Ty {
 impl PartialEq for Ty {
     fn eq(&self, other: &Ty) -> bool {
         match (self, other) {
-            (Ty::Enum(a, _), Ty::Enum(b, _))
+            (Ty::Enum(a, ..), Ty::Enum(b, ..))
             | (Ty::Acc(a), Ty::Acc(b))
             | (Ty::Prot(a), Ty::Prot(b)) => a == b,
             // As before a subtype kept its right bound.
             (Ty::Int(a, _), Ty::Int(b, _)) => a == b,
-            (Ty::Time, Ty::Time) | (Ty::Real(_), Ty::Real(_)) | (Ty::File, Ty::File) => true,
+            (Ty::Time, Ty::Time) | (Ty::Real(..), Ty::Real(..)) | (Ty::File, Ty::File) => true,
             (Ty::Arr(a), Ty::Arr(b)) => a == b,
             (Ty::Rec(a), Ty::Rec(b)) => a == b,
             _ => false,
@@ -702,8 +702,8 @@ impl<'a> Cx<'a> {
         match ty {
             Ty::Int(..) => Cls::Int,
             Ty::Time => Cls::Time,
-            Ty::Real(_) => Cls::Real,
-            Ty::Enum(d, _) => match self.std_name(*d) {
+            Ty::Real(..) => Cls::Real,
+            Ty::Enum(d, ..) => match self.std_name(*d) {
                 Some("boolean") => Cls::Bool,
                 Some("bit") => Cls::Bit,
                 Some("std_ulogic") => Cls::Logic,
@@ -881,7 +881,7 @@ impl<'a> Cx<'a> {
             (Cls::Logic | Cls::LVec | Cls::Uns | Cls::Sgn, _) => Kind::Logic,
             (Cls::Int, _) => Kind::Int,
             (Cls::Real, _) => Kind::Real,
-            (_, Ty::Enum(d, _)) => Kind::Enum(self.enum_table(*d)?),
+            (_, Ty::Enum(d, ..)) => Kind::Enum(self.enum_table(*d)?),
             (_, Ty::Rec(r)) => {
                 for (field, foff, fty) in &r.fields {
                     self.leaves(format!("{name}.{field}"), off + foff, fty, out)?;
@@ -2070,25 +2070,34 @@ impl<'a> Fx<'_, 'a, '_> {
         slot
     }
 
-    /// Stops the simulation when `v` is not a value of the integer subtype `target`:
-    /// two instructions, and a call that is made only to stop. Nothing for a value known
-    /// to fit: a constant in the range, or the object `value` when it is of that subtype.
-    // shortcut: scalars only; the elements of a composite value are not checked one by one.
+    /// Stops the simulation when `v` is not a value of the scalar subtype `target`: for
+    /// an integer or an enumeration, two instructions and a call that is made only to
+    /// stop. Nothing for a value known to fit: a constant in the range, or the object
+    /// `value` when it is of that subtype.
+    // shortcut: scalars only; the elements of a composite value are not checked one by
+    // one, nor are the subtypes of a physical type.
     fn in_range(&mut self, target: &Ty, value: Option<&SyntaxNode>, ty: &Ty, v: V) {
-        let (Ty::Int(left, right), false) = (target, self.cx.texts_only) else {
-            return;
-        };
-        let (lo, hi) = (*left.min(right), *left.max(right));
-        let known = match v {
-            V::K(k) => (lo..=hi).contains(&k),
-            // An object of the same subtype holds a value of it.
-            V::S(_) => {
-                let object = |n: &&SyntaxNode| matches!(n.kind(), K::NAME | K::SELECTED_NAME);
-                matches!(ty, Ty::Int(l, r) if (l, r) == (left, right))
-                    && value.filter(object).is_some()
+        let object = value.is_some_and(|n| matches!(n.kind(), K::NAME | K::SELECTED_NAME));
+        let (left, right) = match (target, ty) {
+            _ if self.cx.texts_only => return,
+            (Ty::Real(l, r), _) => {
+                // An object of the same subtype holds a value of it.
+                let same = matches!(ty, Ty::Real(a, b) if (a, b) == (l, r)) && object;
+                if !same && (*l, *r) != (f64::MIN.to_bits() as i64, f64::MAX.to_bits() as i64) {
+                    let args = [v, V::K(*l), V::K(*r), V::K(self.loc)];
+                    self.call(rt::rt_real_range as *const () as usize, &args);
+                }
+                return;
             }
+            (Ty::Int(l, r), Ty::Int(a, b)) if (a, b) == (l, r) && object => return,
+            (Ty::Enum(_, l, r), Ty::Enum(_, a, b)) if (a, b) == (l, r) && object => return,
+            (Ty::Int(l, r), _) => (*l, *r),
+            (Ty::Enum(_, l, r), _) => (*l as i64, *r as i64),
+            _ => return,
         };
-        if known || (lo, hi) == (i64::MIN, i64::MAX) {
+        let (lo, hi) = (left.min(right), left.max(right));
+        let whole = [(i64::MIN, i64::MAX), (0, 255)].contains(&(lo, hi));
+        if whole || matches!(v, V::K(k) if (lo..=hi).contains(&k)) {
             return;
         }
         let x = self.val(v);
@@ -2099,7 +2108,7 @@ impl<'a> Fx<'_, 'a, '_> {
         self.b.ins().brif(out, stop, &[], next, &[]);
         self.b.switch_to_block(stop);
         self.b.set_cold_block(stop);
-        let args = [V::S(x), V::K(*left), V::K(*right), V::K(self.loc)];
+        let args = [V::S(x), V::K(left), V::K(right), V::K(self.loc)];
         self.call(rt::rt_range as *const () as usize, &args);
         self.jump_to_new(next);
     }
@@ -2189,7 +2198,7 @@ impl<'a> Fx<'_, 'a, '_> {
     }
 
     fn bool_ty(&self) -> Ty {
-        Ty::Enum(self.cx.boolean, 0)
+        Ty::Enum(self.cx.boolean, 0, 255)
     }
 
     /// The type a type mark denotes.
@@ -2269,7 +2278,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 return fx.mark(full);
             };
             match def.kind() {
-                K::ENUM_TYPE_DEF => Ok(Ty::Enum(d, 0)),
+                K::ENUM_TYPE_DEF => Ok(Ty::Enum(d, 0, 255)),
                 K::PHYSICAL_TYPE_DEF => Ok(Ty::Time),
                 K::RANGE_TYPE_DEF => {
                     let Some(range) = def.descendants().find(|c| c.kind() == K::RANGE_EXPR) else {
@@ -2293,7 +2302,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         }
                         Ok((Ty::Int(..), V::K(left))) => Ok(Ty::Int(left, right)),
                         // shortcut: every floating point type is `real`, without its range.
-                        Ok((Ty::Real(_), _)) => Ok(REAL),
+                        Ok((Ty::Real(..), _)) => Ok(REAL),
                         _ => fx.unsupported(&def, "this range type"),
                     }
                 }
@@ -2368,12 +2377,12 @@ impl<'a> Fx<'_, 'a, '_> {
         };
         let mut ty = self.marked(&inner)?;
         // A subtype of an enumeration or of real starts from the left bound of its range.
-        if let (Ty::Enum(..) | Ty::Real(_), Some(_)) = (&ty, child(ind, K::RANGE_CONSTRAINT))
-            && let Ok((V::K(left), ..)) = self.range(ind)
+        if let (Ty::Enum(..) | Ty::Real(..), Some(_)) = (&ty, child(ind, K::RANGE_CONSTRAINT))
+            && let Ok((V::K(left), _, V::K(right))) = self.range(ind)
         {
             ty = match ty {
-                Ty::Enum(d, _) => Ty::Enum(d, left as u8),
-                _ => Ty::Real(left),
+                Ty::Enum(d, ..) => Ty::Enum(d, left as u8, right as u8),
+                _ => Ty::Real(left, right),
             };
         }
         if let (Ty::Int(..), Some(rc)) = (&ty, child(ind, K::RANGE_CONSTRAINT)) {
@@ -2667,7 +2676,9 @@ impl<'a> Fx<'_, 'a, '_> {
                     return self.err(n, "empty range");
                 };
                 // `bit range '0' to '1'`: the bounds are of the type that is named.
-                let mut marks = n.children().filter(|c| c.kind() != K::RESOLUTION_INDICATION);
+                let mut marks = n
+                    .children()
+                    .filter(|c| c.kind() != K::RESOLUTION_INDICATION);
                 let mark = marks.next().filter(|m| *m != inner);
                 let bounds: Vec<_> = inner.children().collect();
                 if let (K::RANGE_EXPR, Some(mark), [l, r]) = (inner.kind(), mark, &bounds[..])
@@ -2679,7 +2690,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 self.range(&inner)
             }
             K::NAME | K::SELECTED_NAME => match self.prefix_ty(n)? {
-                Ty::Enum(d, _) => match self.type_range(n)? {
+                Ty::Enum(d, ..) => match self.type_range(n)? {
                     // `subtype low is character range 'a' to 'd'`.
                     Some(range) => Ok(range),
                     None => Ok((V::K(0), false, V::K(self.cx.literals(d)?.len() as i64 - 1))),
@@ -2840,7 +2851,7 @@ impl<'a> Fx<'_, 'a, '_> {
             return Ok((track as i64, p));
         }
         let ty = match (toggle, calm) {
-            (true, _) => Ty::Enum(self.cx.bit, 0),
+            (true, _) => Ty::Enum(self.cx.bit, 0, 255),
             (_, Some(_)) => self.bool_ty(),
             _ => p.ty,
         };
@@ -3440,7 +3451,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         .decl(**d)
                         .filter(|x| x.kind == DeclKind::EnumLiteral);
                     let base = decl.and_then(|x| self.cx.an.base_type(x.subtype?));
-                    base.is_some_and(|b| want == Some(&Ty::Enum(b, 0)))
+                    base.is_some_and(|b| want == Some(&Ty::Enum(b, 0, 255)))
                 };
                 let first = ids.iter().find(literal).copied().unwrap_or(first);
                 let decl = self.cx.decl(first)?;
@@ -3453,14 +3464,14 @@ impl<'a> Fx<'_, 'a, '_> {
                         let bases: Vec<DeclId> = bases.collect();
                         let wanted = bases
                             .iter()
-                            .find(|b| want == Some(&Ty::Enum(**b, 0)))
+                            .find(|b| want == Some(&Ty::Enum(**b, 0, 255)))
                             .or(bases.first());
                         let Some(&base) = wanted else {
                             return self.err(n, "enumeration literal of unknown type");
                         };
                         let pos = self.cx.literals(base)?.iter().position(|l| *l == decl.name);
                         Ok((
-                            Ty::Enum(base, 0),
+                            Ty::Enum(base, 0, 255),
                             V::K(pos.ok_or("internal: literal not in its type")? as i64),
                         ))
                     }
@@ -3535,10 +3546,10 @@ impl<'a> Fx<'_, 'a, '_> {
                                 Ok((to, v))
                             }
                             (Ty::Time, Ty::Time) => Ok((to, v)),
-                            (Ty::Real(_), Ty::Int(..)) => {
+                            (Ty::Real(..), Ty::Int(..)) => {
                                 Ok((to, self.real(rt::R_FROM_INT, v, V::K(0))))
                             }
-                            (Ty::Int(..), Ty::Real(_)) => {
+                            (Ty::Int(..), Ty::Real(..)) => {
                                 let v = self.real(rt::R_TO_INT, v, V::K(0));
                                 self.in_range(&to, None, &WIDE, v);
                                 Ok((to, v))
@@ -3814,12 +3825,12 @@ impl<'a> Fx<'_, 'a, '_> {
             K::CHAR_LITERAL => {
                 // Without a type from the context: a character.
                 let d = match want.map(|w| w.arr().map_or(w, |a| &a.elem)) {
-                    Some(Ty::Enum(d, _)) => *d,
+                    Some(Ty::Enum(d, ..)) => *d,
                     None => self.cx.character,
                     _ => return self.err(n, "cannot tell the type of this character literal"),
                 };
                 match self.cx.literals(d)?.iter().position(|l| l == t.text()) {
-                    Some(pos) => Ok((Ty::Enum(d, 0), V::K(pos as i64))),
+                    Some(pos) => Ok((Ty::Enum(d, 0, 255), V::K(pos as i64))),
                     None => self.err(
                         n,
                         &format!("{} is not a value of the expected type", t.text()),
@@ -3842,7 +3853,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 };
                 let string = Arr {
                     base: self.cx.string,
-                    elem: Ty::Enum(self.cx.character, 0),
+                    elem: Ty::Enum(self.cx.character, 0, 255),
                     left: 1,
                     down: false,
                     len: 0,
@@ -3850,9 +3861,9 @@ impl<'a> Fx<'_, 'a, '_> {
                 };
                 // Next to a lone element, as in `"00" & bit`: an array of that element, of a type not known yet.
                 let lone = match want {
-                    Some(Ty::Enum(e, _)) => Some(Arr {
+                    Some(Ty::Enum(e, ..)) => Some(Arr {
                         base: *e,
-                        elem: Ty::Enum(*e, 0),
+                        elem: Ty::Enum(*e, 0, 255),
                         left: 0,
                         down: false,
                         len: 0,
@@ -3863,7 +3874,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 // Without a context, `b"1100" and b"1010"` are of `bit_vector`.
                 let bits = Arr {
                     base: self.cx.bit_vector,
-                    elem: Ty::Enum(self.cx.bit, 0),
+                    elem: Ty::Enum(self.cx.bit, 0, 255),
                     left: 0,
                     ..string.clone()
                 };
@@ -3876,7 +3887,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     .and_then(|w| w.arr())
                     .or(lone.as_ref())
                     .unwrap_or(alone);
-                let Ty::Enum(e, _) = a.elem else {
+                let Ty::Enum(e, ..) = a.elem else {
                     return self.err(
                         n,
                         "a string literal for an array whose elements are not characters",
@@ -4319,9 +4330,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 Ok((lt, self.ibin(op, lv, rv)))
             }
             (Cls::Int, Cls::Time) if op == Op::Mul => Ok((rt_, self.ibin(op, lv, rv))),
-            (Cls::Time, Cls::Time) if op == Op::Div => {
-                Ok((WIDE, self.ibin(op, lv, rv)))
-            }
+            (Cls::Time, Cls::Time) if op == Op::Div => Ok((WIDE, self.ibin(op, lv, rv))),
             _ if is_num && arith => {
                 // The result lengths of numeric_std; an integer operand has none of its own.
                 let la = if numeric(lc) {
@@ -4560,10 +4569,10 @@ impl<'a> Fx<'_, 'a, '_> {
         // A literal typed from a lone element (its base is the element type) yields to a real array type.
         let known = arrays
             .iter()
-            .find(|a| Ty::Enum(a.base, 0) != a.elem)
+            .find(|a| Ty::Enum(a.base, 0, 255) != a.elem)
             .or(arrays.first());
         // Two characters and nothing else to go by make a string.
-        let character = Ty::Enum(self.cx.character, 0);
+        let character = Ty::Enum(self.cx.character, 0, 255);
         let string = Arr {
             base: self.cx.string,
             elem: character.clone(),
@@ -4960,7 +4969,7 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             "length" | "left" | "right" | "high" | "low" => {
                 let ty = self.dim_ty(n, args)?;
-                if let (Ty::Int(..) | Ty::Real(_) | Ty::Time, Some((left, down, right))) =
+                if let (Ty::Int(..) | Ty::Real(..) | Ty::Time, Some((left, down, right))) =
                     (&ty, self.type_range(&prefix)?)
                 {
                     let v = match attr.as_str() {
@@ -5003,13 +5012,13 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                     (Ty::Int(left, _), "left") => int(*left),
                     (Ty::Enum(..), "left" | "low") => Ok((ty, V::K(0))),
-                    (Ty::Enum(d, _), "right" | "high") => {
+                    (Ty::Enum(d, ..), "right" | "high") => {
                         Ok((ty.clone(), V::K(self.cx.literals(*d)?.len() as i64 - 1)))
                     }
                     (Ty::Time, "left" | "low") => Ok((ty, V::K(i64::MIN))),
                     (Ty::Time, "right" | "high") => Ok((ty, V::K(i64::MAX))),
-                    (Ty::Real(_), "left" | "low") => Ok((ty, V::K(f64::MIN.to_bits() as i64))),
-                    (Ty::Real(_), "right" | "high") => Ok((ty, V::K(f64::MAX.to_bits() as i64))),
+                    (Ty::Real(..), "left" | "low") => Ok((ty, V::K(f64::MIN.to_bits() as i64))),
+                    (Ty::Real(..), "right" | "high") => Ok((ty, V::K(f64::MAX.to_bits() as i64))),
                     _ => self.unsupported(n, &format!("'{attr} of this type")),
                 }
             }
@@ -5117,9 +5126,9 @@ impl<'a> Fx<'_, 'a, '_> {
                 let (text, v) = self.expr(arg, None)?;
                 let kind = match &ty {
                     Ty::Int(..) => -1,
-                    Ty::Real(_) => -2,
+                    Ty::Real(..) => -2,
                     Ty::Time => -3,
-                    Ty::Enum(d, _) => self.cx.enum_table(*d)? as i64,
+                    Ty::Enum(d, ..) => self.cx.enum_table(*d)? as i64,
                     _ => return self.unsupported(n, "'value of this type"),
                 };
                 let len = self.size_v(&text);
@@ -5186,7 +5195,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), data, text.len()) };
                 let string = Arr {
                     base: self.cx.string,
-                    elem: Ty::Enum(self.cx.character, 0),
+                    elem: Ty::Enum(self.cx.character, 0, 255),
                     left: 1,
                     down: false,
                     len: text.len() as u32,
@@ -5587,7 +5596,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 let logic = (self.cx.an.decls())
                     .find(|(id, d)| d.name == "std_ulogic" && self.cx.std_name(*id).is_some())
                     .filter(|_| needs_ctx(&args[0]));
-                let hint = logic.map(|(id, _)| Ty::Enum(id, 0));
+                let hint = logic.map(|(id, _)| Ty::Enum(id, 0, 255));
                 let (ty, v) = self.expr(&args[0], hint.as_ref())?;
                 let v = match &ty {
                     Ty::Int(..) => v,
@@ -7676,7 +7685,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     let (ty, v) = self.expr(arg, None)?;
                     let (how_ty, how) = self.expr(how, None)?;
                     let f = match (&ty, &how_ty) {
-                        (Ty::Real(_), Ty::Int(..)) => rt::rt_msg_real_digits as *const () as usize,
+                        (Ty::Real(..), Ty::Int(..)) => rt::rt_msg_real_digits as *const () as usize,
                         (Ty::Time, Ty::Time) => rt::rt_msg_time_unit as *const () as usize,
                         _ => return self.unsupported(n, "`to_string` with these arguments"),
                     };
@@ -7724,15 +7733,19 @@ impl<'a> Fx<'_, 'a, '_> {
                                 &[at, V::K(1), V::K(0)],
                             )
                         }
-                        (_, Ty::Enum(d, _)) => {
+                        (_, Ty::Enum(d, ..)) => {
                             let table = self.cx.enum_table(*d)?;
                             self.call(
                                 rt::rt_msg_enum as *const () as usize,
                                 &[v, V::K(table as i64)],
                             )
                         }
-                        (_, Ty::Arr(a)) if matches!(a.elem, Ty::Enum(..)) && name == "to_string" => {
-                            let Ty::Enum(e, _) = a.elem else { unreachable!() };
+                        (_, Ty::Arr(a))
+                            if matches!(a.elem, Ty::Enum(..)) && name == "to_string" =>
+                        {
+                            let Ty::Enum(e, ..) = a.elem else {
+                                unreachable!()
+                            };
                             let table = self.cx.enum_table(e)?;
                             self.call(
                                 rt::rt_msg_chars as *const () as usize,
@@ -7772,7 +7785,7 @@ impl<'a> Fx<'_, 'a, '_> {
             let pending = self.text_call.replace(n.text_range());
             self.cx.wanted = Some(Ty::Arr(Rc::new(Arr {
                 base: self.cx.string,
-                elem: Ty::Enum(self.cx.character, 0),
+                elem: Ty::Enum(self.cx.character, 0, 255),
                 left: 1,
                 down: false,
                 len: UNCONSTRAINED,
@@ -7790,7 +7803,7 @@ impl<'a> Fx<'_, 'a, '_> {
             return done.map(|_| ());
         }
         // A bare character literal is a character.
-        let character = Ty::Enum(self.cx.character, 0);
+        let character = Ty::Enum(self.cx.character, 0, 255);
         let bare = tokens(n).any(|t| t.kind() == K::CHAR_LITERAL);
         let (ty, v) = self.expr(n, bare.then_some(&character))?;
         match (self.cx.cls(&ty), &ty) {
@@ -7798,7 +7811,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 let bytes = self.size_v(&ty);
                 self.call(rt::rt_msg_str as *const () as usize, &[v, bytes])
             }
-            (_, Ty::Enum(d, _)) if *d == self.cx.character => {
+            (_, Ty::Enum(d, ..)) if *d == self.cx.character => {
                 self.call(rt::rt_msg_code as *const () as usize, &[v])
             }
             _ => return self.err(n, "expected a string"),
@@ -7819,7 +7832,7 @@ impl<'a> Fx<'_, 'a, '_> {
         );
         let ty = Ty::Arr(Rc::new(Arr {
             base: self.cx.string,
-            elem: Ty::Enum(self.cx.character, 0),
+            elem: Ty::Enum(self.cx.character, 0, 255),
             left: 0,
             down: false,
             len: 0,
@@ -7968,7 +7981,7 @@ impl<'a> Fx<'_, 'a, '_> {
             return Ok(None);
         };
         let ty = self.in_file(file, |fx| fx.marked(&of))?;
-        let character = Ty::Enum(self.cx.character, 0);
+        let character = Ty::Enum(self.cx.character, 0, 255);
         let text = matches!(&ty, Ty::Arr(a) if a.elem == character && !ty.constrained());
         Ok((!text).then_some(ty))
     }
@@ -8016,7 +8029,7 @@ impl<'a> Fx<'_, 'a, '_> {
     /// Appends a value's text, as textio writes it, to the kernel's message buffer.
     fn text(&mut self, n: &SyntaxNode, hex: bool) -> R<()> {
         // A bare character literal is a character.
-        let character = Ty::Enum(self.cx.character, 0);
+        let character = Ty::Enum(self.cx.character, 0, 255);
         if self.text_param(n).is_some()
             || self.dynamic_text(n)
             || n.kind() == K::QUALIFIED_EXPR
@@ -8037,10 +8050,10 @@ impl<'a> Fx<'_, 'a, '_> {
                 rt::rt_msg_vec as *const () as usize,
                 &[v, len, V::K(hex as i64)],
             ),
-            (_, Ty::Enum(d, _)) if *d == self.cx.character => {
+            (_, Ty::Enum(d, ..)) if *d == self.cx.character => {
                 self.call(rt::rt_msg_code as *const () as usize, &[v])
             }
-            (_, Ty::Enum(d, _)) => {
+            (_, Ty::Enum(d, ..)) => {
                 let table = self.cx.enum_table(*d)?;
                 self.call(
                     rt::rt_msg_char as *const () as usize,
@@ -8052,7 +8065,9 @@ impl<'a> Fx<'_, 'a, '_> {
                 self.call(rt::rt_msg_str as *const () as usize, &[v, len])
             }
             (_, Ty::Arr(a)) if matches!(a.elem, Ty::Enum(..)) => {
-                let Ty::Enum(e, _) = a.elem else { unreachable!() };
+                let Ty::Enum(e, ..) = a.elem else {
+                    unreachable!()
+                };
                 let table = self.cx.enum_table(e)?;
                 self.call(
                     rt::rt_msg_chars as *const () as usize,
@@ -8132,7 +8147,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 }
                 match &p.ty {
                     Ty::Arr(a) => {
-                        let Ty::Enum(e, _) = a.elem else {
+                        let Ty::Enum(e, ..) = a.elem else {
                             return self.unsupported(n, "reading a value of this type");
                         };
                         let table = self.cx.enum_table(e)?;
@@ -8145,11 +8160,11 @@ impl<'a> Fx<'_, 'a, '_> {
                         ];
                         self.call(rt::rt_line_read_vec as *const () as usize, &args);
                     }
-                    Ty::Int(..) | Ty::Enum(..) | Ty::Real(_) | Ty::Time => {
+                    Ty::Int(..) | Ty::Enum(..) | Ty::Real(..) | Ty::Time => {
                         let (kind, table) = match &p.ty {
-                            Ty::Enum(e, _) if *e == self.cx.character => (0, 0),
-                            Ty::Enum(e, _) => (2, self.cx.enum_table(*e)?),
-                            Ty::Real(_) => (3, 0),
+                            Ty::Enum(e, ..) if *e == self.cx.character => (0, 0),
+                            Ty::Enum(e, ..) => (2, self.cx.enum_table(*e)?),
+                            Ty::Real(..) => (3, 0),
                             Ty::Time => (4, 0),
                             _ => (1, 0),
                         };
@@ -8253,8 +8268,8 @@ impl<'a> Fx<'_, 'a, '_> {
     fn folded(obj: Obj) -> Obj {
         match obj {
             // SAFETY: the code that just ran stored the scalar at `addr`.
-            Obj::Mem(addr, Ty::Enum(d, _)) => {
-                Obj::Const(unsafe { *(addr as *const u8) } as i64, Ty::Enum(d, 0))
+            Obj::Mem(addr, Ty::Enum(d, ..)) => {
+                Obj::Const(unsafe { *(addr as *const u8) } as i64, Ty::Enum(d, 0, 255))
             }
             Obj::Mem(addr, ty) if !ty.composite() => {
                 Obj::Const(unsafe { *(addr as *const i64) }, ty)
@@ -8553,10 +8568,12 @@ impl<'a> Fx<'_, 'a, '_> {
                 let x: f64 = digits.parse().map_err(|_| "expected a time, as 10ns")?;
                 Ok(Obj::Const((x * unit).round() as i64, Ty::Time))
             }
-            (_, Ty::Enum(d, _)) => Ok(Obj::Const(literal(self, *d, bare)?, ty.clone())),
+            (_, Ty::Enum(d, ..)) => Ok(Obj::Const(literal(self, *d, bare)?, ty.clone())),
             // A string, or a vector written as its elements: `0101`.
             (_, Ty::Arr(a)) if matches!(a.elem, Ty::Enum(..)) => {
-                let Ty::Enum(d, _) = a.elem else { unreachable!() };
+                let Ty::Enum(d, ..) = a.elem else {
+                    unreachable!()
+                };
                 let values = if d == self.cx.character {
                     // shortcut: the characters of Latin-1, each one byte.
                     bare.chars()
@@ -8786,6 +8803,10 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                 }
                 match sens {
+                    Some(_) if !fx.resumes.is_empty() => fx.err(
+                        n,
+                        "a process with a sensitivity list cannot wait, also in a procedure it calls",
+                    ),
                     Some(list) => {
                         let edge = if list.is_some() { fx.clock_edge(n) } else { None };
                         let list = list.unwrap_or_else(|| std::mem::take(&mut fx.reads));
@@ -10109,6 +10130,9 @@ impl<'a> Fx<'_, 'a, '_> {
                 Ok(())
             }
             K::WAIT_STMT => {
+                if self.frames.iter().any(|f| f.ret.is_some()) {
+                    return self.err(n, "a function cannot wait, also in a procedure it calls");
+                }
                 let mut sens = None;
                 if let Some(list) = child(n, K::SENSITIVITY_LIST) {
                     let mark = self.reads.len();
@@ -10375,6 +10399,7 @@ impl<'a> Fx<'_, 'a, '_> {
     }
 
     fn waveform(&mut self, p: &Place, w: &SyntaxNode, transport: i64) -> R<()> {
+        let mut last = None;
         for (i, el) in w
             .children()
             .filter(|c| c.kind() == K::WAVEFORM_ELEMENT)
@@ -10388,6 +10413,12 @@ impl<'a> Fx<'_, 'a, '_> {
                 None => V::K(0),
             };
             let flags = transport | ((i > 0) as i64) << 1;
+            // The times of a waveform go up; checked here when they are known.
+            if let (V::K(now), Some(before)) = (delay, last.replace(delay))
+                && matches!(before, V::K(b) if b >= now)
+            {
+                return self.err(&el, "the times of a waveform must go up");
+            }
             // `s <= null after t;` disconnects the driver of a guarded signal.
             if el.descendants_with_tokens().next().map(|t| t.kind()) == Some(K::NULL_KW)
                 || (el.first_token()).is_some_and(|t| t.kind() == K::NULL_KW)

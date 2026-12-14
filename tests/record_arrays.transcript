@@ -1,0 +1,14 @@
+# vsim -c -do do <tests>/record_arrays.do <tests>
+-- Compiling package rr_pkg
+-- Compiling package body rr_pkg
+-- Compiling entity rr_ctl
+-- Compiling architecture a
+-- Compiling entity rr1
+-- Compiling architecture a
+# Loading rr1
+# ** Note: 114
+#    Time: 1 ns  Iteration: 0  Process: /rr1/u/line__34 File: <tests>/record_arrays.vhd(37)
+# ** Note: A5 1 2
+#    Time: 2 ns  Iteration: 0  Process: /rr1/u/line__34 File: <tests>/record_arrays.vhd(38)
+# ** Note: A500
+#    Time: 3 ns  Iteration: 0  Process: /rr1/line__48 File: <tests>/record_arrays.vhd(48)

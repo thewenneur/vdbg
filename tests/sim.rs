@@ -489,6 +489,19 @@ fn lib_names() {
     transcript("lib_names", 0);
 }
 
+/// Two instances of a generic package in one design: signals, and calls told apart by
+/// the type of an object.
+#[test]
+fn instance_ways() {
+    transcript("instance_ways", 0);
+}
+
+/// Arrays of records with open elements.
+#[test]
+fn record_arrays() {
+    transcript("record_arrays", 0);
+}
+
 /// Real signals: examined, forced, and written to the waveform file.
 #[test]
 fn reals() {

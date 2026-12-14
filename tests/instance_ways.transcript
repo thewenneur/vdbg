@@ -1,0 +1,33 @@
+# vsim -c -do do <tests>/instance_ways.do <tests>
+-- Compiling package iw_sig
+-- Compiling entity iw_drv
+-- Compiling architecture a
+-- Compiling entity iw1
+-- Compiling architecture a
+-- Compiling package iw_box
+-- Compiling package body iw_box
+-- Compiling package iw_ints
+-- Compiling package iw_bits
+-- Compiling package iw_rec
+-- Compiling entity iw2
+-- Compiling architecture a
+# Loading iw1
+# ** Note: '1''U' 1111 11111111 '1''0''0''1'
+#    Time: 5 ns  Iteration: 0  Process: /iw1/line__27 File: <tests>/instance_ways.vhd(29)
+# Loading iw2
+# ** Note: ints is box 1
+#    Time: 0 ns  Iteration: 0  Process: /iw2/line__72 File: <tests>/instance_ways.vhd(47)
+# ** Note: bits is box 1
+#    Time: 0 ns  Iteration: 0  Process: /iw2/line__72 File: <tests>/instance_ways.vhd(47)
+# ** Note: more bits is box 2
+#    Time: 1 ns  Iteration: 0  Process: /iw2/line__72 File: <tests>/instance_ways.vhd(47)
+# ** Note: in a record is box 3
+#    Time: 1 ns  Iteration: 0  Process: /iw2/line__72 File: <tests>/instance_ways.vhd(47)
+# ** Note: box 1 takes 7
+#    Time: 2 ns  Iteration: 0  Process: /iw2/line__72 File: <tests>/instance_ways.vhd(52)
+# ** Note: box 2 takes 1010
+#    Time: 2 ns  Iteration: 0  Process: /iw2/line__72 File: <tests>/instance_ways.vhd(52)
+# ** Note: box 3 takes 11
+#    Time: 2 ns  Iteration: 0  Process: /iw2/line__72 File: <tests>/instance_ways.vhd(52)
+# ** Note: 1 2 2
+#    Time: 2 ns  Iteration: 0  Process: /iw2/line__72 File: <tests>/instance_ways.vhd(82)

@@ -561,6 +561,13 @@ fn range_checks() {
     transcript("range_checks", 3);
 }
 
+/// Names expanded with an entity, an architecture, a block, a process, a loop or a
+/// subprogram, and conversions on the formals of a call: the same values as GHDL 4.1.
+#[test]
+fn expanded_names() {
+    transcript("expanded_names", 0);
+}
+
 /// Arrays of records with open elements.
 #[test]
 fn record_arrays() {

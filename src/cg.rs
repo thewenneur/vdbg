@@ -6450,10 +6450,20 @@ impl<'a> Fx<'_, 'a, '_> {
                             true => formal.text().to_string(),
                             false => formal.first_token()?.text().to_string(),
                         };
-                        let name = identifier_key(&name);
-                        let pos = formals
-                            .iter()
-                            .position(|f| identifier_key(f.0.text()) == name)?;
+                        let named = |name: &str| {
+                            let name = identifier_key(name);
+                            formals
+                                .iter()
+                                .position(|f| identifier_key(f.0.text()) == name)
+                        };
+                        // `to_real(p) => a`: a conversion of the formal `p`.
+                        let converted = || match &args(&formal)[..] {
+                            [of] if formal.kind() == K::CALL_EXPR && of.kind() == K::NAME => {
+                                named(&of.text().to_string())
+                            }
+                            _ => None,
+                        };
+                        let pos = named(&name).or_else(converted)?;
                         if !whole {
                             actuals.get_mut(pos)?.get_or_insert(e.clone());
                             continue;
@@ -6614,10 +6624,43 @@ impl<'a> Fx<'_, 'a, '_> {
             self.cx.parts.remove(at);
         }
         let done = done?;
-        for (_, addr, off, ty, actual) in parts.into_iter().filter(|p| p.3.is_some()) {
+        for (_, addr, off, ty, actual, conversion) in parts.into_iter().filter(|p| p.3.is_some()) {
+            // `p => f(a)`, on the way back: `a` is the variable.
+            let head = actual.children().next().and_then(|h| last_ident(&h));
+            let converts = head.map(|t| self.targets(&t)).is_some_and(|ids| {
+                let kind = |d: &DeclId| self.cx.an.decl(*d).map(|x| x.kind);
+                let callable = [DeclKind::Function, DeclKind::Type, DeclKind::Subtype];
+                !ids.is_empty()
+                    && ids
+                        .iter()
+                        .all(|d| kind(d).is_some_and(|k| callable.contains(&k)))
+            });
+            let actual = match &args(&actual)[..] {
+                [inner] if actual.kind() == K::CALL_EXPR && converts => inner.clone(),
+                _ => actual,
+            };
             let (ty, p) = (ty.unwrap(), self.place(&actual)?);
             if p.sig.is_some() || p.konst.is_some() {
                 return self.err(&actual, "this part of a parameter needs a variable");
+            }
+            if let Some(formal) = conversion {
+                // `f(p) => a`: `a` takes `f` of what the procedure left in `p`.
+                // shortcut: a function; add conversions to a type when a design has them.
+                let head = formal.children().next().and_then(|h| last_ident(&h));
+                let ids = head.map(|t| self.targets(&t)).unwrap_or_default();
+                self.passed = Some(Obj::Mem(addr, ty));
+                let found = self.overload(&formal, &ids, std::slice::from_ref(&formal));
+                let value = match found {
+                    Ok(Some(c)) => self.expand(&formal, c),
+                    _ => self.unsupported(&formal, "this conversion of a formal"),
+                };
+                self.passed = None;
+                let Some((t, v)) = value? else {
+                    return self.err(&formal, "a conversion returns a value");
+                };
+                self.same_size(&actual, &p.ty, &t)?;
+                self.store(p.addr, 0, &p.ty, v);
+                continue;
             }
             // A composite value is its address.
             let from = V::K((addr + off as usize) as i64);
@@ -6639,7 +6682,16 @@ impl<'a> Fx<'_, 'a, '_> {
     fn parts_in(
         &mut self,
         c: &Candidate,
-    ) -> R<Vec<(vfl_syntax::TextRange, usize, u32, Option<Ty>, SyntaxNode)>> {
+    ) -> R<
+        Vec<(
+            vfl_syntax::TextRange,
+            usize,
+            u32,
+            Option<Ty>,
+            SyntaxNode,
+            Option<SyntaxNode>,
+        )>,
+    > {
         let mut parts = vec![];
         for (((id, decl), first), fty) in c.2.iter().zip(&c.3).zip(&c.4) {
             let Some(first) = first.as_ref().filter(|a| part_of_formal(a)) else {
@@ -6655,24 +6707,34 @@ impl<'a> Fx<'_, 'a, '_> {
             let addr = self.cx.k.alloc(fty.size().max(1) as usize) as usize;
             self.cx.parts.insert(at, addr);
             let key = identifier_key(id.text()).to_string();
-            let list = first.parent().ok_or("internal: association without a list")?;
+            let list = first
+                .parent()
+                .ok_or("internal: association without a list")?;
             for e in list.children().filter(part_of_formal) {
                 let (Some(formal), Some(actual)) = (e.children().next(), e.children().last())
                 else {
                     continue;
                 };
-                let named = formal.first_token().map(|t| identifier_key(t.text()).to_string());
-                if named.as_deref() != Some(key.as_str()) {
+                let named = |n: &SyntaxNode| {
+                    (n.first_token()).is_some_and(|t| *identifier_key(t.text()) == *key)
+                };
+                // A part of the formal, or a conversion of the whole of it.
+                let of = args(&formal).into_iter().next().filter(|_| !named(&formal));
+                if !named(of.as_ref().unwrap_or(&formal)) {
                     continue;
                 }
-                let (off, ty) = self.part(fty, &formal)?;
+                let (off, ty) = match of {
+                    Some(_) => (0, fty.clone()),
+                    None => self.part(fty, &formal)?,
+                };
                 if !has(decl, K::OUT_KW) {
                     let (t, v) = self.expr(&actual, Some(&ty))?;
                     self.same_size(&actual, &ty, &t)?;
                     self.store(V::K(addr as i64), off as i64, &ty, v);
                 }
                 let back = (has(decl, K::OUT_KW) || has(decl, K::INOUT_KW)).then_some(ty);
-                parts.push((at, addr, off, back, actual));
+                let conversion = of.map(|_| formal);
+                parts.push((at, addr, off, back, actual, conversion));
             }
         }
         Ok(parts)
@@ -6681,7 +6743,11 @@ impl<'a> Fx<'_, 'a, '_> {
     /// Where the part `formal` (`p.low`, `p(1, 2)`, `p(1)(2)`) of a value of type `ty`
     /// lies in it, and its type.
     fn part(&mut self, ty: &Ty, formal: &SyntaxNode) -> R<(u32, Ty)> {
-        let Some(prefix) = formal.children().next().filter(|_| formal.kind() != K::NAME) else {
+        let Some(prefix) = formal
+            .children()
+            .next()
+            .filter(|_| formal.kind() != K::NAME)
+        else {
             return Ok((0, ty.clone()));
         };
         let (mut off, mut ty) = self.part(ty, &prefix)?;

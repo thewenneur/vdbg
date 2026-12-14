@@ -4,6 +4,8 @@
 -- Compiling package tf_index
 -- Compiling entity tf2
 -- Compiling architecture a
+-- Compiling entity tf3
+-- Compiling architecture a
 # Loading tf1
 # ** Note: 8'1''0' 6 3
 #    Time: 0 ns  Iteration: 0  Process: /tf1/line__20 File: <tests>/type_forms.vhd(28)
@@ -38,3 +40,10 @@
 #    Time: 0 ns  Iteration: 0  Process: /tf2/line__90 File: <tests>/type_forms.vhd(100)
 # ** Note: a%b38
 #    Time: 0 ns  Iteration: 0  Process: /tf2/line__90 File: <tests>/type_forms.vhd(101)
+# Loading tf3
+# ** Note: 1211
+#    Time: 0 ns  Iteration: 0  Process: /tf3/line__126 File: <tests>/type_forms.vhd(143)
+# ** Note: 8778
+#    Time: 0 ns  Iteration: 0  Process: /tf3/line__126 File: <tests>/type_forms.vhd(146)
+# ** Note: 41
+#    Time: 0 ns  Iteration: 0  Process: /tf3/line__126 File: <tests>/type_forms.vhd(147)

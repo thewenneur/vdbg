@@ -2150,7 +2150,16 @@ impl<'a> Fx<'_, 'a, '_> {
                     let mut ty = elem;
                     for index in indexes.iter().rev() {
                         let (left, down, len) = match index.kind() {
-                            K::INDEX_SUBTYPE_DEF => (0, false, UNCONSTRAINED),
+                            // `positive range <>`: a value without bounds of its own, such
+                            // as an aggregate, starts at the left bound of the index subtype.
+                            K::INDEX_SUBTYPE_DEF => {
+                                let mark = index.children().next();
+                                let left = match mark.map(|m| fx.marked(&m)) {
+                                    Some(Ok(Ty::Int(left))) => left,
+                                    _ => 0,
+                                };
+                                (left, false, UNCONSTRAINED)
+                            }
                             _ => fx.krange(index)?,
                         };
                         ty = Ty::Arr(Rc::new(Arr {
@@ -2865,7 +2874,14 @@ impl<'a> Fx<'_, 'a, '_> {
                         let kind = self.cx.an.decl(*d).map(|x| x.kind);
                         kind == Some(DeclKind::Function)
                     });
-                if function || head.kind() == K::ATTRIBUTE_NAME {
+                // `x'attr(1)` for an attribute of the design: its value, indexed below.
+                let user = match head.children().next() {
+                    Some(prefix) if head.kind() == K::ATTRIBUTE_NAME => {
+                        self.user_attribute(&prefix, &attr_name(&head))?
+                    }
+                    _ => None,
+                };
+                if user.is_none() && (function || head.kind() == K::ATTRIBUTE_NAME) {
                     let (ty, addr) = self.expr(n, None)?;
                     if !ty.composite() {
                         return self.err(n, "expected a name");
@@ -2881,7 +2897,18 @@ impl<'a> Fx<'_, 'a, '_> {
                         ty,
                     });
                 }
-                let mut p = self.place(&head)?;
+                let mut p = match user {
+                    Some((ty, addr)) => Place {
+                        sig: None,
+                        addr,
+                        noff: V::K(0),
+                        konst: None,
+                        fixed: (0, ty.extent()),
+                        frozen: false,
+                        ty,
+                    },
+                    None => self.place(&head)?,
+                };
                 if matches!(p.ty, Ty::Acc(_)) {
                     p = self.deref(n, p)?;
                 }
@@ -3030,6 +3057,25 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                 }
                 Ok(p)
+            }
+            // `x'attr.field` for an attribute of the design: its value.
+            K::ATTRIBUTE_NAME => {
+                let user = match n.children().next() {
+                    Some(prefix) => self.user_attribute(&prefix, &attr_name(n))?,
+                    None => None,
+                };
+                match user {
+                    Some((ty, addr)) if ty.composite() => Ok(Place {
+                        sig: None,
+                        addr,
+                        noff: V::K(0),
+                        konst: None,
+                        fixed: (0, ty.extent()),
+                        frozen: false,
+                        ty,
+                    }),
+                    _ => self.err(n, "expected a name"),
+                }
             }
             _ => self.err(n, "expected a name"),
         }
@@ -3576,7 +3622,14 @@ impl<'a> Fx<'_, 'a, '_> {
                 let ty = if a.len == len {
                     a.with(a.left, a.down, len)
                 } else {
-                    a.with(if a.base == self.cx.string { 1 } else { 0 }, false, len)
+                    // Without bounds of its own: from the left bound of the index subtype.
+                    let open = a.len == UNCONSTRAINED && a.base != self.cx.string;
+                    let left = if open {
+                        a.left
+                    } else {
+                        (a.base == self.cx.string) as i64
+                    };
+                    a.with(left, false, len)
                 };
                 Ok((ty, V::K(data as i64)))
             }
@@ -4424,11 +4477,12 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                 }
             }
-            // shortcut: positional elements start at 1 for strings and 0 for the rest, as in
-            // concatenation; named ones count up from the lowest choice.
+            // Positional elements start at the left bound of the index subtype; named ones
+            // count up from the lowest choice.
             let (left, len) = match count {
                 0 => (low, high - low + 1),
-                _ => ((a.base == self.cx.string) as i64, count),
+                _ if a.base == self.cx.string => (1, count),
+                _ => (a.left, count),
             };
             open = Ty::Arr(Rc::new(Arr {
                 left,
@@ -4536,6 +4590,84 @@ impl<'a> Fx<'_, 'a, '_> {
         Ok((ty, out))
     }
 
+    /// `x'attr` for an attribute of the design: the value that
+    /// `attribute attr of x : signal is value;` gives it, or the one for `others` or `all`
+    /// of its class in the declarative part where `x` is declared.
+    fn user_attribute(&mut self, prefix: &SyntaxNode, attr: &str) -> R<Option<(Ty, V)>> {
+        let Some((d, decl)) = self.target(prefix) else {
+            return Ok(None);
+        };
+        if decl.kind == DeclKind::Alias {
+            // An alias has the attributes of what it names.
+            let node = self.decl_node(decl, &[K::ALIAS_DECL])?;
+            return match after(&node, K::IS_KW) {
+                Some(named) => self.in_file(decl.file, |fx| fx.user_attribute(&named, attr)),
+                None => Ok(None),
+            };
+        }
+        let class = match decl.kind {
+            DeclKind::Signal | DeclKind::Port { .. } => K::SIGNAL_KW,
+            DeclKind::Constant | DeclKind::Generic { .. } => K::CONSTANT_KW,
+            DeclKind::Variable => K::VARIABLE_KW,
+            DeclKind::Type => K::TYPE_KW,
+            DeclKind::Subtype => K::SUBTYPE_KW,
+            DeclKind::Function => K::FUNCTION_KW,
+            DeclKind::Procedure => K::PROCEDURE_KW,
+            DeclKind::Entity => K::ENTITY_KW,
+            DeclKind::Architecture => K::ARCHITECTURE_KW,
+            DeclKind::Component => K::COMPONENT_KW,
+            DeclKind::Package => K::PACKAGE_KW,
+            DeclKind::Configuration => K::CONFIGURATION_KW,
+            DeclKind::Label => K::LABEL_KW,
+            DeclKind::File => K::FILE_KW,
+            DeclKind::EnumLiteral => K::LITERAL_KW,
+            DeclKind::PhysicalUnit => K::UNITS_KW,
+            _ => K::ERROR,
+        };
+        // The specification is in the declarative part of what it names, or of its design
+        // unit for a port or a generic. One that names it comes before one for the others.
+        for (by_name, file) in [(true, decl.file), (true, self.cx.file), (false, decl.file)] {
+            let specs = self.cx.roots[file as usize].descendants();
+            for spec in specs.filter(|s| s.kind() == K::ATTRIBUTE_SPEC) {
+                let found = self.in_file(file, |fx| {
+                    let name = tokens(&spec).find(|t| t.kind() == K::IDENT);
+                    let entities = child(&spec, K::ENTITY_SPEC);
+                    let (Some(name), Some(value), Some(entities)) =
+                        (name, after(&spec, K::IS_KW), entities)
+                    else {
+                        return Ok(None);
+                    };
+                    let named = tokens(&entities).any(|t| fx.targets(&t).contains(&d));
+                    let rest = (has(&entities, K::OTHERS_KW) || has(&entities, K::ALL_KW))
+                        && has(&entities, class)
+                        && spec
+                            .parent()
+                            .is_some_and(|part| part.text_range().contains_range(decl.full_range));
+                    if identifier_key(name.text()) != attr || !(if by_name { named } else { rest })
+                    {
+                        return Ok(None);
+                    }
+                    // The type is the one of `attribute attr : type;`.
+                    let declared = fx.targets(&name).first().copied();
+                    let declared = declared.map(|a| fx.cx.decl(a)).transpose()?;
+                    let Some(declared) = declared else {
+                        return Ok(None);
+                    };
+                    let node = fx.decl_node(declared, &[K::ATTRIBUTE_DECL])?;
+                    let ty = match after(&node, K::COLON) {
+                        Some(mark) => fx.in_file(declared.file, |fx| fx.marked(&mark))?,
+                        None => return Ok(None),
+                    };
+                    Ok(Some(fx.expr(&value, Some(&ty))?))
+                })?;
+                if found.is_some() {
+                    return Ok(found);
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn attribute(&mut self, n: &SyntaxNode, args: &[SyntaxNode]) -> R<(Ty, V)> {
         let attr = attr_name(n);
         let Some(prefix) = n.children().next() else {
@@ -4578,13 +4710,20 @@ impl<'a> Fx<'_, 'a, '_> {
                             _ if first => right,
                             _ => left,
                         };
-                        Ok((Ty::Int(i64::MIN), v))
+                        let index = self.index_ty(a).filter(|_| attr != "length");
+                        Ok((index.unwrap_or(Ty::Int(i64::MIN)), v))
                     }
                     (Ty::Arr(a), "length") => int(a.len as i64),
-                    (Ty::Arr(a), "left") => int(a.left),
-                    (Ty::Arr(a), "right") => int(a.right()),
-                    (Ty::Arr(a), "high") => int(a.left.max(a.right())),
-                    (Ty::Arr(a), "low") => int(a.left.min(a.right())),
+                    (Ty::Arr(a), _) => {
+                        let v = match attr.as_str() {
+                            "left" => a.left,
+                            "right" => a.right(),
+                            "high" => a.left.max(a.right()),
+                            _ => a.left.min(a.right()),
+                        };
+                        // A bound is a value of the index type: `level'image(v'left)`.
+                        Ok((self.index_ty(a).unwrap_or(Ty::Int(i64::MIN)), V::K(v)))
+                    }
                     (Ty::Int(left), "left") => int(*left),
                     (Ty::Enum(_), "left" | "low") => Ok((ty, V::K(0))),
                     (Ty::Enum(d), "right" | "high") => {
@@ -4780,7 +4919,15 @@ impl<'a> Fx<'_, 'a, '_> {
                 };
                 Ok((Ty::Arr(Rc::new(string)), V::K(data as i64)))
             }
-            _ => self.unsupported(n, &format!("the attribute '{attr}")),
+            _ => match (self.user_attribute(&prefix, &attr)?, n.parent()) {
+                (Some(value), _) if args.is_empty() => Ok(value),
+                // `x'attr(1)`: an element of the value.
+                (Some(_), Some(call)) => {
+                    let p = self.place(&call)?;
+                    Ok(self.load(&p))
+                }
+                _ => self.unsupported(n, &format!("the attribute '{attr}")),
+            },
         }
     }
 

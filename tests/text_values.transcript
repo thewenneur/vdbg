@@ -1,0 +1,17 @@
+# vsim -c -do do <tests>/text_values.do <tests>
+-- Compiling entity tv1
+-- Compiling architecture a
+-- Compiling entity tv2
+-- Compiling architecture a
+# Loading tv1
+# ** Note: 1111115
+#    Time: 0 ns  Iteration: 0  Process: /tv1/line__12 File: <tests>/text_values.vhd(12)
+# Loading tv2
+# ** Note: 442123
+#    Time: 0 ns  Iteration: 0  Process: /tv2/line__25 File: <tests>/text_values.vhd(29)
+# ** Note: 772
+#    Time: 0 ns  Iteration: 0  Process: /tv2/line__25 File: <tests>/text_values.vhd(22)
+# ** Note: 4
+#    Time: 0 ns  Iteration: 0  Process: /tv2/line__25 File: <tests>/text_values.vhd(30)
+# ** Note: x52
+#    Time: 0 ns  Iteration: 0  Process: /tv2/line__25 File: <tests>/text_values.vhd(22)

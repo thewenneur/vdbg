@@ -295,7 +295,10 @@ the design.
 
 - Entities, architectures, generics, ports, component and entity
   instantiation, `for ... generate` and `if ... generate`, `block` with its
-  generics and ports, guarded blocks and guarded assignments. `-g<name>=<value>` sets every generic of
+  generics and ports, guarded blocks and guarded assignments, guarded signals
+  (`bus` and `register`) with `null` transactions and disconnection
+  specifications (the whole driver of a process is disconnected, not single
+  elements of a composite signal). `-g<name>=<value>` sets every generic of
   that name that no generic map sets, `-g/tb/dut/<name>=<value>` the one of an
   instance, and `-G` also replaces what a generic map gives. The value is of any
   type: numbers (`16#FF#`, `2.5`), `10ns`, enumeration literals,

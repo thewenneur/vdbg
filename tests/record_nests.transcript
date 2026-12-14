@@ -8,6 +8,10 @@
 -- Compiling package body rap
 -- Compiling entity ra1
 -- Compiling architecture a
+-- Compiling entity dm1
+-- Compiling architecture a
+-- Compiling entity ow1
+-- Compiling architecture a
 # Loading nr1
 # ** Note: BEEF 3 8
 #    Time: 1 ns  Iteration: 1  Process: /nr1/u/line__13 File: <tests>/record_nests.vhd(15)
@@ -18,3 +22,11 @@
 #    Time: 1 ns  Iteration: 0  Process: /ra1/line__57 File: <tests>/record_nests.vhd(61)
 # ** Note: 1111111111111111 1111 '1'11111111
 #    Time: 1 ns  Iteration: 0  Process: /ra1/line__57 File: <tests>/record_nests.vhd(63)
+# Loading dm1
+# ** Note: 8 2 79 -1 9
+#    Time: 1 ns  Iteration: 0  Process: /dm1/line__79 File: <tests>/record_nests.vhd(87)
+# Loading ow1
+# ** Note: 10 20 30
+#    Time: 25 ns  Iteration: 0  Process: /ow1/line__110 File: <tests>/record_nests.vhd(115)
+# ** Note: 22 at 35 ns
+#    Time: 35 ns  Iteration: 0  Process: /ow1/line__110 File: <tests>/record_nests.vhd(117)

@@ -11,6 +11,8 @@ quietly wave cursor active 1
 configure wave -namecolwidth 150
 update
 WaveRestoreZoom {0 ns} {100 ns}
+WaveZoomFull
+configure wave -signalnamewidth 1 -timelineunits ns -justifyvalue left -rowmargin 4 -snapdistance 10
 wave zoom range 10ns 20ns
 wave zoom full
 delete wave /counter_tb/dut/cnt

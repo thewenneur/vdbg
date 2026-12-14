@@ -38,8 +38,15 @@ fn shown(store: &Store, sig: usize, value: &[u8], radix: Option<&str>) -> String
 
 /// A time in the unit that reads best: `7.5 ms`, `216 ns`.
 fn time_text(fs: u64) -> String {
-    let units = ["fs", "ps", "ns", "us", "ms", "s"];
-    let unit = (fs.max(1).ilog10() / 3).min(5) as usize;
+    time_in(fs, None)
+}
+
+const UNITS: [&str; 6] = ["fs", "ps", "ns", "us", "ms", "s"];
+
+/// A time in the unit given (an index of `UNITS`), or in the one that suits it.
+fn time_in(fs: u64, unit: Option<usize>) -> String {
+    let units = UNITS;
+    let unit = unit.unwrap_or((fs.max(1).ilog10() / 3).min(5) as usize);
     let value = format!("{:.3}", fs as f64 / 1000f64.powi(unit as i32));
     let value = value.trim_end_matches('0').trim_end_matches('.');
     format!("{value} {}", units[unit])
@@ -275,6 +282,13 @@ const TABS: [(Tab, &str); 9] = [
     (Tab::Memory, "Memory"),
     (Tab::Architecture, "Architecture"),
 ];
+
+/// The time a cursor set at `at` takes: the nearest of the changes around it when that one
+/// is within `reach`.
+fn snapped(at: u64, edges: [Option<u64>; 2], reach: u64) -> u64 {
+    let near = edges.into_iter().flatten().min_by_key(|e| e.abs_diff(at));
+    near.filter(|e| e.abs_diff(at) <= reach).unwrap_or(at)
+}
 
 /// A script chosen in the file chooser of the system.
 /// shortcut: the window waits while the chooser is open, which is fine while nothing
@@ -608,6 +622,7 @@ struct App {
     /// Names in the wave view without their path.
     // shortcut: not kept for the next start; save it beside the theme when asked for.
     short: bool,
+    layout: Layout,
     /// The colour of the signals that were given one, as `tint` reads it.
     tints: HashMap<usize, String>,
     now: u64,
@@ -623,16 +638,58 @@ struct App {
 }
 
 /// A widget at the left of a cell of the wave view.
-fn cell(ui: &mut egui::Ui, width: f32, widget: impl egui::Widget) -> egui::Response {
-    let layout = egui::Layout::left_to_right(egui::Align::Center);
-    ui.allocate_ui_with_layout(egui::vec2(width, ROW), layout, |ui| {
-        ui.set_min_size(egui::vec2(width, ROW));
+fn cell(ui: &mut egui::Ui, size: (f32, f32), widget: impl egui::Widget) -> egui::Response {
+    // A negative width is a cell that is filled from its right side.
+    let layout = match size.0 < 0.0 {
+        true => egui::Layout::right_to_left(egui::Align::Center),
+        false => egui::Layout::left_to_right(egui::Align::Center),
+    };
+    let size = egui::vec2(size.0.abs(), size.1);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.set_min_size(size);
         ui.add(widget)
     })
     .inner
 }
 
-const ROW: f32 = 20.0;
+/// How the wave view is laid out, as `configure wave` sets it.
+struct Layout {
+    /// The widths of the names and of the values (`-namecolwidth`, `-valuecolwidth`).
+    names: f32,
+    values: f32,
+    /// The height of a row: its text and `-rowmargin`.
+    row: f32,
+    /// Values against the right side of their column (`-justifyvalue right`).
+    right: bool,
+    /// The unit of the times of the ruler (`-timelineunits`), an index of `UNITS`.
+    unit: Option<usize>,
+    /// A cursor set within that many points of a change of the signal goes to that change
+    /// (`-snapdistance`).
+    // shortcut: 0 until a script sets it (ModelSim starts at 10); make it the default if
+    // snapping is wanted without a wave.do.
+    snap: f32,
+}
+
+impl Layout {
+    /// One option of `configure wave` and its value; false for one that is not known.
+    fn set(&mut self, option: &str, value: &str) -> bool {
+        let number = value.parse::<f32>().ok().filter(|n| *n >= 0.0);
+        match (option, number) {
+            ("-namecolwidth", Some(n)) => self.names = n.clamp(40.0, 2000.0),
+            ("-valuecolwidth", Some(n)) => self.values = n.clamp(30.0, 2000.0),
+            // ModelSim's own margin is 4, which is the row as it was.
+            ("-rowmargin", Some(n)) => self.row = 16.0 + n.min(40.0),
+            ("-snapdistance", Some(n)) => self.snap = n,
+            ("-justifyvalue", _) => self.right = value == "right",
+            ("-timelineunits", _) => {
+                let unit = if value == "sec" { "s" } else { value };
+                self.unit = UNITS.iter().position(|u| *u == unit);
+            }
+            _ => return false,
+        }
+        true
+    }
+}
 
 /// The colours a signal can be given: the name, as `add wave -color` has it, on the dark
 /// theme and on the light one.
@@ -821,8 +878,6 @@ fn level(value: f64, (low, high): (f64, f64), (top, bottom): (f32, f32)) -> f32 
 }
 /// A row of the wave view from this number on is a divider: its place in `App::dividers`.
 const DIVIDER: usize = 1 << 40;
-const NAMES: f32 = 220.0;
-const VALUES: f32 = 110.0;
 
 /// Room around the blocks of a diagram for the labels at the ends of the stubs.
 const MARGIN: f32 = 150.0;
@@ -1049,6 +1104,19 @@ impl App {
                 (self.start, self.scale) = (from, ((to - from) / width).max(1e-3));
             }
             ["cursor", time] => self.cursor = time.parse().unwrap_or(0),
+            // The number of path elements shown: all of them at 0, the name alone otherwise.
+            ["configure", "-signalnamewidth", n] => self.short = *n != "0",
+            ["configure", option, value] => {
+                let columns = self.layout.names + self.layout.values;
+                let known = self.layout.set(option, value);
+                // The traces have what the columns leave: a fit that follows counts on it.
+                let columns = self.layout.names + self.layout.values - columns;
+                self.traces = self.traces.map(|traces| traces - columns);
+                if !known {
+                    self.lines
+                        .push(format!("# ** Warning: configure wave {option}: not known"));
+                }
+            }
             ["delete", name] => {
                 let found = self.store.as_ref().map(|s| find(s, name));
                 let found = found.unwrap_or_default();
@@ -2714,19 +2782,27 @@ impl App {
         let line = (2.0, self.colors.cursor);
         ui.horizontal(|ui| {
             let layout = egui::Layout::left_to_right(egui::Align::Center);
-            ui.allocate_ui_with_layout(egui::vec2(NAMES, ROW), layout, |ui| {
-                ui.set_min_size(egui::vec2(NAMES, ROW));
-                ui.label("Signal");
-                ui.toggle_value(&mut self.short, "short names")
-                    .on_hover_text("Signal names without their path");
-            });
+            ui.allocate_ui_with_layout(
+                egui::vec2(self.layout.names, self.layout.row),
+                layout,
+                |ui| {
+                    ui.set_min_size(egui::vec2(self.layout.names, self.layout.row));
+                    ui.label("Signal");
+                    ui.toggle_value(&mut self.short, "short names")
+                        .on_hover_text("Signal names without their path");
+                },
+            );
             let layout = egui::Layout::left_to_right(egui::Align::Center);
-            ui.allocate_ui_with_layout(egui::vec2(VALUES, ROW), layout, |ui| {
-                ui.set_min_size(egui::vec2(VALUES, ROW));
-                ui.label("Value");
-                self.detach(Tab::Waves, ui);
-            });
-            let size = egui::vec2(ui.available_width(), ROW);
+            ui.allocate_ui_with_layout(
+                egui::vec2(self.layout.values, self.layout.row),
+                layout,
+                |ui| {
+                    ui.set_min_size(egui::vec2(self.layout.values, self.layout.row));
+                    ui.label("Value");
+                    self.detach(Tab::Waves, ui);
+                },
+            );
+            let size = egui::vec2(ui.available_width(), self.layout.row);
             let (ruler, painter) = ui.allocate_painter(size, egui::Sense::click_and_drag());
             self.traces = Some(ruler.rect.width());
             self.ruler(&painter, ruler.rect);
@@ -2743,7 +2819,7 @@ impl App {
                     );
                     painter.rect_filled(band, 0.0, self.colors.accent.gamma_multiply(0.25));
                 }
-                _ => self.pointer(ui, &ruler),
+                _ => self.pointer(ui, &ruler, None),
             }
             let dragged = self.range.take_if(|_| ruler.drag_stopped());
             if let Some((from, to)) = dragged
@@ -2852,7 +2928,8 @@ impl App {
                         let name = egui::Label::new(text)
                             .truncate()
                             .sense(egui::Sense::click_and_drag());
-                        let name = cell(ui, NAMES, name).on_hover_text(path);
+                        let name = cell(ui, (self.layout.names, self.layout.row), name)
+                            .on_hover_text(path);
                         if name.clicked() {
                             let (more, range) =
                                 ui.input(|i| (i.modifiers.command, i.modifiers.shift));
@@ -2961,16 +3038,18 @@ impl App {
                         });
                         let radix = self.radix.get(&v).or(self.all.as_ref()).cloned();
                         let value = self.value(v, radix.as_deref());
-                        cell(ui, VALUES, egui::Label::new(value).truncate());
+                        let side = if self.layout.right { -1.0 } else { 1.0 };
+                        let size = (side * self.layout.values, self.layout.row);
+                        cell(ui, size, egui::Label::new(value).truncate());
                         // A curve needs room to be read.
                         let tall = if self.analog.contains(&v) { 3.0 } else { 1.0 };
-                        let size = egui::vec2(ui.available_width(), ROW * tall);
+                        let size = egui::vec2(ui.available_width(), self.layout.row * tall);
                         let (trace, painter) =
                             ui.allocate_painter(size, egui::Sense::click_and_drag());
                         if ui.is_rect_visible(trace.rect) {
                             self.trace(&painter, trace.rect, &store, v, None);
                         }
-                        self.pointer(ui, &trace);
+                        self.pointer(ui, &trace, Some(v));
                         if let Some(at) = trace.hover_pos() {
                             let time = (at.x - trace.rect.left()) as f64 * self.scale;
                             let time = (self.start + time).max(0.0) as u64;
@@ -2997,16 +3076,24 @@ impl App {
                                 false => sig.left + bit as i64,
                             };
                             let name = format!("      ({index})");
-                            cell(ui, NAMES, egui::Label::new(name));
+                            cell(
+                                ui,
+                                (self.layout.names, self.layout.row),
+                                egui::Label::new(name),
+                            );
                             let value = values.chars().nth(bit).map(String::from);
-                            cell(ui, VALUES, egui::Label::new(value.unwrap_or_default()));
-                            let size = egui::vec2(ui.available_width(), ROW);
+                            cell(
+                                ui,
+                                (self.layout.values, self.layout.row),
+                                egui::Label::new(value.unwrap_or_default()),
+                            );
+                            let size = egui::vec2(ui.available_width(), self.layout.row);
                             let (trace, painter) =
                                 ui.allocate_painter(size, egui::Sense::click_and_drag());
                             if ui.is_rect_visible(trace.rect) {
                                 self.trace(&painter, trace.rect, &store, v, Some(bit));
                             }
-                            self.pointer(ui, &trace);
+                            self.pointer(ui, &trace, Some(v));
                         });
                     }
                 }
@@ -3055,10 +3142,17 @@ impl App {
     }
 
     /// A click sets the cursor; the wheel moves in time, and zooms with Ctrl.
-    fn pointer(&mut self, ui: &egui::Ui, area: &egui::Response) {
+    fn pointer(&mut self, ui: &egui::Ui, area: &egui::Response, sig: Option<usize>) {
         let time = |x: f32, app: &Self| app.start + (x - area.rect.left()) as f64 * app.scale;
         if let Some(at) = area.interact_pointer_pos() {
             let at = time(at.x, self).max(0.0) as u64;
+            // On a trace, a change of its signal that is near enough takes the cursor.
+            let reach = (self.layout.snap as f64 * self.scale) as u64;
+            let edges = sig.zip(self.store.as_ref()).map(|(sig, store)| {
+                // `edge` looks strictly before or after: the change at `at` itself counts.
+                [store.edge(sig, at + 1, false), store.edge(sig, at, true)]
+            });
+            let at = snapped(at, edges.unwrap_or_default(), reach);
             match ui.input(|i| i.modifiers.shift) {
                 true => self.marker = Some(at),
                 false => self.cursor = at,
@@ -3107,7 +3201,8 @@ impl App {
             painter.vline(x, rect.bottom() - 5.0..=rect.bottom(), (1.0, color));
             let at = egui::pos2(x + 3.0, rect.top());
             let font = egui::FontId::monospace(11.0);
-            painter.text(at, egui::Align2::LEFT_TOP, time_text(time), font, color);
+            let text = time_in(time, self.layout.unit);
+            painter.text(at, egui::Align2::LEFT_TOP, text, font, color);
         }
         self.cursor_line(painter, rect);
     }
@@ -3575,6 +3670,14 @@ pub fn run(
             viewed: (1.0, egui::Vec2::ZERO, egui::Vec2::ZERO),
             flow: false,
             short,
+            layout: Layout {
+                names: 220.0,
+                values: 110.0,
+                row: 20.0,
+                right: false,
+                unit: None,
+                snap: 0.0,
+            },
             tints: HashMap::new(),
             now: 0,
             busy: true,
@@ -3605,6 +3708,40 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave_layout_options() {
+        let mut layout = Layout {
+            names: 220.0,
+            values: 110.0,
+            row: 20.0,
+            right: false,
+            unit: None,
+            snap: 0.0,
+        };
+        for (option, value) in [
+            ("-namecolwidth", "300"),
+            ("-rowmargin", "8"),
+            ("-justifyvalue", "right"),
+            ("-timelineunits", "ns"),
+            ("-snapdistance", "10"),
+        ] {
+            assert!(layout.set(option, value), "{option}");
+        }
+        assert_eq!(
+            (layout.names, layout.row, layout.right),
+            (300.0, 24.0, true)
+        );
+        assert!(!layout.set("-nothing", "1") && !layout.set("-namecolwidth", "wide"));
+        // The ruler in nanoseconds, whatever the size of the time.
+        assert_eq!(time_in(2_500_000_000, layout.unit), "2500 ns");
+        assert_eq!(time_in(2000, layout.unit), "0.002 ns");
+        assert_eq!(time_text(2_500_000_000), "2.5 us");
+        // A cursor 4 before a change goes to it when 5 is within reach, and stays at 3.
+        assert_eq!(snapped(96, [Some(50), Some(100)], 5), 100);
+        assert_eq!(snapped(96, [Some(50), Some(100)], 3), 96);
+        assert_eq!(snapped(96, [None, None], 5), 96);
+    }
 
     #[test]
     fn names_values_and_times() {

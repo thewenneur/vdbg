@@ -1,0 +1,8 @@
+# vsim -c -do do <tests>/time_subtype.do <tests>
+-- Compiling entity time_sub
+-- Compiling architecture a
+# Loading time_sub
+# ** Note: 0 ns 1 ns 1 ns 0 ns 0 ns 1 ns 3600000000000 ns true
+#    Time: 0 ns  Iteration: 0  Process: /time_sub/line__8 File: <tests>/time_subtype.vhd(13)
+# ** Fatal: (vsim-3421) Value -1000000 is out of range 0 to 9223372036854775807 at <tests>/time_subtype.vhd(16)
+#    Time: 1 ns  Process: /time_sub/line__8

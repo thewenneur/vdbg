@@ -597,6 +597,19 @@ fn no_value() {
     transcript("no_value", 1);
 }
 
+/// An array generic given element by element: `generic map (p(2) => .., p(1) => ..)`.
+#[test]
+fn generic_pieces() {
+    transcript("generic_pieces", 0);
+}
+
+/// A subtype of time (`delay_length`): its left bound is the default value, and a value
+/// outside its range stops the run.
+#[test]
+fn time_subtype() {
+    transcript("time_subtype", 3);
+}
+
 /// Arrays of records with open elements.
 #[test]
 fn record_arrays() {

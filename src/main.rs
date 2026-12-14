@@ -579,9 +579,8 @@ fn analyze(
         extra::CONFIGURATION,
         extra::CIRCULAR_DEPENDENCY,
         extra::DECLARED_BEFORE,
-        // shortcut: `extra::STANDARD_FEATURE` (an output port read before VHDL-2008) is
-        // left out: it reports the port maps of binding indications; add it when the
-        // pinned vfl has its PR 172.
+        extra::STANDARD_FEATURE,
+        extra::END_NAME,
     ];
     let mut found: Vec<vfl_sema::Diagnostic> = (analysis.diagnostics().iter())
         .filter(|d| fatal.contains(&d.code))

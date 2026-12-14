@@ -548,6 +548,13 @@ fn formal_conversions() {
     transcript("formal_conversions", 0);
 }
 
+/// `examine` of arrays of scalars and of records; two sources for a signal that is not
+/// resolved stop the load.
+#[test]
+fn unresolved_sources() {
+    transcript("unresolved_sources", 2);
+}
+
 /// Arrays of records with open elements.
 #[test]
 fn record_arrays() {

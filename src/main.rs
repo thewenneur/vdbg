@@ -1529,6 +1529,8 @@ impl tcl::Host for Session {
                                 values.push(design.k.examine_var(&var, radix));
                             } else if let Some(text) = design.k.examine_array(word, radix) {
                                 values.push(text);
+                            } else if let Some(text) = design.k.examine_group(word, radix) {
+                                values.push(text);
                             } else {
                                 return fail(format!("examine: no signal or variable `{word}`"));
                             }

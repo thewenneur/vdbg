@@ -266,6 +266,10 @@ whole command line:
   stopped, where the locals and parameters of the subprogram it is in come
   first) and memories: `examine /top/ram` gives `{v0 v1 ...}`, `ram(5)` or
   `{ram[5]}` one element.
+  A record or a small array is shown whole as `{a b c}`, a bit_vector or a
+  string as one word (`1010`). A signal with two sources and no resolution
+  function stops the load: `Nonresolved signal /top/s has multiple sources.`
+  (signals of std_ulogic are not checked).
   Code that can stop at a breakpoint is slower (15% on NEORV32), so a design
   is compiled that way only when asked: by `vsim -debug` (`-novopt` and
   `-voptargs=+acc` of Questa do the same), or by the first `bp` or `step`

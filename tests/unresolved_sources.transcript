@@ -1,0 +1,11 @@
+# vsim -c -do do <tests>/unresolved_sources.do <tests>
+-- Compiling entity us1
+-- Compiling architecture a
+-- Compiling entity us2
+-- Compiling architecture a
+# Loading us1
+# {1 2 3} 1010 abc {mid hi} {7 hi}
+# {4 5 6} 5 hi
+# Loading us2
+# ** Error: Nonresolved signal /us2/s(2) has multiple sources.
+# Error loading design

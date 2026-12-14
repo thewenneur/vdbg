@@ -975,6 +975,30 @@ impl Kernel {
             n.cover.sort();
             n.widest = n.cover.iter().map(|c| c.1 - c.0).max().unwrap_or(0);
         }
+        // Two sources for a signal that has no resolution function is an error of the design.
+        for i in 0..self.nets.len() {
+            let n = &self.nets[i];
+            if n.resolved || !n.user.is_empty() {
+                continue;
+            }
+            let (mut end, mut owner) = (0, NONE);
+            for &(from, to, d) in &n.cover {
+                let shared = (from..to.min(end)).find(|b| n.logic.get(*b) != Some(&true));
+                if let (Some(b), true) = (shared, d != owner) {
+                    // The probe of the element: the last one that starts at or before it.
+                    let probes = n.probes.iter().map(|p| &self.probes[*p as usize]);
+                    let probe = probes.filter(|p| p.off <= b).max_by_key(|p| p.off);
+                    let name = probe.map_or("", |p| p.name.as_str());
+                    self.transcript(&format!(
+                        "** Error: Nonresolved signal {name} has multiple sources.\nError loading design"
+                    ));
+                    std::process::exit(2);
+                }
+                if to > end {
+                    (end, owner) = (to, d);
+                }
+            }
+        }
         // The first value of such a signal is what its function makes of its drivers.
         for i in (0..self.nets.len()).filter(|i| !self.nets[*i].user.is_empty()) {
             let (cur, prev) = self.net_bytes(i);
@@ -1551,6 +1575,38 @@ impl Kernel {
                 };
                 self.probes.iter().find(same)
             })
+    }
+
+    /// `examine` of a record or of an array that is split into its elements: their values
+    /// as `{a b c}`, or as one word when each is a character (`1010`, `abc`).
+    pub fn examine_group(&mut self, name: &str, radix: &str) -> Option<String> {
+        let asked = name.strip_prefix("sim:").unwrap_or(name);
+        let asked = asked.trim_start_matches('/');
+        // The full name of the whole, from any of its elements: `/top/s` of `/top/s(1).a`.
+        let whole = self.probes.iter().find_map(|p| {
+            let cuts = p.name.match_indices(['(', '.']).map(|(i, _)| &p.name[..i]);
+            let same = |w: &&str| {
+                let w = w.trim_start_matches('/');
+                let below = w.split_once('/').map(|(_, rest)| rest);
+                w.eq_ignore_ascii_case(asked)
+                    || below.is_some_and(|r| r.eq_ignore_ascii_case(asked))
+            };
+            cuts.rev().find(same).map(|w| (p.net, w.to_string()))
+        });
+        let (net, whole) = whole?;
+        let inside = |p: &&Probe| {
+            let rest = p.name.strip_prefix(whole.as_str());
+            p.net == net && rest.is_some_and(|r| r.starts_with(['(', '.']))
+        };
+        let parts: Vec<Probe> = self.probes.iter().filter(inside).cloned().collect();
+        let values: Vec<String> = parts.iter().map(|p| self.examine(p, radix)).collect();
+        // A bit_vector or a string: enumeration values of one character each.
+        let chars = parts.iter().all(|p| matches!(p.kind, Kind::Enum(_)))
+            && values.iter().all(|v| v.chars().count() == 1);
+        Some(match chars {
+            true => values.concat(),
+            false => format!("{{{}}}", values.join(" ")),
+        })
     }
 
     /// `examine`: the value of a probe now, in a radix: `symbolic`, `binary`, `hex`, `octal`,

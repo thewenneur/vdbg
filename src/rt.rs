@@ -2594,9 +2594,8 @@ pub extern "C" fn rt_arr_cmp(op: i64, a: i64, alen: i64, b: i64, blen: i64) -> i
     let order = match op >= 10 {
         true => {
             let wide = |x: &[u8]| -> Vec<i64> {
-                let each = x.chunks_exact(8);
-                each.map(|c| i64::from_le_bytes(c.try_into().unwrap()))
-                    .collect()
+                let each = x.as_chunks::<8>().0.iter();
+                each.map(|c| i64::from_le_bytes(*c)).collect()
             };
             wide(a).cmp(&wide(b))
         }

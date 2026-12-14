@@ -496,6 +496,12 @@ fn instance_ways() {
     transcript("instance_ways", 0);
 }
 
+/// Files that are not text, reals and times read from a line.
+#[test]
+fn raw_files() {
+    transcript("raw_files", 0);
+}
+
 /// Arrays of records with open elements.
 #[test]
 fn record_arrays() {

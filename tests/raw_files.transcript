@@ -1,0 +1,24 @@
+# vsim -c -do do <tests>/raw_files.do <tests>
+-- Compiling entity rf1
+-- Compiling architecture a
+# Loading rf1
+# ** Note: integer 1000
+#    Time: 0 ns  Iteration: 0  Process: /rf1/line__19 File: <tests>/raw_files.vhd(41)
+# ** Note: integer 2000
+#    Time: 0 ns  Iteration: 0  Process: /rf1/line__19 File: <tests>/raw_files.vhd(41)
+# ** Note: integer 3000
+#    Time: 0 ns  Iteration: 0  Process: /rf1/line__19 File: <tests>/raw_files.vhd(41)
+# ** Note: pair 7 true 3 ns
+#    Time: 0 ns  Iteration: 0  Process: /rf1/line__19 File: <tests>/raw_files.vhd(52)
+# ** Note: pair -1 false 2000 ns
+#    Time: 0 ns  Iteration: 0  Process: /rf1/line__19 File: <tests>/raw_files.vhd(52)
+# ** Note: bits 3 10100000
+#    Time: 0 ns  Iteration: 0  Process: /rf1/line__19 File: <tests>/raw_files.vhd(64)
+# ** Note: bits 8 11110000
+#    Time: 0 ns  Iteration: 0  Process: /rf1/line__19 File: <tests>/raw_files.vhd(64)
+# ** Note: real 2.50, time 40 ns
+#    Time: 0 ns  Iteration: 0  Process: /rf1/line__19 File: <tests>/raw_files.vhd(76)
+# ** Note: real 1000.0, rest hello
+#    Time: 0 ns  Iteration: 0  Process: /rf1/line__19 File: <tests>/raw_files.vhd(78)
+# ** Note: characters 5 2.5 4
+#    Time: 0 ns  Iteration: 0  Process: /rf1/line__19 File: <tests>/raw_files.vhd(83)

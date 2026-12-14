@@ -8,12 +8,12 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/thewenneur/vdbg"
 
 [dependencies]
-vfl-syntax = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "172c217d5d5792a96b6cd6a1816e192350f313a7" }
-vfl-sema = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "172c217d5d5792a96b6cd6a1816e192350f313a7" }
-vfl-verilog-syntax = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "172c217d5d5792a96b6cd6a1816e192350f313a7" }
-vfl-project = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "172c217d5d5792a96b6cd6a1816e192350f313a7" }
-vfl-doc = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "172c217d5d5792a96b6cd6a1816e192350f313a7" }
-vfl-config = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "172c217d5d5792a96b6cd6a1816e192350f313a7" }
+vfl-syntax = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "1106ca1283b4f681937ac0fb9f3c0bb446033ac8" }
+vfl-sema = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "1106ca1283b4f681937ac0fb9f3c0bb446033ac8" }
+vfl-verilog-syntax = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "1106ca1283b4f681937ac0fb9f3c0bb446033ac8" }
+vfl-project = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "1106ca1283b4f681937ac0fb9f3c0bb446033ac8" }
+vfl-doc = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "1106ca1283b4f681937ac0fb9f3c0bb446033ac8" }
+vfl-config = { git = "https://github.com/thewenneur/vhdl-fmt-lint", rev = "1106ca1283b4f681937ac0fb9f3c0bb446033ac8" }
 cranelift-codegen = "0.131"
 cranelift-frontend = "0.131"
 cranelift-jit = "0.131"

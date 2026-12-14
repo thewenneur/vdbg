@@ -182,6 +182,9 @@ written for ModelSim still runs.
   signal of the wave view differs from the saved run, its trace is red, and
   **< Diff** and **Diff >** move the cursor from one difference to the next;
   `dataset close` ends that.
+  With few signals their rows grow to fill the height of the view, up to six
+  times the usual height; **fill** beside the Signal title turns that off,
+  and the choice is kept.
   `configure wave` lays the view out: `-namecolwidth` and `-valuecolwidth`
   (the widths of the two columns), `-signalnamewidth` (0 for whole paths,
   else names alone), `-timelineunits` (the unit of the ruler),

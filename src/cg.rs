@@ -861,7 +861,9 @@ impl<'a> Cx<'a> {
                 }
                 return Ok(());
             }
-            (_, Ty::Arr(a)) if a.elem.composite() && a.len <= 64 => {
+            // shortcut: a bit_vector or a string is listed element by element, and not at
+            // all past 64 elements; give them a probe of their own kind when that is missed.
+            (_, Ty::Arr(a)) if a.len <= 64 => {
                 for i in 0..a.len {
                     let index = if a.down {
                         a.left - i as i64

@@ -333,6 +333,8 @@ the design.
   OsvvmLibraries 2026.09 and runs the ten. The test bench takes about 15 seconds to load.
   Of the 69 test benches of its AXI4 Stream component, the 68 compared with GHDL 4.1
   print the same result lines as GHDL does (each takes about 18 seconds, mostly to load).
+  The five demonstration test benches of its AXI4 component (`RunDemoTests.pro`), with
+  OSVVM's memory model, do too (about 40 seconds each, mostly to load).
 - Packages with generics (`package p is generic (...)`) and their instances
   (`package q is new work.p generic map (...)`), as design units and in a
   declarative part: each instance has its own constants, types and variables.
@@ -521,8 +523,8 @@ machine. No comparison with ModelSim/Questa has been made yet.
 Anything else is refused with an error that names the construct and its line;
 nothing is silently ignored. The main gaps, in the order planned:
 
-1. Aggregates other than `(others => x)`, and signals, on arrays whose
-   length is only known when the simulation runs
+1. Aggregates with named choices other than `(others => x)` and `(l to r => x)`,
+   and signals, on arrays whose length is only known when the simulation runs
    (slices, variables, parameters, results, every operator and `&` work, inside
    subprograms); binary files, a slice or the range of an array made
    by `new` with a descending range that the type leaves open (the rest works).

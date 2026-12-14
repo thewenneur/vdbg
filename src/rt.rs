@@ -3351,29 +3351,30 @@ pub const MATH: [&str; 28] = [
 /// `uniform` of `ieee.math_real`: the next value of its generator, in the open range 0 to 1.
 /// The arithmetic is the one the package gives, so a seed yields the numbers of any simulator.
 pub extern "C" fn rt_uniform(seed1: i64, seed2: i64, x: i64) -> i64 {
-    // SAFETY: compiled code passes the addresses of two integers and a real.
-    let (s1, s2, x) = unsafe {
-        (
-            &mut *(seed1 as *mut i64),
-            &mut *(seed2 as *mut i64),
-            &mut *(x as *mut f64),
-        )
-    };
-    let k = *s1 / 53668;
-    *s1 = 40014 * (*s1 - k * 53668) - k * 12211;
-    if *s1 < 0 {
-        *s1 += 2147483563;
+    // SAFETY: compiled code passes the addresses of two integers and a real, which may be
+    // elements of a record at any offset.
+    let (p1, p2) = (seed1 as *mut i64, seed2 as *mut i64);
+    let (mut s1, mut s2) = unsafe { (p1.read_unaligned(), p2.read_unaligned()) };
+    let k = s1 / 53668;
+    s1 = 40014 * (s1 - k * 53668) - k * 12211;
+    if s1 < 0 {
+        s1 += 2147483563;
     }
-    let k = *s2 / 52774;
-    *s2 = 40692 * (*s2 - k * 52774) - k * 3791;
-    if *s2 < 0 {
-        *s2 += 2147483399;
+    let k = s2 / 52774;
+    s2 = 40692 * (s2 - k * 52774) - k * 3791;
+    if s2 < 0 {
+        s2 += 2147483399;
     }
-    let mut z = *s1 - *s2;
+    let mut z = s1 - s2;
     if z < 1 {
         z += 2147483562;
     }
-    *x = z as f64 * 4.656613e-10;
+    // SAFETY: as above.
+    unsafe {
+        p1.write_unaligned(s1);
+        p2.write_unaligned(s2);
+        (x as *mut f64).write_unaligned(z as f64 * 4.656613e-10);
+    }
     0
 }
 

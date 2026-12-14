@@ -64,3 +64,57 @@ begin
     wait;
   end process;
 end;
+entity dm1 is end;
+architecture a of dm1 is
+  type block_t is array (integer range <>) of integer_vector;
+  type block_p is access block_t;
+  function fresh(bw, w : integer) return block_t is
+    constant base : integer_vector(w - 1 downto 0) := (others => -1);
+  begin
+    return block_t'(0 to 2**bw - 1 => base);
+  end;
+  signal bw : integer := 3;
+  signal w : integer := 2;
+begin
+  process
+    variable p : block_p;
+    variable v : integer_vector(1 downto 0);
+  begin
+    wait for 1 ns;
+    p := new block_t'(fresh(bw, w));
+    p(5) := (7, 9);
+    v := p(5);
+    report integer'image(p'length) & " " & integer'image(p(0)'length) & " " & integer'image(v(1)) & integer'image(v(0))
+      & " " & integer'image(p(4)(0)) & " " & integer'image(p(5)(0));
+    wait;
+  end process;
+end;
+entity ow1 is end;
+architecture a of ow1 is
+  signal clk : bit := '0';
+  procedure get(signal c : in bit; v : out integer; k : in integer) is
+  begin
+    wait until c = '1';
+    v := k * 10;
+  end;
+  procedure bump(signal c : in bit; v : inout integer) is
+  begin
+    v := v + 1; wait until c = '1'; v := v + 1;
+  end;
+  procedure all_of(signal c : in bit; v : out integer_vector) is
+  begin
+    for i in v'range loop get(c, v(i), i); end loop;
+  end;
+begin
+  clk <= not clk after 5 ns;
+  process
+    variable v : integer_vector(1 to 3);
+    variable n : integer := 2;
+  begin
+    all_of(clk, v);
+    report integer'image(v(1)) & " " & integer'image(v(2)) & " " & integer'image(v(3));
+    bump(clk, v(n));
+    report integer'image(v(2)) & " at " & time'image(now);
+    wait;
+  end process;
+end;

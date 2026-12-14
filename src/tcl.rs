@@ -132,32 +132,61 @@ pub fn list(text: &str) -> Result<Vec<String>, Flow> {
     }
 }
 
-/// A list of these elements, quoted as Tcl quotes them.
-/// The files that a name with `*`, `?` or `[..]` in its last part stands for, in order;
-/// the name itself when it has none of them or when a file has that very name.
-// shortcut: wildcards in the file name only, not in the directories before it.
-pub fn files(pattern: &str) -> Vec<String> {
-    let path = std::path::Path::new(pattern);
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if !name.contains(['*', '?', '[']) || path.exists() {
-        return vec![pattern.to_string()];
+/// A path with the home directory for a leading `~`, as Tcl and a shell read it.
+// shortcut: `~` and `~/...` only; `~user` stays as written.
+pub fn home(path: &str) -> String {
+    let home = std::env::var("HOME").or(std::env::var("USERPROFILE"));
+    match (path.strip_prefix('~'), home) {
+        (Some(rest), Ok(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            format!("{home}{rest}")
+        }
+        _ => path.to_string(),
     }
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
-    let read = std::fs::read_dir(dir.unwrap_or(std::path::Path::new(".")));
-    let entries = read.into_iter().flatten().flatten();
-    let names = entries.filter_map(|e| e.file_name().into_string().ok());
-    let mut found: Vec<String> = names
-        .filter(|n| glob(name, n, false) && (name.starts_with('.') || !n.starts_with('.')))
-        .map(|n| dir.map_or(n.clone(), |d| d.join(&n).display().to_string()))
-        .collect();
-    found.sort();
-    // No file: the name as it is, for the error that says which.
-    if found.is_empty() {
-        return vec![pattern.to_string()];
-    }
-    found
 }
 
+/// The files that a name with `*`, `?` or `[..]` in any of its parts stands for, in order;
+/// the name itself (with its `~` replaced) when it has none of them, when a file has that
+/// very name, or when nothing matches: the error then says which.
+pub fn files(pattern: &str) -> Vec<String> {
+    let pattern = home(pattern);
+    let wild = |part: &str| part.contains(['*', '?', '[']);
+    if !wild(&pattern) || std::path::Path::new(&pattern).exists() {
+        return vec![pattern];
+    }
+    // The paths that match so far, one part of the pattern after the other.
+    let mut found = vec![std::path::PathBuf::new()];
+    for part in std::path::Path::new(&pattern).components() {
+        let part = part.as_os_str().to_string_lossy();
+        if !wild(&part) {
+            found.iter_mut().for_each(|path| path.push(&*part));
+            continue;
+        }
+        let inside = |dir: &std::path::PathBuf| {
+            let here = std::path::Path::new(".");
+            let read = std::fs::read_dir(if dir.as_os_str().is_empty() {
+                here
+            } else {
+                dir
+            });
+            let names = (read.into_iter().flatten().flatten())
+                .filter_map(|e| e.file_name().into_string().ok());
+            // A name that starts with a dot is asked for with one.
+            let mut names: Vec<String> = names
+                .filter(|n| glob(&part, n, false) && (part.starts_with('.') || !n.starts_with('.')))
+                .collect();
+            names.sort();
+            names.into_iter().map(|n| dir.join(n)).collect::<Vec<_>>()
+        };
+        found = found.iter().flat_map(inside).collect();
+    }
+    found.retain(|path| path.exists());
+    if found.is_empty() {
+        return vec![pattern];
+    }
+    found.iter().map(|p| p.display().to_string()).collect()
+}
+
+/// A list of these elements, quoted as Tcl quotes them.
 pub fn join(items: &[String]) -> String {
     let quote = |(i, item): (usize, &String)| -> String {
         let braces = item.is_empty()
@@ -1475,7 +1504,7 @@ impl Interp {
                     }
                 };
                 let file = options
-                    .open(arg(0))
+                    .open(home(arg(0)))
                     .map_err(|e| Flow::Error(format!("couldn't open \"{}\": {e}", arg(0))))?;
                 // As Tcl does, the lowest number that is free, after the three standard ones.
                 let free = (3..).find(|n| !self.files.contains_key(&format!("file{n}")));
@@ -2063,7 +2092,8 @@ impl Interp {
                 other => error(format!("info {other} is not supported yet")),
             },
             ("file", 2..) => {
-                let path = std::path::Path::new(arg(1));
+                let named = home(arg(1));
+                let path = std::path::Path::new(&named);
                 let text = |p: Option<&std::ffi::OsStr>| {
                     Ok(p.map(|p| p.to_string_lossy().to_string())
                         .unwrap_or_default())
@@ -2137,14 +2167,14 @@ impl Interp {
                 Ok(dir) => Ok(dir.display().to_string()),
                 Err(e) => error(e.to_string()),
             },
-            ("cd", 1) => match std::env::set_current_dir(arg(0)) {
+            ("cd", 1) => match std::env::set_current_dir(home(arg(0))) {
                 Ok(()) => none,
                 Err(e) => error(format!(
                     "couldn't change working directory to \"{}\": {e}",
                     arg(0)
                 )),
             },
-            ("source", 1) => match std::fs::read_to_string(arg(0)) {
+            ("source", 1) => match std::fs::read_to_string(home(arg(0))) {
                 Ok(script) => {
                     let outer = std::mem::replace(&mut self.script, arg(0).to_string());
                     let result = self.eval(host, &script);
@@ -2322,5 +2352,44 @@ impl Interp {
                 "string {other} is not supported yet, or has wrong # args"
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wildcards in the directories of a path and in its file name, and `~`.
+    #[test]
+    fn wildcards_and_home() {
+        let root = std::env::temp_dir().join(format!("vdbg-files-{}", std::process::id()));
+        for file in [
+            "ip_a/rtl/x.vhd",
+            "ip_b/rtl/y.vhd",
+            "ip_b/rtl/z.v",
+            "doc/rtl/.hidden.vhd",
+        ] {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        let at = |tail: &str| format!("{}/{tail}", root.display());
+        assert_eq!(
+            files(&at("ip_*/rtl/*.vhd")),
+            [at("ip_a/rtl/x.vhd"), at("ip_b/rtl/y.vhd")]
+        );
+        assert_eq!(files(&at("*/rtl/z.v")), [at("ip_b/rtl/z.v")]);
+        assert_eq!(files(&at("ip_?/rtl/[xy].vhd")).len(), 2);
+        // Nothing matches: the name as it was, for the error message.
+        assert_eq!(files(&at("ip_*/src/*.vhd")), [at("ip_*/src/*.vhd")]);
+        assert_eq!(files(&at("ip_a/rtl/x.vhd")), [at("ip_a/rtl/x.vhd")]);
+        std::fs::remove_dir_all(&root).unwrap();
+        if let Ok(home) = std::env::var("HOME") {
+            assert_eq!(super::home("~/a/b.vhd"), format!("{home}/a/b.vhd"));
+            assert_eq!(super::home("~"), home);
+            assert_eq!(files("~/no such *.vhd"), [format!("{home}/no such *.vhd")]);
+        }
+        assert_eq!(super::home("a/~/b"), "a/~/b");
+        assert_eq!(super::home("~user/b"), "~user/b");
     }
 }

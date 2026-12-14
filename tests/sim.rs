@@ -576,6 +576,13 @@ fn name_forms() {
     transcript("name_forms", 0);
 }
 
+/// A component instance without a port map under a configuration specification whose
+/// maps name the generics and ports of the component: they stand at their defaults.
+#[test]
+fn binding_open_ports() {
+    transcript("binding_open_ports", 0);
+}
+
 /// Arrays of records with open elements.
 #[test]
 fn record_arrays() {

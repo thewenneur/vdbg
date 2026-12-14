@@ -8794,7 +8794,7 @@ impl<'a> Fx<'_, 'a, '_> {
     /// guard, then its declarations and statements.
     fn block(&mut self, n: &SyntaxNode, maps: Option<[HashMap<String, Obj>; 2]>) -> R<()> {
         if let Some(maps) = maps {
-            self.interface(n, self.cx.file, &maps)?;
+            self.interface(n, self.cx.file, &maps, false)?;
             // A port left open is a signal of the block.
             for decl in (child(n, K::PORT_CLAUSE).iter())
                 .flat_map(|c| c.descendants())
@@ -9139,7 +9139,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 if let Some((component, cfile)) = defaults_of {
                     // A default may be written with the generics before it.
                     let saved = self.cx.scope.clone();
-                    self.interface(&component, cfile, &maps)?;
+                    self.interface(&component, cfile, &maps, false)?;
                     let done = self.in_file(cfile, |fx| {
                         let generics = child(&component, K::GENERIC_CLAUSE);
                         for decl in generics.iter().flat_map(|g| g.descendants()) {
@@ -9175,7 +9175,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 // gives those of the entity, written with the names of the component.
                 let given = self.associate(n, &component, cfile, name)?;
                 let saved = self.cx.scope.clone();
-                self.interface(&component, cfile, &given)?;
+                self.interface(&component, cfile, &given, true)?;
                 let mut maps = self.in_file(file, |fx| fx.associate(&ind, &entity, efile, name));
                 self.cx.scope = saved;
                 // An aspect that the binding leaves out: each formal takes the one of the
@@ -9380,6 +9380,7 @@ impl<'a> Fx<'_, 'a, '_> {
         component: &SyntaxNode,
         file: FileId,
         given: &[HashMap<String, Obj>; 2],
+        open_ports: bool,
     ) -> R<()> {
         self.in_file(file, |fx| {
             for decl in component
@@ -9402,6 +9403,21 @@ impl<'a> Fx<'_, 'a, '_> {
                                 .ok_or("internal: interface without a subtype")?;
                             let ty = fx.subtype(&ind)?;
                             fx.constant(Some(&ty), &init)?
+                        }
+                        // A port that the instance leaves open: a signal of its own, for
+                        // the port map of a binding to connect.
+                        (None, init) if open_ports => {
+                            let ind = child(&decl, K::SUBTYPE_INDICATION)
+                                .ok_or("internal: interface without a subtype")?;
+                            let ty = fx.subtype(&ind)?;
+                            if !ty.constrained() {
+                                continue;
+                            }
+                            let net = fx.cx.new_net(format!("{}/{key}", fx.cx.path), &ty)?;
+                            if let Some(init) = &init {
+                                fx.init_net(net, &ty, init)?;
+                            }
+                            Obj::Sig { net, off: 0, ty }
                         }
                         _ => continue,
                     };

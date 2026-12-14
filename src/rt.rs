@@ -2135,20 +2135,14 @@ pub extern "C" fn rt_mirror(flag: i64, bounds: i64, v: i64) -> i64 {
     if down { 2 * low + len - 1 - v } else { v }
 }
 
-/// `T'value(text)`: an integer (`kind` -1), the bits of a real (-2), a time (-3), or the
-/// position of a literal of the enumeration `kind`.
-pub extern "C" fn rt_value(p: i64, len: i64, kind: i64, loc: i64) -> i64 {
-    // SAFETY: compiled code passes a buffer of `len` bytes.
-    let text: String = unsafe { bytes(p, len) }
-        .iter()
-        .map(|b| *b as char)
-        .collect();
-    let text = text.trim();
+/// The value of a number as text: an integer (`kind` -1), the bits of a real (-2), a time
+/// in femtoseconds (-3).
+fn number(text: &str, kind: i64) -> Option<i64> {
     let plain = text.replace('_', "");
-    let value = match kind {
+    match kind {
         -1 => plain.parse::<i64>().ok(),
         -2 => plain.parse::<f64>().ok().map(|v| v.to_bits() as i64),
-        -3 => plain.split_once(char::is_whitespace).and_then(|(n, unit)| {
+        _ => plain.split_once(char::is_whitespace).and_then(|(n, unit)| {
             let fs = match unit.trim().to_lowercase().as_str() {
                 "fs" => 1.0,
                 "ps" => 1e3,
@@ -2162,6 +2156,20 @@ pub extern "C" fn rt_value(p: i64, len: i64, kind: i64, loc: i64) -> i64 {
             };
             Some((n.parse::<f64>().ok()? * fs).round() as i64)
         }),
+    }
+}
+
+/// `T'value(text)`: an integer (`kind` -1), the bits of a real (-2), a time (-3), or the
+/// position of a literal of the enumeration `kind`.
+pub extern "C" fn rt_value(p: i64, len: i64, kind: i64, loc: i64) -> i64 {
+    // SAFETY: compiled code passes a buffer of `len` bytes.
+    let text: String = unsafe { bytes(p, len) }
+        .iter()
+        .map(|b| *b as char)
+        .collect();
+    let text = text.trim();
+    let value = match kind {
+        -3..=-1 => number(text, kind),
         _ => (k().enums[kind as usize].iter())
             .position(|l| match l.starts_with('\'') {
                 true => l == text,
@@ -3161,6 +3169,56 @@ pub extern "C" fn rt_readline(file: i64, var: i64, loc: i64) -> i64 {
     0
 }
 
+/// `write(f, value)` of a file that is not text: the bytes of the value, after their count
+/// when `open` (a type without a fixed length).
+pub extern "C" fn rt_file_put(file: i64, addr: i64, len: i64, open: i64, loc: i64) -> i64 {
+    let k = k();
+    // SAFETY: compiled code passes the address of a value of `len` bytes.
+    let value = unsafe { bytes(addr, len) };
+    let Some(Some(TextFile::Write(f))) = k.files.get_mut((file - 1) as usize) else {
+        let loc = k.locs[loc as usize].clone();
+        k.fatal(&format!("the file is not open for writing at {loc}"));
+    };
+    if open != 0 {
+        let _ = f.write_all(&(len as u32).to_le_bytes());
+    }
+    let _ = f.write_all(value);
+    0
+}
+
+/// `read(f, variable)` of a file that is not text (`open`: 1 when a count comes first, 2 for
+/// the characters of a text file); the count of bytes the file had for it.
+pub extern "C" fn rt_file_get(file: i64, addr: i64, len: i64, open: i64, loc: i64) -> i64 {
+    use std::io::Read;
+    let k = k();
+    let mut count = [0; 4];
+    let mut value = vec![0; len as usize];
+    let r = reader(k, file, loc);
+    let done = match open {
+        0 => r.read_exact(&mut value),
+        1 => r.read_exact(&mut count).and_then(|_| {
+            value.resize(u32::from_le_bytes(count) as usize, 0);
+            r.read_exact(&mut value)
+        }),
+        // A file of text read as characters: those that are left, `len` at most.
+        _ => {
+            value.clear();
+            r.by_ref()
+                .take(len as u64)
+                .read_to_end(&mut value)
+                .map(|_| ())
+        }
+    };
+    if done.is_err() {
+        let loc = k.locs[loc as usize].clone();
+        k.fatal(&format!("`read` past the end of the file at {loc}"));
+    }
+    let fits = value.len().min(len as usize);
+    // SAFETY: compiled code passes the address of a variable of `len` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), addr as *mut u8, fits) };
+    value.len() as i64
+}
+
 /// `write(f, text)`: the message built so far goes to the file as it is. On the
 /// transcript, the line stays open until an end of line comes.
 pub extern "C" fn rt_file_write(file: i64, loc: i64) -> i64 {
@@ -3240,6 +3298,17 @@ pub extern "C" fn rt_line_read(var: i64, kind: i64, table: i64) -> i64 {
             .char_indices()
             .take_while(|&(i, c)| c.is_ascii_digit() || i == 0 && matches!(c, '-' | '+'))
             .count(),
+        // A real, and a time: a number, spaces, a unit.
+        3 | 4 => {
+            let digit = |c: char| c.is_ascii_digit() || "+-._eE".contains(c);
+            let number = rest.len() - rest.trim_start_matches(digit).len();
+            let unit = rest[number..].trim_start();
+            let name = unit.len() - unit.trim_start_matches(char::is_alphabetic).len();
+            match kind {
+                3 => number,
+                _ => rest.len() - unit.len() + name,
+            }
+        }
         _ => rest
             .chars()
             .take_while(|c| c.is_alphanumeric() || *c == '_')
@@ -3250,6 +3319,7 @@ pub extern "C" fn rt_line_read(var: i64, kind: i64, table: i64) -> i64 {
     let value = match kind {
         0 => word.chars().next().map(|c| c as i64),
         1 => word.parse::<i64>().ok(),
+        3 | 4 => number(word, 1 - kind),
         _ => {
             let key = if chars {
                 format!("'{word}'")

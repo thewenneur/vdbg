@@ -2166,7 +2166,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 }
                 K::ACCESS_TYPE_DEF => Ok(Ty::Acc(d)),
                 K::PROTECTED_TYPE_DEF => Ok(Ty::Prot(d)),
-                // shortcut: every file is a text file; add binary files when a design reads or writes one.
+                // The type of the values is read where the file is used: `file_elem`.
                 K::FILE_TYPE_DEF => Ok(Ty::File),
                 K::RECORD_TYPE_DEF => {
                     let (mut fields, mut off) = (vec![], 0);
@@ -7301,6 +7301,77 @@ impl<'a> Fx<'_, 'a, '_> {
         ))
     }
 
+    /// The type of the values of the file `f`, when it is not a file of text.
+    fn file_elem(&mut self, f: &SyntaxNode) -> R<Option<Ty>> {
+        let Some((_, decl)) = self.target(f) else {
+            return Ok(None);
+        };
+        let Ok(node) = self.decl_node(decl, &[K::FILE_DECL, K::INTERFACE_OBJECT_DECL]) else {
+            return Ok(None);
+        };
+        let of = self.in_file(decl.file, |fx| {
+            let mark = child(&node, K::SUBTYPE_INDICATION)
+                .and_then(|ind| ind.children().find(|c| c.kind() == K::NAME))
+                .and_then(|mark| last_ident(&mark));
+            let Some(ty) = mark.and_then(|t| fx.targets(&t).first().copied()) else {
+                return Ok(None);
+            };
+            let ty = fx.cx.decl(ty)?;
+            let Ok(node) = fx.decl_node(ty, &[K::TYPE_DECL]) else {
+                return Ok(None);
+            };
+            let def = child(&node, K::FILE_TYPE_DEF).and_then(|def| after(&def, K::OF_KW));
+            Ok(def.map(|of| (ty.file, of)))
+        })?;
+        let Some((file, of)) = of else {
+            return Ok(None);
+        };
+        let ty = self.in_file(file, |fx| fx.marked(&of))?;
+        let character = Ty::Enum(self.cx.character);
+        let text = matches!(&ty, Ty::Arr(a) if a.elem == character && !ty.constrained());
+        Ok((!text).then_some(ty))
+    }
+
+    /// `write(f, value)` and `read(f, variable [, length])` of a file that is not text: the
+    /// bytes of the value as they are in memory, after their count when the type has no
+    /// fixed length.
+    // shortcut: the layout is vdbg's own, so such a file is read back by vdbg only; match
+    // ModelSim's layout if a design exchanges binary files with it.
+    fn raw_file(
+        &mut self,
+        n: &SyntaxNode,
+        elem: Option<&Ty>,
+        args: &[SyntaxNode],
+        write: bool,
+    ) -> R<()> {
+        let (_, f) = self.expr(&args[0], None)?;
+        // Without a type: the characters of a file of text, read into a string.
+        let open = elem.map_or(2, |e| !e.constrained() as i64);
+        let (open, loc) = (V::K(open), V::K(self.loc));
+        if let (true, Some(elem)) = (write, elem) {
+            let (ty, v) = self.expr(&args[1], Some(elem))?;
+            let (len, addr) = (self.size_v(&ty), self.addr_of(&ty, v));
+            let put = rt::rt_file_put as *const () as usize;
+            self.call(put, &[f, addr, len, open, loc]);
+            return Ok(());
+        }
+        let p = self.place(&args[1])?;
+        if p.sig.is_some() || p.konst.is_some() {
+            return self.err(n, "`read` needs a variable");
+        }
+        let len = self.size_v(&p.ty);
+        let get = rt::rt_file_get as *const () as usize;
+        let got = self.call(get, &[f, p.addr, len, open, loc]);
+        if let (Some(count), Ty::Arr(a)) = (args.get(2), &p.ty) {
+            // The number of elements that the file had.
+            let each = self.size_v(&a.elem);
+            let count = self.place(count)?;
+            let got = self.ibin(Op::Div, got, each);
+            self.store(count.addr, 0, &count.ty, got);
+        }
+        Ok(())
+    }
+
     /// Appends a value's text, as textio writes it, to the kernel's message buffer.
     fn text(&mut self, n: &SyntaxNode, hex: bool) -> R<()> {
         // A bare character literal is a character.
@@ -7364,6 +7435,10 @@ impl<'a> Fx<'_, 'a, '_> {
             "write" | "hwrite" | "swrite" => {
                 argc(self, 2..=4)?;
                 let l = self.place(&args[0])?;
+                if let (Ty::File, Some(elem)) = (&l.ty, self.file_elem(&args[0])?) {
+                    self.raw_file(n, Some(&elem), args, true)?;
+                    return Ok(true);
+                }
                 if l.ty == Ty::File && args.len() == 2 {
                     // `write(f, text)` of a text file: the characters, and no end of line.
                     let (_, f) = self.expr(&args[0], None)?;
@@ -7405,6 +7480,11 @@ impl<'a> Fx<'_, 'a, '_> {
             "read" | "hread" => {
                 argc(self, 2..=3)?;
                 let l = self.place(&args[0])?;
+                if l.ty == Ty::File {
+                    let elem = self.file_elem(&args[0])?;
+                    self.raw_file(n, elem.as_ref(), args, false)?;
+                    return Ok(true);
+                }
                 let p = self.place(&args[1])?;
                 if !self.is_line(&l.ty) || p.sig.is_some() || p.konst.is_some() {
                     return self.unsupported(n, "this `read`: it needs a line and a variable");
@@ -7418,16 +7498,18 @@ impl<'a> Fx<'_, 'a, '_> {
                         let args = [
                             l.addr,
                             p.addr,
-                            V::K(p.ty.size() as i64),
+                            self.size_v(&p.ty),
                             V::K(table as i64),
                             V::K((name == "hread") as i64),
                         ];
                         self.call(rt::rt_line_read_vec as *const () as usize, &args);
                     }
-                    Ty::Int(_) | Ty::Enum(_) => {
+                    Ty::Int(_) | Ty::Enum(_) | Ty::Real | Ty::Time => {
                         let (kind, table) = match &p.ty {
                             Ty::Enum(e) if *e == self.cx.character => (0, 0),
                             Ty::Enum(e) => (2, self.cx.enum_table(*e)?),
+                            Ty::Real => (3, 0),
+                            Ty::Time => (4, 0),
                             _ => (1, 0),
                         };
                         let v = self.call(

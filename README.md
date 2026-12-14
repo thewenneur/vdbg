@@ -367,8 +367,10 @@ the design.
 - `std.textio`: a `line` is a pointer to a string (`new string'(...)`, `l.all`,
   `l'length`, `l(i)`, `deallocate`); text files (`file_open`, `file_close`, `endfile`, `readline`,
   `writeline`, also to `output`), `write`, `hwrite`, `read`, `hread` for
-  characters, strings, integers, booleans, times, bits and vectors; `tee`, `justify`,
-  `write(f, text)` straight to a text file, a file declared in a package.
+  characters, strings, integers, reals, booleans, times, bits and vectors; `tee`, `justify`,
+  `write(f, text)` straight to a text file, a file declared in a package. Files that
+  are not text (`file of integer`, of a record, of an array of any length) with `write(f, v)`,
+  `read(f, v)` and `read(f, v, length)`; their layout is vdbg's own.
 - Instances: generics and ports by name or position, expressions and literals
   as actuals, a port associated piece by piece (`d(7 downto 0) => a, d(8) => b`),
   ports connected to an element of a record or of an array.
@@ -526,7 +528,7 @@ nothing is silently ignored. The main gaps, in the order planned:
 1. Aggregates with named choices other than `(others => x)` and `(l to r => x)`,
    and signals, on arrays whose length is only known when the simulation runs
    (slices, variables, parameters, results, every operator and `&` work, inside
-   subprograms); binary files, a slice or the range of an array made
+   subprograms); a slice or the range of an array made
    by `new` with a descending range that the type leaves open (the rest works).
 2. In a subprogram that calls itself to a depth that only the running code
    decides: a `wait`, signal parameters.

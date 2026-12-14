@@ -9751,11 +9751,6 @@ impl<'a> Fx<'_, 'a, '_> {
         }
     }
 
-    /// A port associated piece by piece: `data(7 downto 0) => a, data(8) => b`.
-    /// The port is a signal of its own, and each piece is copied by an implied process.
-    // shortcut: the copy costs a delta cycle that a direct connection does not have; connect
-    // the pieces as one net when a design depends on the delta at which such a port changes.
-    #[allow(clippy::too_many_arguments)]
     /// `g(2) => v`: one element of an array generic that is given piece by piece.
     // shortcut: one index of a constrained array; a slice or a record element is refused,
     // upgrade when a design needs one.
@@ -9818,6 +9813,11 @@ impl<'a> Fx<'_, 'a, '_> {
         Ok(())
     }
 
+    /// A port associated piece by piece: `data(7 downto 0) => a, data(8) => b`.
+    /// The port is a signal of its own, and each piece is copied by an implied process.
+    // shortcut: the copy costs a delta cycle that a direct connection does not have; connect
+    // the pieces as one net when a design depends on the delta at which such a port changes.
+    #[allow(clippy::too_many_arguments)]
     fn partial(
         &mut self,
         el: &SyntaxNode,

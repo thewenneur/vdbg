@@ -9315,11 +9315,10 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                     continue;
                 }
-                if let (0, true, Some(f)) = (
-                    i,
-                    has(&el, K::ARROW),
-                    el.children().next().filter(|f| f.kind() == K::CALL_EXPR),
-                ) {
+                if i == 0
+                    && let Some(f) = el.children().next().filter(|f| f.kind() == K::CALL_EXPR)
+                    && has(&el, K::ARROW)
+                {
                     self.partial_generic(&el, &f, entity, efile, name, &mut maps)?;
                     continue;
                 }

@@ -2281,6 +2281,11 @@ impl<'a> Fx<'_, 'a, '_> {
         c: Option<&SyntaxNode>,
         inner: &[Option<SyntaxNode>],
     ) -> R<Ty> {
+        // The elements of the array are records: the constraints left are for their elements.
+        if let Ty::Rec(r) = ty {
+            let given = c.into_iter().chain(inner.iter().flatten()).cloned();
+            return self.constrain_record(&r.clone(), &given.collect::<Vec<_>>());
+        }
         let (Some(a), Some(c)) = (ty.arr(), c) else {
             return match c {
                 Some(c) => self.err(c, "constraint on a type that is not an array"),
@@ -2705,6 +2710,19 @@ impl<'a> Fx<'_, 'a, '_> {
                 let Some((d, decl)) = self.target(n) else {
                     return self.err(n, &format!("unresolved name `{}`", n.text()));
                 };
+                if let Some(g) = self.cx.generic_of(d) {
+                    // Something of a generic package: that of the instance the name means.
+                    let inst = self.instance_for(n, g)?;
+                    if self.cx.cur_inst.get(&g) != Some(&inst) {
+                        let outer = self.cx.cur_inst.insert(g, inst);
+                        let place = self.place(n);
+                        match outer {
+                            Some(o) => self.cx.cur_inst.insert(g, o),
+                            None => self.cx.cur_inst.remove(&g),
+                        };
+                        return place;
+                    }
+                }
                 if decl.kind == DeclKind::Alias {
                     // The object that the alias names, seen with the bounds the alias gives.
                     let node = self.decl_node(decl, &[K::ALIAS_DECL])?;
@@ -2738,19 +2756,6 @@ impl<'a> Fx<'_, 'a, '_> {
                     fixed: (0, ty.extent()),
                     frozen: false,
                 };
-                if let Some(g) = self.cx.generic_of(d) {
-                    // Something of a generic package: that of the instance the name means.
-                    let inst = self.instance_for(n, g)?;
-                    if self.cx.cur_inst.get(&g) != Some(&inst) {
-                        let outer = self.cx.cur_inst.insert(g, inst);
-                        let place = self.place(n);
-                        match outer {
-                            Some(o) => self.cx.cur_inst.insert(g, o),
-                            None => self.cx.cur_inst.remove(&g),
-                        };
-                        return place;
-                    }
-                }
                 let known = self.cx.scope.get(&d).or(self.cx.global(d)).cloned();
                 // What is made now is not the memory of a call of the subprogram being
                 // compiled apart, if any: see `Kernel::set_frame`.
@@ -5317,18 +5322,29 @@ impl<'a> Fx<'_, 'a, '_> {
         let (file, saved) = (decl.file, self.cx.file);
         let outer = std::mem::replace(&mut self.cx.path, path);
         let first = self.cx.k.allocated();
-        let obj = scratch(self.cx, |fx| {
+        // shortcut: the signals of two instances of a generic package have the same path,
+        // name them after the instance when a design shows both in the waves.
+        let made = scratch(self.cx, |fx| {
             fx.cx.file = file;
             fx.decl(&node)?;
-            Ok((fx.cx.scope.get(&d).cloned(), true))
+            // Every signal of the declaration, kept for this instance of the package only.
+            let mut made = vec![];
+            for id in child(&node, K::IDENT_LIST).iter().flat_map(idents) {
+                let each = fx.decl_at(&id)?;
+                made.extend(fx.cx.scope.remove(&each).map(|obj| (each, obj)));
+            }
+            Ok((made, true))
         });
         self.cx.file = saved;
         self.cx.path = outer;
-        let obj = obj?.ok_or("internal: signal without an object")?;
+        let made = made?;
         // Not the memory of a call of the subprogram being compiled apart, if any.
         self.cx.k.lasting.push((first, self.cx.k.allocated()));
-        self.cx.set_global(d, obj.clone());
-        Ok(obj)
+        for (each, obj) in &made {
+            self.cx.set_global(*each, obj.clone());
+        }
+        let obj = made.into_iter().find(|(each, _)| *each == d);
+        Ok(obj.ok_or("internal: signal without an object")?.1)
     }
 
     /// A file of a package: made, and opened if its declaration says so, at first use.
@@ -5487,6 +5503,27 @@ impl<'a> Fx<'_, 'a, '_> {
             };
         }
         result
+    }
+
+    /// Whether the object that the name `n` starts from, through indexes, record elements
+    /// and aliases, is a signal.
+    fn names_signal(&mut self, n: &SyntaxNode) -> bool {
+        let mut base = Some(n.clone());
+        while let Some(b) = base.clone().filter(|b| {
+            matches!(b.kind(), K::CALL_EXPR | K::PAREN_EXPR | K::SELECTED_NAME)
+                && self.target(b).is_none()
+        }) {
+            base = b.children().next();
+        }
+        let Some((_, decl)) = base.and_then(|b| self.target(&b)) else {
+            return false;
+        };
+        if decl.kind != DeclKind::Alias {
+            return decl.kind.is_signal();
+        }
+        let named = (self.decl_node(decl, &[K::ALIAS_DECL]).ok()).and_then(|n| after(&n, K::IS_KW));
+        let file = decl.file;
+        named.is_some_and(|named| self.in_file(file, |fx| Ok(fx.names_signal(&named))) == Ok(true))
     }
 
     /// The subprograms that an alias names; anything else is itself.
@@ -5714,20 +5751,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 all
             }
         };
-        let of_g = |d: &DeclId| all.iter().any(|(i, u)| i == d && *u == g);
-        let named = |fx: &Self, node: &SyntaxNode| -> Vec<DeclId> {
-            let tokens = node
-                .descendants_with_tokens()
-                .filter_map(|e| e.into_token());
-            let mut found: Vec<DeclId> = tokens
-                .filter(|t| t.kind() == K::IDENT)
-                .flat_map(|t| fx.targets(&t))
-                .filter(of_g)
-                .collect();
-            found.dedup();
-            found
-        };
-        if let Some(inst) = named(self, n).first() {
+        if let Some(inst) = Self::named_instances(self, &all, g, n).first() {
             return Ok(*inst);
         }
         if let Some(inst) = self.cx.cur_inst.get(&g) {
@@ -5735,44 +5759,210 @@ impl<'a> Fx<'_, 'a, '_> {
         }
         let mut of: Vec<DeclId> = all.iter().filter(|(_, u)| *u == g).map(|x| x.0).collect();
         if of.len() > 1 {
-            // The clauses of this file, and of the entity or package that its units are of.
-            let units = self.cx.an.units();
-            let here = units.iter().filter(|u| u.file == self.cx.file);
-            let mut files = vec![self.cx.file];
-            for u in here.filter(|u| u.primary.is_some()) {
-                let first = |p: &&vfl_sema::UnitInfo| {
-                    Some(&p.name) == u.primary.as_ref() && p.library == u.library
-                };
-                files.extend(units.iter().filter(first).map(|p| p.file));
-            }
-            let saved = self.cx.file;
-            let (mut used, mut at) = (vec![], 0);
-            while let Some(&file) = files.get(at) {
-                at += 1;
-                self.cx.file = file;
-                let root = self.cx.roots[file as usize].clone();
-                let clauses = root.descendants().filter(|c| c.kind() == K::USE_CLAUSE);
-                used.extend(clauses.flat_map(|c| named(self, &c)));
-                // `context lib.c;`: the clauses of that context too.
-                for c in (root.descendants()).filter(|c| c.kind() == K::CONTEXT_REFERENCE) {
-                    let tokens = c.descendants_with_tokens().filter_map(|e| e.into_token());
-                    let names = tokens.filter(|t| t.kind() == K::IDENT);
-                    for d in names.flat_map(|t| self.targets(&t)).collect::<Vec<_>>() {
-                        let file = self.cx.an.decl(d).map(|d| d.file);
-                        files.extend(file.filter(|f| !files.contains(f)));
+            of = self.used_instances(&all, g, self.cx.file, n);
+        }
+        if of.len() > 1 {
+            // Several instances are used here (scoreboards of two types): the instance that
+            // the type of an object beside the name is written with, as in
+            // `signal s : lib.inst.t` for `s <= f(x)` or `p(s, x)`.
+            // shortcut: read from the text of the declarations, innermost call first; ask
+            // vfl for the instance of a type when a design needs more.
+            let objects = [
+                K::SIGNAL_DECL,
+                K::VARIABLE_DECL,
+                K::CONSTANT_DECL,
+                K::INTERFACE_OBJECT_DECL,
+                K::ELEMENT_DECL,
+            ];
+            // The name of the type in a subtype indication.
+            let mark_ident = |ind: &SyntaxNode| {
+                let mark = ind
+                    .children()
+                    .find(|c| matches!(c.kind(), K::NAME | K::SELECTED_NAME));
+                mark.as_ref().and_then(last_ident)
+            };
+            let mut around = n.parent();
+            while let Some(node) = around {
+                let tokens = node
+                    .descendants_with_tokens()
+                    .filter_map(|e| e.into_token());
+                let names: Vec<_> = tokens.filter(|t| t.kind() == K::IDENT).collect();
+                let mut found = vec![];
+                // The subtype indications of the objects named, and of the record elements
+                // selected from them (`rec.fifo`, one record deep), with their files.
+                let mut marks: Vec<(SyntaxNode, FileId)> = vec![];
+                for t in &names {
+                    let mut decls = self.targets(t);
+                    let mut of_record = None;
+                    if decls.is_empty()
+                        && let Some(prefix) = (t.parent())
+                            .filter(|p| p.kind() == K::SELECTED_NAME)
+                            .and_then(|p| p.children().next())
+                    {
+                        // An element: found in the record type of the object before it.
+                        decls = (last_ident(&prefix).map(|t| self.targets(&t))).unwrap_or_default();
+                        of_record = Some(identifier_key(t.text()).to_string());
+                    }
+                    for d in decls {
+                        let Some(decl) = self.cx.an.decl(d) else {
+                            continue;
+                        };
+                        let Ok(at) = self.decl_node(decl, &objects) else {
+                            continue;
+                        };
+                        let Some(ind) = child(&at, K::SUBTYPE_INDICATION) else {
+                            continue;
+                        };
+                        let Some(element) = &of_record else {
+                            marks.push((ind, decl.file));
+                            continue;
+                        };
+                        let saved = std::mem::replace(&mut self.cx.file, decl.file);
+                        let types =
+                            (mark_ident(&ind).map(|t| self.targets(&t))).unwrap_or_default();
+                        self.cx.file = saved;
+                        for ty in types.iter().filter_map(|d| self.cx.an.decl(*d)) {
+                            let Ok(def) = self.decl_node(ty, &[K::TYPE_DECL]) else {
+                                continue;
+                            };
+                            let elements =
+                                def.descendants().filter(|c| c.kind() == K::ELEMENT_DECL);
+                            let named = |c: &SyntaxNode| {
+                                (child(c, K::IDENT_LIST).iter().flat_map(idents))
+                                    .any(|id| identifier_key(id.text()) == *element)
+                            };
+                            let inds = elements
+                                .filter(named)
+                                .filter_map(|c| child(&c, K::SUBTYPE_INDICATION));
+                            marks.extend(inds.map(|ind| (ind, ty.file)));
+                        }
                     }
                 }
+                for (ind, file) in marks {
+                    // The instance its type mark names, else the one its file uses.
+                    let saved = std::mem::replace(&mut self.cx.file, file);
+                    let mut insts = Self::named_instances(self, &all, g, &ind);
+                    let generic = mark_ident(&ind).is_some_and(|t| {
+                        self.targets(&t)
+                            .iter()
+                            .any(|d| self.cx.generic_of(*d) == Some(g))
+                    });
+                    self.cx.file = saved;
+                    if insts.is_empty() && generic {
+                        insts = self.used_instances(&all, g, file, &ind);
+                    }
+                    if let [inst] = insts[..] {
+                        found.push(inst);
+                    }
+                }
+                found.sort();
+                found.dedup();
+                if let [inst] = found[..] {
+                    return Ok(inst);
+                }
+                // Up to the statement the name is in.
+                let ends = !found.is_empty() || format!("{:?}", node.kind()).ends_with("_STMT");
+                around = node.parent().filter(|_| !ends);
             }
-            self.cx.file = saved;
-            used.sort();
-            used.dedup();
-            of = used;
         }
         match of[..] {
             [inst] => Ok(inst),
             [] => self.err(n, "this is of a generic package: it takes an instance of the package (`package p is new ...`)"),
             _ => self.unsupported(n, "a name that several instances of a generic package give: write it with the instance (`instance.name`)"),
         }
+    }
+
+    /// The instances of the generic package `g` that the names in `node` are.
+    fn named_instances(
+        fx: &Self,
+        all: &[(DeclId, UnitId)],
+        g: UnitId,
+        node: &SyntaxNode,
+    ) -> Vec<DeclId> {
+        let tokens = node
+            .descendants_with_tokens()
+            .filter_map(|e| e.into_token());
+        let mut found: Vec<DeclId> = tokens
+            .filter(|t| t.kind() == K::IDENT)
+            .flat_map(|t| fx.targets(&t))
+            .filter(|d| all.iter().any(|(i, u)| i == d && *u == g))
+            .collect();
+        found.dedup();
+        found
+    }
+
+    /// The instances of `g` that the use clauses of `file` name: its own, those of the
+    /// entity or package that its units are of, and those of the contexts they refer to.
+    /// Of `file` itself, only the clauses of the design unit that `at` is in count.
+    fn used_instances(
+        &mut self,
+        all: &[(DeclId, UnitId)],
+        g: UnitId,
+        file: FileId,
+        at: &SyntaxNode,
+    ) -> Vec<DeclId> {
+        // That unit, and the entity or package it is of when this file has it too.
+        let root = self.cx.roots[file as usize].clone();
+        let in_file: Vec<_> = (root.children().filter(|c| c.kind() == K::DESIGN_UNIT))
+            .map(|c| c.text_range())
+            .collect();
+        let unit = at.ancestors().find(|a| a.kind() == K::DESIGN_UNIT);
+        let index = unit.and_then(|u| in_file.iter().position(|r| *r == u.text_range()));
+        let mut ranges = vec![];
+        if let Some(index) = index {
+            let units = self.cx.an.units();
+            let me = units.iter().find(|u| u.file == file && u.index == index);
+            let first = me.and_then(|me| {
+                units.iter().find(|p| {
+                    p.file == file
+                        && Some(&p.name) == me.primary.as_ref()
+                        && p.library == me.library
+                })
+            });
+            ranges.push(in_file[index]);
+            ranges.extend(first.and_then(|p| in_file.get(p.index)).copied());
+        }
+        let units = self.cx.an.units();
+        let here = units.iter().filter(|u| u.file == file);
+        let mut files = vec![file];
+        for u in here.filter(|u| u.primary.is_some()) {
+            let first = |p: &&vfl_sema::UnitInfo| {
+                Some(&p.name) == u.primary.as_ref() && p.library == u.library
+            };
+            files.extend(units.iter().filter(first).map(|p| p.file));
+        }
+        let saved = self.cx.file;
+        let (mut used, mut at, home) = (vec![], 0, file);
+        while let Some(&file) = files.get(at) {
+            at += 1;
+            self.cx.file = file;
+            let root = self.cx.roots[file as usize].clone();
+            let clauses = root.descendants().filter(|c| {
+                c.kind() == K::USE_CLAUSE
+                    && (file != home
+                        || ranges.is_empty()
+                        || ranges.iter().any(|r| r.contains_range(c.text_range())))
+            });
+            let clauses: Vec<_> = clauses.collect();
+            used.extend(
+                clauses
+                    .iter()
+                    .flat_map(|c| Self::named_instances(self, all, g, c)),
+            );
+            // `context lib.c;`: the clauses of that context too.
+            for c in (root.descendants()).filter(|c| c.kind() == K::CONTEXT_REFERENCE) {
+                let tokens = c.descendants_with_tokens().filter_map(|e| e.into_token());
+                let names = tokens.filter(|t| t.kind() == K::IDENT);
+                for d in names.flat_map(|t| self.targets(&t)).collect::<Vec<_>>() {
+                    let file = self.cx.an.decl(d).map(|d| d.file);
+                    files.extend(file.filter(|f| !files.contains(f)));
+                }
+            }
+        }
+        self.cx.file = saved;
+        used.sort();
+        used.dedup();
+        used
     }
 
     /// For a call `n` of the subprogram with this body in a generic package: the package
@@ -5880,7 +6070,12 @@ impl<'a> Fx<'_, 'a, '_> {
                 // Two array types of a design are two types, also with the same elements
                 // (`ufixed` and `sfixed`); those of the packages go by what they are.
                 let same = |c: Cls| c != Cls::Arr && c == self.cx.cls(actual);
-                f.elem == a.elem && (f.base == a.base || same(self.cx.cls(formal)))
+                // Elements that are records or arrays: of one type, whatever their lengths.
+                let elems = match f.elem.composite() {
+                    true => self.compatible(&f.elem, &a.elem),
+                    false => f.elem == a.elem,
+                };
+                elems && (f.base == a.base || same(self.cx.cls(formal)))
             }
             (Ty::Int(_), Ty::Int(_)) => true,
             // One record type, whatever the lengths its elements were given.
@@ -8169,17 +8364,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 }) {
                     continue;
                 }
-                // The object a name starts from, through indexes and record elements.
-                let mut base = Some(actual.clone());
-                while let Some(b) = base.clone().filter(|b| {
-                    matches!(b.kind(), K::CALL_EXPR | K::PAREN_EXPR | K::SELECTED_NAME)
-                        && self.target(b).is_none()
-                }) {
-                    base = b.children().next();
-                }
-                let is_signal = base
-                    .is_some_and(|b| self.target(&b).is_some_and(|(_, d)| d.kind.is_signal()))
-                    && actual.kind() != K::BINARY_EXPR;
+                let is_signal = self.names_signal(&actual) && actual.kind() != K::BINARY_EXPR;
                 let obj = if i == 1
                     && is_signal
                     && matches!(actual.kind(), K::NAME | K::SELECTED_NAME | K::CALL_EXPR)

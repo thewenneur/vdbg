@@ -74,6 +74,9 @@ const PLUSARGS: &str = "ModelSim forms:\n  \
 
 #[derive(Args)]
 pub struct Run {
+    /// Open the window on the loaded design, as `vsim` does, and run nothing by itself
+    #[arg(long)]
+    pub gui: bool,
     /// Commands, or a file of commands, to run once the design is loaded
     #[arg(long = "do", value_name = "COMMANDS|FILE")]
     pub scripts: Vec<String>,

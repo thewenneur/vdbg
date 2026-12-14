@@ -28,3 +28,6 @@ puts [expr {1.0 / 3}]/[expr {0.1 + 0.2}]/[expr {3.0}]/[expr {1e10}]/[expr {12345
 puts [expr {"10" + 5}]/[expr {" 7 " * 2}]/[expr {0x10}]/[expr {010 + 1}]/[expr {1 ? "a b" : 2}]
 puts [format %s|%5s|%-5s|%.1s| a b c def][format %3d|%-3d|%03d 7 7 7][format "%5.2f|%-8.3e|%G" 3.14159 31415.9 0.00001234]
 puts [string map {abc X b Y} abcbb][string first "" abc][string trim "xxhixx" x][string totitle hello]
+variable v1 6 v2 seven v3
+proc vars {} { variable v1; variable v4 8; return $v1/[info exists v3] }
+puts $v1/$v2/[info exists v3]/[vars]/$v4

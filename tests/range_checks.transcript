@@ -1,6 +1,13 @@
 # vsim -c -do do <tests>/range_checks.do <tests>
 -- Compiling entity rc1
 -- Compiling architecture a
+-- Compiling entity rc0
+-- Compiling architecture a
+# Loading rc0
+# ** Note: midmidmid5.000000e-015.000000e-01
+#    Time: 0 ns  Iteration: 0  Process: /rc0/line__50 File: <tests>/range_checks.vhd(54)
+# ** Note: 'X''U'
+#    Time: 0 ns  Iteration: 0  Process: /rc0/line__50 File: <tests>/range_checks.vhd(55)
 # Loading rc1
 # ** Note: 9
 #    Time: 0 ns  Iteration: 0  Process: /rc1/line__8 File: <tests>/range_checks.vhd(15)

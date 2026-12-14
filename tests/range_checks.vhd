@@ -27,3 +27,32 @@ begin
     wait;
   end process;
 end;
+
+-- An object of a subtype with a range starts from the left bound of that range
+-- (GHDL 4.1 starts the subtypes of std_ulogic from 'U').
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity rc0 is end;
+architecture a of rc0 is
+  type level is (low, mid, high);
+  subtype upper is level range mid to high;
+  subtype ratio is real range 0.5 to 1.0;
+  type both is record
+    l : upper;
+    r : ratio;
+  end record;
+  signal s : upper;
+  signal x : X01;
+  signal u : UX01;
+  signal b : both;
+begin
+  process
+    variable v : upper;
+    variable r : ratio;
+  begin
+    report level'image(s) & level'image(v) & level'image(b.l) & real'image(r) & real'image(b.r);
+    report std_logic'image(x) & std_logic'image(u);
+    wait;
+  end process;
+end;

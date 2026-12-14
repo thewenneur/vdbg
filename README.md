@@ -567,7 +567,10 @@ under which it must be replaced. The ones a user can meet:
   or a signal, converted, passed to an `in` parameter or given as an initial
   value, and the simulation stops with `(vsim-3421) Value ... is out of range`.
   Not checked: an intermediate result, the elements of a composite value
-  assigned as a whole, the value a function returns, and `out` parameters.
+  assigned as a whole, the value a function returns, `out` parameters, and
+  the ranges of enumeration and real subtypes.
+- An object of a subtype with a range starts from the left bound of that
+  range: a signal of type `X01` starts at 'X' (GHDL 4.1 starts it at 'U').
 - A port associated piece by piece is copied through a delta cycle.
 - `real'image` prints in the `%e` form; not checked against Questa.
 - A slice with a computed position needs bounds written as the same

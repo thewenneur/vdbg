@@ -513,6 +513,8 @@ struct Fx<'c, 'a, 'b> {
     text_call: Option<vfl_syntax::TextRange>,
     /// The object the first parameter of the next expanded call is, instead of its actual.
     passed: Option<Obj>,
+    /// The call that `call_fn` found to be an indexed call without arguments, for `place`.
+    index_call: Option<vfl_syntax::TextRange>,
     /// In `new t(1 to n)`: the bounds may be computed by the code anywhere.
     heap: bool,
 }
@@ -1064,6 +1066,7 @@ fn function_at<T>(
         chain_id: None,
         text_call: None,
         passed: None,
+        index_call: None,
         heap: false,
         temps: false,
         dead: false,
@@ -1956,7 +1959,8 @@ impl<'a> Fx<'_, 'a, '_> {
     /// `(a, b) := v`: the variables of the aggregate take the value's elements in order,
     /// a vector taking as many elements as it has.
     /// With `signal` (delay and flags of `assign`), the targets are signals.
-    /// shortcut: positional targets of a known size; add choices and run-time sizes when
+    /// A record's elements may be named: `(b => x, a => y) := rec`.
+    /// shortcut: targets of a known size, and no choices for an array; add them when
     /// a design needs them.
     fn spread(
         &mut self,
@@ -1965,11 +1969,12 @@ impl<'a> Fx<'_, 'a, '_> {
         value: &SyntaxNode,
         signal: Option<(V, i64)>,
     ) -> R<()> {
-        let mut places = vec![];
+        let (mut places, mut names) = (vec![], vec![]);
         for assoc in (target.children()).filter(|c| c.kind() == K::ELEMENT_ASSOCIATION) {
-            let named = child(&assoc, K::CHOICES).is_some();
-            let Some(el) = assoc.children().last().filter(|_| !named) else {
-                return self.unsupported(n, "an aggregate target with choices");
+            let choices = child(&assoc, K::CHOICES);
+            names.push(choices.map(|c| identifier_key(c.text().to_string().trim()).to_string()));
+            let Some(el) = assoc.children().last() else {
+                return self.err(n, "incomplete aggregate");
             };
             let p = self.place(&el)?;
             if p.sig.is_some() != signal.is_some() || p.konst.is_some() {
@@ -1996,6 +2001,23 @@ impl<'a> Fx<'_, 'a, '_> {
         let copy = self.temp_v(size);
         self.store(copy, 0, &ty, v);
         let total: u32 = places.iter().map(|p| p.ty.size()).sum();
+        if names.iter().any(|name| name.is_some()) {
+            // Each target at the place of its element in the record.
+            let rec = if let Ty::Rec(r) = &ty { Some(r) } else { None };
+            let order = rec.and_then(|r| {
+                let at = |(i, name): (usize, &Option<String>)| match name {
+                    None => Some(i),
+                    Some(k) => r.fields.iter().position(|f| f.0 == *k),
+                };
+                names.iter().enumerate().map(at).collect::<Option<Vec<_>>>()
+            });
+            let Some(order) = order else {
+                return self.unsupported(n, "an aggregate target with these choices");
+            };
+            let mut sorted: Vec<_> = order.into_iter().zip(places).collect();
+            sorted.sort_by_key(|(i, _)| *i);
+            places = sorted.into_iter().map(|(_, p)| p).collect();
+        }
         match &ty {
             Ty::Arr(a) => {
                 let whole = a.with(0, false, total / a.elem.size().max(1));
@@ -2479,6 +2501,11 @@ impl<'a> Fx<'_, 'a, '_> {
             let given = c.into_iter().chain(inner.iter().flatten()).cloned();
             return self.constrain_record(&r.clone(), &given.collect::<Vec<_>>());
         }
+        // shortcut: `ptr(0 to 3)`, the constraint of an access subtype, is taken without
+        // checking the bounds of what it points to; check on assignment when asked for.
+        if let Ty::Acc(_) = ty {
+            return Ok(ty.clone());
+        }
         let (Some(a), Some(c)) = (ty.arr(), c) else {
             return match c {
                 Some(c) => self.err(c, "constraint on a type that is not an array"),
@@ -2551,6 +2578,19 @@ impl<'a> Fx<'_, 'a, '_> {
 
     /// The type of an attribute's prefix: a type mark or an object.
     fn prefix_ty(&mut self, n: &SyntaxNode) -> R<Ty> {
+        // `t'base`: the type without the range of the subtype.
+        // shortcut: the base of an integer type of the design is taken as `integer`.
+        if n.kind() == K::ATTRIBUTE_NAME
+            && attr_name(n) == "base"
+            && let Some(inner) = n.children().next()
+        {
+            return Ok(match self.prefix_ty(&inner)? {
+                Ty::Int(..) => Ty::Int(i32::MIN as i64, i32::MAX as i64),
+                Ty::Enum(d, ..) => Ty::Enum(d, 0, 255),
+                Ty::Real(..) => REAL,
+                ty => ty,
+            });
+        }
         match self.target(n) {
             Some((d, decl))
                 if matches!(
@@ -2741,13 +2781,20 @@ impl<'a> Fx<'_, 'a, '_> {
 
     /// The type of the index of an array type, when it is an enumeration: what a
     /// character literal used as an index is.
-    // shortcut: the first index only; arrays of several dimensions indexed by
-    // enumerations other than the first get no hint.
     fn index_ty(&mut self, a: &Arr) -> Option<Ty> {
         let decl = self.cx.decl(a.base).ok()?;
         let node = self.decl_node(decl, &[K::TYPE_DECL]).ok()?;
         let def = child(&node, K::ARRAY_TYPE_DEF)?;
-        let index = def.children().next()?;
+        // Several dimensions are nested arrays of the same declaration: `a` is as
+        // many indexes from the end as it has such arrays inside, itself counted.
+        let (mut inside, mut at) = (1, a);
+        while let Ty::Arr(e) = &at.elem
+            && e.base == a.base
+        {
+            (inside, at) = (inside + 1, e);
+        }
+        let indexes = def.children().count() - 1;
+        let index = def.children().nth(indexes.checked_sub(inside)?)?;
         let name = (index.descendants().chain([index.clone()]))
             .find(|c| matches!(c.kind(), K::NAME | K::SELECTED_NAME))?;
         let ty = self.in_file(decl.file, |fx| match fx.target(&name) {
@@ -2960,6 +3007,19 @@ impl<'a> Fx<'_, 'a, '_> {
                         return place;
                     }
                 }
+                if decl.kind == DeclKind::Function {
+                    // `f.field`: the result of a call without arguments.
+                    let (ty, addr) = self.expr(n, None)?;
+                    return Ok(Place {
+                        sig: None,
+                        addr,
+                        noff: V::K(0),
+                        konst: None,
+                        fixed: (0, ty.extent()),
+                        frozen: false,
+                        ty,
+                    });
+                }
                 if decl.kind == DeclKind::Alias {
                     // The object that the alias names, seen with the bounds the alias gives.
                     let node = self.decl_node(decl, &[K::ALIAS_DECL])?;
@@ -3109,7 +3169,8 @@ impl<'a> Fx<'_, 'a, '_> {
                     }
                     _ => None,
                 };
-                if function && self.indexes_result(&ids, n) {
+                let asked = self.index_call.take() == Some(n.text_range());
+                if function && (asked || self.indexes_result(&ids, n, None)) {
                     // `f(1)`: the function called without arguments, then indexed.
                     let (ty, addr) = self.call_function(&head, &ids, None, None)?;
                     if !ty.composite() {
@@ -4565,10 +4626,25 @@ impl<'a> Fx<'_, 'a, '_> {
             dynamic: 0,
         };
         let string = (l.0 == character && r.0 == character).then_some(&string);
+        // Two bits likewise make a `bit_vector`.
+        // shortcut: the two standard element types; look for the one array type in
+        // scope of these elements when a design concatenates two of its own this way.
+        let bits = Arr {
+            base: self.cx.bit_vector,
+            elem: l.0.clone(),
+            left: 0,
+            down: false,
+            len: UNCONSTRAINED,
+            dynamic: 0,
+        };
+        let bit = Ty::Enum(self.cx.bit, 0, 1);
+        let string = string.or((l.0 == bit && r.0 == bit).then_some(&bits));
         let Some(a) = known.copied().or(want.and_then(|w| w.arr())).or(string) else {
             return self.err(n, "cannot tell the type of this concatenation");
         };
-        let fits = |t: &Ty| t.arr().map_or(*t == a.elem, |o| o.elem == a.elem);
+        // Integers of any subtype are elements of an array of integers.
+        let same = |t: &Ty| *t == a.elem || matches!((t, &a.elem), (Ty::Int(..), Ty::Int(..)));
+        let fits = |t: &Ty| t.arr().map_or(same(t), |o| same(&o.elem));
         if !fits(&l.0) || !fits(&r.0) {
             return self.err(n, "concatenation of different types");
         }
@@ -4833,7 +4909,15 @@ impl<'a> Fx<'_, 'a, '_> {
                 Some(c) if whole(&c) => positions.extend(0..a.len as i64),
                 Some(c) => {
                     for choice in c.children() {
+                        let bounds: Vec<_> = choice.children().collect();
                         let (l, down, len) = match choice.kind() {
+                            // `'0' to '1'`: literals of the type of the index.
+                            K::RANGE_EXPR if bounds.len() == 2 => {
+                                let l = self.kindex(&bounds[0], a)?;
+                                let r = self.kindex(&bounds[1], a)?;
+                                let down = has(&choice, K::DOWNTO_KW);
+                                (l, down, (if down { l - r } else { r - l } + 1).max(0) as u32)
+                            }
                             K::RANGE_EXPR => self.krange(&choice)?,
                             _ => (self.kindex(&choice, a)?, a.down, 1),
                         };
@@ -4996,6 +5080,9 @@ impl<'a> Fx<'_, 'a, '_> {
                         Ok((self.index_ty(a).unwrap_or(WIDE), V::K(v)))
                     }
                     (Ty::Int(left, _), "left") => int(*left),
+                    (Ty::Int(_, right), "right") => int(*right),
+                    (Ty::Int(left, right), "high") => int(*left.max(right)),
+                    (Ty::Int(left, right), "low") => int(*left.min(right)),
                     (Ty::Enum(..), "left" | "low") => Ok((ty, V::K(0))),
                     (Ty::Enum(d, ..), "right" | "high") => {
                         Ok((ty.clone(), V::K(self.cx.literals(*d)?.len() as i64 - 1)))
@@ -5680,7 +5767,8 @@ impl<'a> Fx<'_, 'a, '_> {
         want: Option<&Ty>,
     ) -> R<(Ty, V)> {
         let head = call.and_then(|c| c.children().next()).unwrap_or(n.clone());
-        if let Some(call) = call.filter(|c| self.indexes_result(ids, c)) {
+        if let Some(call) = call.filter(|c| self.indexes_result(ids, c, want)) {
+            self.index_call = Some(call.text_range());
             let p = self.place(call)?;
             return Ok(self.load(&p));
         }
@@ -6018,11 +6106,19 @@ impl<'a> Fx<'_, 'a, '_> {
 
     /// Whether `f(1)` is an element of what `f` returns when called without arguments:
     /// no function of that name takes this many, and one takes none.
-    fn indexes_result(&self, ids: &[DeclId], call: &SyntaxNode) -> bool {
+    /// Also when one takes them but returns an array of what is wanted: `i := f(1)`.
+    fn indexes_result(&mut self, ids: &[DeclId], call: &SyntaxNode, want: Option<&Ty>) -> bool {
         let given = args(call).len();
-        given > 0
-            && !ids.iter().any(|d| self.takes(*d, given))
-            && ids.iter().any(|d| self.takes(*d, 0))
+        if given == 0 || !ids.iter().any(|d| self.takes(*d, 0)) {
+            return false;
+        }
+        if !ids.iter().any(|d| self.takes(*d, given)) {
+            return true;
+        }
+        let scalar = want.filter(|w| !w.composite());
+        scalar.is_some_and(|w| {
+            matches!(self.result_ty(call), Some(Ty::Arr(a)) if a.elem == *w && a.elem != WIDE)
+        })
     }
 
     /// Whether the function `d` can be called with `given` arguments.

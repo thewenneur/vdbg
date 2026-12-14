@@ -333,8 +333,8 @@ the design.
   OsvvmLibraries 2026.09 and runs the ten. The test bench takes about 15 seconds to load.
   Of the 69 test benches of its AXI4 Stream component, the 68 compared with GHDL 4.1
   print the same result lines as GHDL does (each takes about 18 seconds, mostly to load).
-  The five demonstration test benches of its AXI4 component (`RunDemoTests.pro`), with
-  OSVVM's memory model, do too (about 40 seconds each, mostly to load).
+  The 81 test benches of its AXI4 component, with OSVVM's memory model, do too (about
+  40 seconds each, mostly to load); two print a time as `130 ns` where GHDL prints it in fs.
 - Packages with generics (`package p is generic (...)`) and their instances
   (`package q is new work.p generic map (...)`), as design units and in a
   declarative part: each instance has its own constants, types and variables.

@@ -12,6 +12,8 @@
 -- Compiling architecture a
 -- Compiling entity ow1
 -- Compiling architecture a
+-- Compiling entity ow2
+-- Compiling architecture a
 # Loading nr1
 # ** Note: BEEF 3 8
 #    Time: 1 ns  Iteration: 1  Process: /nr1/u/line__13 File: <tests>/record_nests.vhd(15)
@@ -30,3 +32,18 @@
 #    Time: 25 ns  Iteration: 0  Process: /ow1/line__110 File: <tests>/record_nests.vhd(115)
 # ** Note: 22 at 35 ns
 #    Time: 35 ns  Iteration: 0  Process: /ow1/line__110 File: <tests>/record_nests.vhd(117)
+# Loading ow2
+# ** Note: sent 5678 16
+#    Time: 5 ns  Iteration: 0  Process: /ow2/line__140 File: <tests>/record_nests.vhd(129)
+# ** Note: other 21
+#    Time: 7 ns  Iteration: 0  Process: /ow2/line__151 File: <tests>/record_nests.vhd(151)
+# ** Note: again 5678
+#    Time: 15 ns  Iteration: 0  Process: /ow2/line__140 File: <tests>/record_nests.vhd(131)
+# ** Note: other2 101010111
+#    Time: 17 ns  Iteration: 0  Process: /ow2/line__151 File: <tests>/record_nests.vhd(151)
+# ** Note: sent 345687 24
+#    Time: 25 ns  Iteration: 0  Process: /ow2/line__140 File: <tests>/record_nests.vhd(129)
+# ** Note: again 345687
+#    Time: 35 ns  Iteration: 0  Process: /ow2/line__140 File: <tests>/record_nests.vhd(131)
+# ** Note: 12FFFF78
+#    Time: 45 ns  Iteration: 0  Process: /ow2/line__140 File: <tests>/record_nests.vhd(148)

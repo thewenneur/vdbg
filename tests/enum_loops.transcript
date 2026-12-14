@@ -1,0 +1,36 @@
+# vsim -c -do do <tests>/enum_loops.do <tests>
+-- Compiling entity el1
+-- Compiling architecture a
+# ** Warning: (vsim-3473) Component instance "u : missing" is not bound.
+#    Time: 0 ns  Iteration: 0  Instance: /el1
+# Loading el1
+# ** Note: gen idle 1
+#    Time: 0 ns  Iteration: 0  Process: /el1/g(0)/line__17 File: <tests>/enum_loops.vhd(19)
+# ** Note: gen run 2
+#    Time: 0 ns  Iteration: 0  Process: /el1/g(1)/line__17 File: <tests>/enum_loops.vhd(19)
+# ** Note: gen done 3
+#    Time: 0 ns  Iteration: 0  Process: /el1/g(2)/line__17 File: <tests>/enum_loops.vhd(19)
+# ** Note: idle 0
+#    Time: 1 ns  Iteration: 0  Process: /el1/line__24 File: <tests>/enum_loops.vhd(34)
+# ** Note: run 1
+#    Time: 1 ns  Iteration: 0  Process: /el1/line__24 File: <tests>/enum_loops.vhd(34)
+# ** Note: done 2
+#    Time: 1 ns  Iteration: 0  Process: /el1/line__24 File: <tests>/enum_loops.vhd(34)
+# ** Note: ch a'a'
+#    Time: 1 ns  Iteration: 0  Process: /el1/line__24 File: <tests>/enum_loops.vhd(37)
+# ** Note: ch b'b'
+#    Time: 1 ns  Iteration: 0  Process: /el1/line__24 File: <tests>/enum_loops.vhd(37)
+# ** Note: ch c'c'
+#    Time: 1 ns  Iteration: 0  Process: /el1/line__24 File: <tests>/enum_loops.vhd(37)
+# ** Note: idle
+#    Time: 1 ns  Iteration: 0  Process: /el1/line__24 File: <tests>/enum_loops.vhd(40)
+# ** Note: run
+#    Time: 1 ns  Iteration: 0  Process: /el1/line__24 File: <tests>/enum_loops.vhd(40)
+# ** Note: done
+#    Time: 1 ns  Iteration: 0  Process: /el1/line__24 File: <tests>/enum_loops.vhd(40)
+# ** Note: sub run
+#    Time: 1 ns  Iteration: 0  Process: /el1/line__24 File: <tests>/enum_loops.vhd(43)
+# ** Note: sub done
+#    Time: 1 ns  Iteration: 0  Process: /el1/line__24 File: <tests>/enum_loops.vhd(43)
+# ** Note: 4 true truefalsetrue
+#    Time: 1 ns  Iteration: 0  Process: /el1/line__24 File: <tests>/enum_loops.vhd(45)

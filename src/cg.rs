@@ -2483,8 +2483,6 @@ impl<'a> Fx<'_, 'a, '_> {
                 self.range(&inner)
             }
             K::NAME | K::SELECTED_NAME => match self.prefix_ty(n)? {
-                // shortcut: positions stand for the literals, so a loop over an enumeration type has an
-                // integer parameter; give the parameter the enumeration type when its 'image is needed.
                 Ty::Enum(d) => Ok((V::K(0), false, V::K(self.cx.literals(d)?.len() as i64 - 1))),
                 Ty::Int(_) => match self.type_range(n)? {
                     Some(range) => Ok(range),
@@ -2494,6 +2492,25 @@ impl<'a> Fx<'_, 'a, '_> {
             },
             _ => self.unsupported(n, "this kind of range"),
         }
+    }
+
+    /// The type of the values of a range, when it is an enumeration: what the parameter of
+    /// a loop over it is.
+    fn range_ty(&mut self, n: &SyntaxNode) -> Option<Ty> {
+        let ty = match n.kind() {
+            K::RANGE_EXPR => (n.children()).find_map(|bound| self.type_of(&bound, None).ok()),
+            K::SUBTYPE_INDICATION => {
+                let mark = n.children().find(|c| c.kind() == K::NAME)?;
+                self.prefix_ty(&mark).ok()
+            }
+            K::NAME | K::SELECTED_NAME => self.prefix_ty(n).ok(),
+            K::ATTRIBUTE_NAME => {
+                let ty = self.prefix_ty(&n.children().next()?).ok()?;
+                self.index_ty(ty.arr()?)
+            }
+            _ => None,
+        };
+        ty.filter(|ty| matches!(ty, Ty::Enum(_)))
     }
 
     /// A static range: left bound, direction, length.
@@ -3556,11 +3573,14 @@ impl<'a> Fx<'_, 'a, '_> {
                     .and_then(|(b, digits)| i64::from_str_radix(digits, b).ok()))
             }
             K::CHAR_LITERAL => {
-                let Some(Ty::Enum(d)) = want.map(|w| w.arr().map_or(w, |a| &a.elem)) else {
-                    return self.err(n, "cannot tell the type of this character literal");
+                // Without a type from the context: a character.
+                let d = match want.map(|w| w.arr().map_or(w, |a| &a.elem)) {
+                    Some(Ty::Enum(d)) => *d,
+                    None => self.cx.character,
+                    _ => return self.err(n, "cannot tell the type of this character literal"),
                 };
-                match self.cx.literals(*d)?.iter().position(|l| l == t.text()) {
-                    Some(pos) => Ok((Ty::Enum(*d), V::K(pos as i64))),
+                match self.cx.literals(d)?.iter().position(|l| l == t.text()) {
+                    Some(pos) => Ok((Ty::Enum(d), V::K(pos as i64))),
                     None => self.err(
                         n,
                         &format!("{} is not a value of the expected type", t.text()),
@@ -3984,16 +4004,16 @@ impl<'a> Fx<'_, 'a, '_> {
                     V::K(0)
                 };
                 self.ibin(Op::Xor, eq, V::K((op == Op::Ne) as i64))
-            } else if lt
-                .arr()
-                .zip(rt_.arr())
-                .is_some_and(|(a, b)| a.elem == b.elem && matches!(a.elem, Ty::Enum(_)))
-            {
-                // Arrays of enumeration values: by element from the left.
+            } else if lt.arr().zip(rt_.arr()).is_some_and(|(a, b)| {
+                a.elem == b.elem && matches!(a.elem, Ty::Enum(_) | Ty::Int(_) | Ty::Time)
+            }) {
+                // Arrays of enumeration values or integers: by element from the left.
+                let wide = lt.arr().is_some_and(|a| !matches!(a.elem, Ty::Enum(_)));
                 let code = [Op::Lt, Op::Le, Op::Gt, Op::Ge]
                     .iter()
                     .position(|o| *o == op)
-                    .unwrap() as i64;
+                    .unwrap() as i64
+                    + 10 * wide as i64;
                 let (a, b) = (self.size_v(&lt), self.size_v(&rt_));
                 self.call(
                     rt::rt_arr_cmp as *const () as usize,
@@ -8343,10 +8363,11 @@ impl<'a> Fx<'_, 'a, '_> {
                 };
                 let d = self.decl_at(&id)?;
                 let (left, down, len) = self.krange(&range)?;
+                let ty = self.range_ty(&range).unwrap_or(Ty::Int(left));
                 let path = self.cx.path.clone();
                 for i in 0..len as i64 {
                     let value = if down { left - i } else { left + i };
-                    self.cx.define(d, Obj::Const(value, Ty::Int(left)), false);
+                    self.cx.define(d, Obj::Const(value, ty.clone()), false);
                     self.cx.path = format!("{path}/{name}({value})");
                     self.region(&body)?;
                 }
@@ -8441,6 +8462,15 @@ impl<'a> Fx<'_, 'a, '_> {
                 .find(|m| m.to_lowercase() == wanted)
                 .cloned();
             let Some(module) = module else {
+                // A component without an entity of its name stays empty, as in ModelSim.
+                if defaults_of.is_some() {
+                    crate::out!(
+                        "# ** Warning: (vsim-3473) Component instance \"{name} : {}\" is not bound.",
+                        unit.text()
+                    );
+                    crate::out!("#    Time: 0 ns  Iteration: 0  Instance: {}", self.cx.path);
+                    return Ok(());
+                }
                 return self.err(n, &format!("no entity found for `{}`", unit.text()));
             };
             return self.instantiate_verilog(n, name, &module);
@@ -9389,8 +9419,9 @@ impl<'a> Fx<'_, 'a, '_> {
                     self.store(last, 0, &int, r);
                     let V::K(addr) = i else { unreachable!() };
                     let d = self.decl_at(&id)?;
-                    self.cx
-                        .define(d, Obj::Mem(addr as usize, int.clone()), true);
+                    // Over an enumeration: of that type, read from the low byte of the count.
+                    let ty = self.range_ty(&range).unwrap_or(int.clone());
+                    self.cx.define(d, Obj::Mem(addr as usize, ty), true);
                     self.jump_to_new(head);
                     let (iv, lv) = (self.load_at(i, &int), self.load_at(last, &int));
                     let more = self.ibin(if down { Op::Ge } else { Op::Le }, iv, lv);

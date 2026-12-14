@@ -1,0 +1,12 @@
+# vsim -c -do do <tests>/expanded_names.do <tests>
+-- Compiling entity en1
+-- Compiling architecture a
+# Loading en1
+# ** Note: 1020304310
+#    Time: 0 ns  Iteration: 0  Process: /en1/blk/proc File: <tests>/expanded_names.vhd(29)
+# ** Note: 31
+#    Time: 0 ns  Iteration: 0  Process: /en1/blk/proc File: <tests>/expanded_names.vhd(32)
+# ** Note: 32
+#    Time: 0 ns  Iteration: 0  Process: /en1/blk/proc File: <tests>/expanded_names.vhd(32)
+# ** Note: 45.000000e+00
+#    Time: 0 ns  Iteration: 0  Process: /en1/blk/proc File: <tests>/expanded_names.vhd(35)

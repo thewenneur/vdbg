@@ -3539,24 +3539,7 @@ impl<'a> Fx<'_, 'a, '_> {
                             self.loc_text(n) + ": a type conversion takes one value"
                         })?;
                         let (from, v) = self.expr(&arg, None)?;
-                        match (&to, &from) {
-                            (Ty::Arr(t), Ty::Arr(f)) if t.elem == f.elem => Ok((t.like(f), v)),
-                            (Ty::Int(..), Ty::Int(..)) => {
-                                self.in_range(&to, Some(&arg), &from, v);
-                                Ok((to, v))
-                            }
-                            (Ty::Time, Ty::Time) => Ok((to, v)),
-                            (Ty::Real(..), Ty::Int(..)) => {
-                                Ok((to, self.real(rt::R_FROM_INT, v, V::K(0))))
-                            }
-                            (Ty::Int(..), Ty::Real(..)) => {
-                                let v = self.real(rt::R_TO_INT, v, V::K(0));
-                                self.in_range(&to, None, &WIDE, v);
-                                Ok((to, v))
-                            }
-                            _ if to == from => Ok((to, v)),
-                            _ => self.unsupported(n, "this type conversion"),
-                        }
+                        self.convert(n, to, &from, v, Some(&arg))
                     }
                     _ => {
                         let p = self.place(n)?;
@@ -6779,6 +6762,34 @@ impl<'a> Fx<'_, 'a, '_> {
         }
     }
 
+    /// `to(v)`: a value converted to a closely related type, and checked against its
+    /// range. `value` is the expression converted, when there is one.
+    fn convert(
+        &mut self,
+        n: &SyntaxNode,
+        to: Ty,
+        from: &Ty,
+        v: V,
+        value: Option<&SyntaxNode>,
+    ) -> R<(Ty, V)> {
+        match (&to, from) {
+            (Ty::Arr(t), Ty::Arr(f)) if t.elem == f.elem => Ok((t.like(f), v)),
+            (Ty::Int(..), Ty::Int(..)) => {
+                self.in_range(&to, value, from, v);
+                Ok((to, v))
+            }
+            (Ty::Time, Ty::Time) => Ok((to, v)),
+            (Ty::Real(..), Ty::Int(..)) => Ok((to, self.real(rt::R_FROM_INT, v, V::K(0)))),
+            (Ty::Int(..), Ty::Real(..)) => {
+                let v = self.real(rt::R_TO_INT, v, V::K(0));
+                self.in_range(&to, None, &WIDE, v);
+                Ok((to, v))
+            }
+            _ if to == *from => Ok((to, v)),
+            _ => self.unsupported(n, "this type conversion"),
+        }
+    }
+
     /// Expands a call of a user subprogram in place: binds the parameters,
     /// then compiles the body here. A function's result is returned.
     fn expand(&mut self, n: &SyntaxNode, c: Candidate) -> R<Option<(Ty, V)>> {
@@ -6809,8 +6820,25 @@ impl<'a> Fx<'_, 'a, '_> {
             }
             if let Some(formal) = conversion {
                 // `f(p) => a`: `a` takes `f` of what the procedure left in `p`.
-                // shortcut: a function; add conversions to a type when a design has them.
-                let head = formal.children().next().and_then(|h| last_ident(&h));
+                let head = formal.children().next();
+                let mark = head
+                    .as_ref()
+                    .and_then(|h| self.target(h))
+                    .filter(|(_, decl)| matches!(decl.kind, DeclKind::Type | DeclKind::Subtype));
+                if let (Some(h), Some((d, _))) = (&head, mark) {
+                    // `real(p) => a`: a conversion to a type.
+                    let to = self.mark_at(h, d)?;
+                    let from = V::K((addr + off as usize) as i64);
+                    let v = match ty.composite() {
+                        true => from,
+                        false => self.load_at(from, &ty),
+                    };
+                    let (t, v) = self.convert(&formal, to, &ty, v, None)?;
+                    self.same_size(&actual, &p.ty, &t)?;
+                    self.store(p.addr, 0, &p.ty, v);
+                    continue;
+                }
+                let head = head.and_then(|h| last_ident(&h));
                 let ids = head.map(|t| self.targets(&t)).unwrap_or_default();
                 self.passed = Some(Obj::Mem(addr, ty));
                 let found = self.overload(&formal, &ids, std::slice::from_ref(&formal));
@@ -8388,12 +8416,8 @@ impl<'a> Fx<'_, 'a, '_> {
                     self.cx.disconnects.insert(NONE, time);
                 }
                 for name in named {
-                    // shortcut: by its name, as vfl gives no reference here (vfl PR 166).
-                    let key = identifier_key(&name.text().to_string()).to_string();
-                    match self.signal_named(n, &key)? {
-                        Some((net, _)) => self.cx.disconnects.insert(net, time),
-                        None => return self.err(&name, "expected a signal declared here"),
-                    };
+                    let (_, net) = self.signal(&name)?;
+                    self.cx.disconnects.insert(net, time);
                 }
                 return Ok(());
             }

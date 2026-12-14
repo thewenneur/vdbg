@@ -1,6 +1,9 @@
 # vsim -c -do do <tests>/type_forms.do <tests>
 -- Compiling entity tf1
 -- Compiling architecture a
+-- Compiling package tf_index
+-- Compiling entity tf2
+-- Compiling architecture a
 # Loading tf1
 # ** Note: 8'1''0' 6 3
 #    Time: 0 ns  Iteration: 0  Process: /tf1/line__20 File: <tests>/type_forms.vhd(28)
@@ -10,3 +13,22 @@
 #    Time: 1 ns  Iteration: 0  Process: /tf1/line__20 File: <tests>/type_forms.vhd(35)
 # ** Note: 00001111 '1'7
 #    Time: 3 ns  Iteration: 0  Process: /tf1/line__20 File: <tests>/type_forms.vhd(37)
+# Loading tf2
+# ** Note: 1
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(70)
+# ** Note: 2
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(72)
+# ** Note: 3
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(74)
+# ** Note: 4
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(76)
+# ** Note: 5
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(78)
+# ** Note: 6
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(80)
+# ** Note: 7
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(82)
+# ** Note: 8
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(84)
+# ** Note: done
+#    Time: 0 ns  Iteration: 0  Process: /tf2/line__67 File: <tests>/type_forms.vhd(86)

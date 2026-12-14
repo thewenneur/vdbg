@@ -38,3 +38,52 @@ begin
     wait;
   end process;
 end architecture;
+
+-- Arrays indexed by subtypes of an enumeration and by descending subtypes.
+package tf_index is
+  subtype st_ind1 is integer range 1 to 4;
+  subtype st_ind3 is character range 'a' to 'd';
+  subtype st_ind4 is integer range 0 downto -3;
+  type t_usa1_1 is array (st_ind1 range <>) of bit;
+  type t_usa1_3 is array (st_ind3 range <>) of bit;
+  type t_usa1_4 is array (st_ind4 range <>) of boolean;
+  subtype t_csa1_1 is t_usa1_1 (st_ind1);
+  subtype t_csa1_3 is t_usa1_3 (st_ind3);
+  subtype t_csa1_4 is t_usa1_4 (st_ind4);
+end;
+use work.tf_index.all;
+entity tf2 is end;
+architecture a of tf2 is
+  constant a1 : t_csa1_1 := ('1', '1', '0', '0');
+  constant b1 : t_csa1_1 := ('1', '0', '1', '0');
+  constant a3 : t_csa1_3 := ('1', '1', '0', '0');
+  constant b3 : t_csa1_3 := ('1', '0', '1', '0');
+  constant a4 : t_csa1_4 := (true, true, false, false);
+  constant b4 : t_csa1_4 := (true, false, true, false);
+  constant u1 : t_usa1_1(st_ind1) := ('1', '1', '0', '0');
+  signal s1 : t_csa1_1 := ('1', '1', '0', '0');
+  signal s3 : t_usa1_3(st_ind3) := ('1', '0', '1', '0');
+begin
+  process
+    variable v4 : t_usa1_4(st_ind4) := (true, false, true, false);
+  begin
+    report "1";
+    assert (a1 and b1) = t_csa1_1'('1', '0', '0', '0') report "c1" severity failure;
+    report "2";
+    assert (u1 and b1) = t_csa1_1'('1', '0', '0', '0') report "u1" severity failure;
+    report "3";
+    assert (a3 or b3) = t_csa1_3'('1', '1', '1', '0') report "c3" severity failure;
+    report "4";
+    assert (a4 xor b4) = t_csa1_4'(false, true, true, false) report "c4" severity failure;
+    report "5";
+    assert (s1 nand b1) = t_csa1_1'('0', '1', '1', '1') report "s1" severity failure;
+    report "6";
+    assert (a3 nor s3) = t_csa1_3'('0', '0', '0', '1') report "s3" severity failure;
+    report "7";
+    assert (a4 xnor v4) = t_csa1_4'(true, false, false, true) report "v4" severity failure;
+    report "8";
+    assert a4'right = -3 and v4'ascending = false report "bounds" severity failure;
+    report "done";
+    wait;
+  end process;
+end;

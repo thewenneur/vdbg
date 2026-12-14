@@ -2360,8 +2360,11 @@ impl<'a> Fx<'_, 'a, '_> {
         }
         let node = self.decl_node(decl, &[K::SUBTYPE_DECL, K::TYPE_DECL])?;
         self.in_file(decl.file, |fx| {
-            if let Some(range) = node.descendants().find(|c| c.kind() == K::RANGE_EXPR) {
-                return fx.range(&range).map(Some);
+            if node.descendants().any(|c| c.kind() == K::RANGE_EXPR) {
+                // Through the indication, which types the bounds of an enumeration.
+                let whole = child(&node, K::SUBTYPE_INDICATION);
+                let range = whole.or(node.descendants().find(|c| c.kind() == K::RANGE_EXPR));
+                return fx.range(&range.unwrap()).map(Some);
             }
             // A subtype without a range of its own has the one of its type.
             let mark = child(&node, K::SUBTYPE_INDICATION).and_then(|i| i.children().next());
@@ -2510,7 +2513,11 @@ impl<'a> Fx<'_, 'a, '_> {
                 self.range(&inner)
             }
             K::NAME | K::SELECTED_NAME => match self.prefix_ty(n)? {
-                Ty::Enum(d) => Ok((V::K(0), false, V::K(self.cx.literals(d)?.len() as i64 - 1))),
+                Ty::Enum(d) => match self.type_range(n)? {
+                    // `subtype low is character range 'a' to 'd'`.
+                    Some(range) => Ok(range),
+                    None => Ok((V::K(0), false, V::K(self.cx.literals(d)?.len() as i64 - 1))),
+                },
                 Ty::Int(_) => match self.type_range(n)? {
                     Some(range) => Ok(range),
                     None => self.unsupported(n, "a range given by this name"),

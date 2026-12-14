@@ -1,0 +1,20 @@
+# vsim -c -do do <tests>/port_starts.do <tests>
+-- Compiling entity pi_leaf
+-- Compiling architecture a
+-- Compiling entity pi_mid
+-- Compiling architecture a
+-- Compiling entity pi1
+-- Compiling architecture a
+# Loading pi1
+# ** Note: 'U''0' 4 UU '0' | 'U''0' 4 UU '0' | 'U''U''1'
+#    Time: 0 ns  Iteration: 0  Process: /pi1/line__43 File: <tests>/port_starts.vhd(45)
+# ** Note: event 'U''U' at 0 ns
+#    Time: 0 ns  Iteration: 0  Process: /pi1/line__50 File: <tests>/port_starts.vhd(51)
+# ** Note: 'U''0' 4 UU '0' | 'U''0' 4 UU '0' | 'U''U''1'
+#    Time: 1 ns  Iteration: 0  Process: /pi1/line__43 File: <tests>/port_starts.vhd(45)
+# ** Note: 'U''0' 4 UU '0' | 'U''0' 4 UU '0' | 'U''U''1'
+#    Time: 2 ns  Iteration: 0  Process: /pi1/line__43 File: <tests>/port_starts.vhd(45)
+# ** Note: event '1''X' at 2 ns
+#    Time: 2 ns  Iteration: 1  Process: /pi1/line__50 File: <tests>/port_starts.vhd(51)
+# ** Note: '1''1' 3 U1 '1' | 'U''0' 4 UU '0' | 'X''X''1'
+#    Time: 3 ns  Iteration: 0  Process: /pi1/line__43 File: <tests>/port_starts.vhd(45)

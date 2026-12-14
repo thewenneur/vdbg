@@ -477,6 +477,12 @@ fn record_nests() {
     transcript("record_nests", 0);
 }
 
+/// What a port drives starts from the default value of the port.
+#[test]
+fn port_starts() {
+    transcript("port_starts", 0);
+}
+
 /// Declarations and statements of an entity, per instance; text parameters handed on.
 #[test]
 fn entity_parts() {

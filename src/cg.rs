@@ -1176,6 +1176,8 @@ fn instance(
         std::mem::replace(&mut cx.path, path),
         std::mem::replace(&mut cx.config, config),
     );
+    // The processes of this instance, and the ports that are sources of their actuals.
+    let (procs, sources) = (cx.k.procs.len() as u32, cx.k.port_inits.len());
     let result = compile(cx, NONE, |fx| {
         fx.cx.file = fx.cx.an.units()[ent as usize].file;
         let entity = fx.cx.unit_node(ent)?;
@@ -1256,6 +1258,38 @@ fn instance(
                         }
                     },
                 };
+                let source = [K::OUT_KW, K::INOUT_KW, K::BUFFER_KW]
+                    .iter()
+                    .any(|k| has(&decl, *k));
+                if let (true, Obj::Sig { net, off, ty }) = (is_port && source, &obj)
+                    && ty.constrained()
+                    && !ty.dynamic()
+                {
+                    // What drives the port starts from its default value: see `PortInit`.
+                    let mut bytes = vec![0; ty.size() as usize];
+                    ty.default_init(&mut bytes);
+                    match default.as_ref().map(|init| fx.constant(Some(ty), init)) {
+                        Some(Ok(Obj::Const(k, _))) => {
+                            let n = bytes.len().min(8);
+                            bytes[..n].copy_from_slice(&k.to_le_bytes()[..n]);
+                        }
+                        // SAFETY: elaboration just computed the constant at `addr`, as
+                        // long as its type says.
+                        Some(Ok(Obj::Mem(addr, t))) if t.size() as usize == bytes.len() => unsafe {
+                            let made = std::slice::from_raw_parts(addr as *const u8, bytes.len());
+                            bytes.copy_from_slice(made);
+                        },
+                        // Without a default, or one that only the simulation computes:
+                        // the one of the type.
+                        _ => {}
+                    }
+                    fx.cx.k.port_inits.push(rt::PortInit {
+                        net: *net,
+                        off: *off as usize,
+                        default: bytes,
+                        procs: (procs, NONE),
+                    });
+                }
                 fx.cx.define(d, obj, false);
             }
         }
@@ -1290,6 +1324,13 @@ fn instance(
         Ok(())
     });
     (cx.scope, cx.file, cx.path, cx.config) = saved;
+    let end = cx.k.procs.len() as u32;
+    for port in cx.k.port_inits[sources..]
+        .iter_mut()
+        .filter(|p| p.procs.1 == NONE)
+    {
+        port.procs.1 = end;
+    }
     result
 }
 

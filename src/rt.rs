@@ -2108,7 +2108,7 @@ pub extern "C" fn rt_open_len(block: i64, flag: i64) -> i64 {
     }
 }
 
-/// Before the elements of what an access value points to are reached by their index:
+/// Before a slice or the range of what an access value points to is taken:
 /// stops when the array was allocated with a descending range (see `Fx::deref`).
 pub extern "C" fn rt_counted_up(flag: i64, loc: i64) -> i64 {
     // SAFETY: `flag` is the 8 bytes that `rt_open_len` wrote.
@@ -2116,10 +2116,23 @@ pub extern "C" fn rt_counted_up(flag: i64, loc: i64) -> i64 {
         let k = k();
         let loc = k.locs[loc as usize].clone();
         k.fatal(&format!(
-            "an array allocated with a descending range is read by index at {loc}: not supported yet"
+            "a slice or the range of an array allocated with a descending range at {loc}: not supported yet"
         ));
     }
     0
+}
+
+/// The index `v` of what an access value points to, as the index of the same element in the
+/// ascending range the array is kept with: the mirror of `v` when it was allocated with
+/// a descending range. Also turns a bound of that range into the true one.
+pub extern "C" fn rt_mirror(flag: i64, bounds: i64, v: i64) -> i64 {
+    // SAFETY: `flag` is the 8 bytes that `rt_open_len` wrote, `bounds` the left bound and
+    // the length of the array.
+    let (down, low, len) = unsafe {
+        let b = bounds as *const i64;
+        (*(flag as *const i64) != 0, *b, *b.add(1))
+    };
+    if down { 2 * low + len - 1 - v } else { v }
 }
 
 /// `T'value(text)`: an integer (`kind` -1), the bits of a real (-2), a time (-3), or the

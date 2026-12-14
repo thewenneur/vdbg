@@ -19,4 +19,6 @@ vsim -c li1
 run 1 ns
 vsim -c sl1
 run 1 ns
+vsim -c cd1
+run 1 ns
 quit

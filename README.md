@@ -331,6 +331,8 @@ the design.
   GHDL's after a change of the baud rate (vdbg wakes `clk <= not clk after baud / 2`
   when `baud` changes, as the LRM says; GHDL does not). `sh docs/osvvm-uart.sh` fetches
   OsvvmLibraries 2026.09 and runs the ten. The test bench takes about 15 seconds to load.
+  Of the 69 test benches of its AXI4 Stream component, the 68 compared with GHDL 4.1
+  print the same result lines as GHDL does (each takes about 18 seconds, mostly to load).
 - Packages with generics (`package p is generic (...)`) and their instances
   (`package q is new work.p generic map (...)`), as design units and in a
   declarative part: each instance has its own constants, types and variables.
@@ -522,8 +524,8 @@ nothing is silently ignored. The main gaps, in the order planned:
 1. Aggregates other than `(others => x)`, and signals, on arrays whose
    length is only known when the simulation runs
    (slices, variables, parameters, results, every operator and `&` work, inside
-   subprograms); binary files, an index, a slice or a bound of an array made
-   by `new` with a descending range that the type leaves open (its whole value works).
+   subprograms); binary files, a slice or the range of an array made
+   by `new` with a descending range that the type leaves open (the rest works).
 2. In a subprogram that calls itself to a depth that only the running code
    decides: a `wait`, signal parameters.
 3. A protected object declared

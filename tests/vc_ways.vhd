@@ -73,6 +73,10 @@ begin
     deallocate(p);
     p := new std_logic_vector'("0101");
     report to_string(p.all) & std_logic'image(p.all(1)) & integer'image(p.all'left);
+    report std_logic'image(q.all(3)) & std_logic'image(q.all(q.all'left)) & std_logic'image(q.all(0))
+      & integer'image(q.all'left) & integer'image(q.all'right);
+    q.all(0) := '1';
+    report to_string(q.all);
     wait;
   end process;
 end;
@@ -180,4 +184,17 @@ architecture a of sl1 is
   end;
 begin
   process begin report to_string(fill(3)) & " " & to_string(fill(9)); wait; end process;
+end;
+entity cd_in is generic (w : integer := 2; deep : boolean := false; n : integer := 1); end;
+architecture a of cd_in is
+begin
+  process begin report integer'image(w) & " " & boolean'image(deep) & " " & integer'image(n); wait; end process;
+end;
+entity cd1 is end;
+architecture a of cd1 is
+  component cd_in is generic (w : integer := 4; deep : boolean := true; n : integer := w * 2); end component;
+begin
+  u1 : cd_in;
+  u2 : cd_in generic map (w => 8);
+  u3 : entity work.cd_in;
 end;

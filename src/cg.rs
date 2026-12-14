@@ -2369,12 +2369,16 @@ impl<'a> Fx<'_, 'a, '_> {
                     return self.err(n, "'range of something that is not an array");
                 };
                 let down = a.down;
-                self.counted_up(a);
                 let (left, right, _) = self.bounds(a);
-                match attr_name(&head).as_str() {
+                let name = attr_name(&head);
+                let name = name.as_str();
+                if !matches!(name, "range" | "reverse_range") {
+                    return self.err(n, "expected a range");
+                }
+                self.counted_up(a);
+                match name {
                     "range" => Ok((left, down, right)),
-                    "reverse_range" => Ok((right, !down, left)),
-                    _ => self.err(n, "expected a range"),
+                    _ => Ok((right, !down, left)),
                 }
             }
             K::ATTRIBUTE_NAME => {
@@ -2388,12 +2392,15 @@ impl<'a> Fx<'_, 'a, '_> {
                     return self.err(n, "'range of something that is not an array");
                 };
                 let down = a.down;
-                self.counted_up(a);
                 let (left, right, _) = self.bounds(a);
-                match attr.as_str() {
+                let name = attr.as_str();
+                if !matches!(name, "range" | "reverse_range") {
+                    return self.err(n, "expected a range");
+                }
+                self.counted_up(a);
+                match name {
                     "range" => Ok((left, down, right)),
-                    "reverse_range" => Ok((right, !down, left)),
-                    _ => self.err(n, "expected a range"),
+                    _ => Ok((right, !down, left)),
                 }
             }
             K::SUBTYPE_INDICATION => {
@@ -2917,7 +2924,7 @@ impl<'a> Fx<'_, 'a, '_> {
                             None
                         };
                         let (_, i) = self.expr(arg, hint.as_ref())?;
-                        self.counted_up(a);
+                        let i = self.mirrored(a, i);
                         let (left, _, len) = self.bounds(a);
                         let pos = if down {
                             self.ibin(Op::Sub, left, i)
@@ -3305,6 +3312,18 @@ impl<'a> Fx<'_, 'a, '_> {
                 rt::rt_counted_up as *const () as usize,
                 &[V::K(flag as i64), V::K(self.loc)],
             );
+        }
+    }
+
+    /// The index `v` of an element of `a`, or one of its bounds, when `a` is what an access
+    /// value points to: see `rt_mirror`.
+    fn mirrored(&mut self, a: &Arr, v: V) -> V {
+        match self.cx.derefs.get(&a.dynamic).copied() {
+            Some(flag) => {
+                let args = [V::K(flag as i64), V::K(a.dynamic as i64), v];
+                self.call(rt::rt_mirror as *const () as usize, &args)
+            }
+            None => v,
         }
     }
 
@@ -4371,10 +4390,10 @@ impl<'a> Fx<'_, 'a, '_> {
                 }
                 match (&ty, attr.as_str()) {
                     (Ty::Arr(a), _) if a.dynamic != 0 => {
+                        let (mut left, mut right, len) = self.bounds(a);
                         if matches!(attr.as_str(), "left" | "right") {
-                            self.counted_up(a);
+                            (left, right) = (self.mirrored(a, left), self.mirrored(a, right));
                         }
-                        let (left, right, len) = self.bounds(a);
                         let first = (attr == "low") == a.down;
                         let v = match attr.as_str() {
                             "length" => len,
@@ -5488,7 +5507,8 @@ impl<'a> Fx<'_, 'a, '_> {
 
     /// The instance of the generic package `g` that the name `n` means: the one written
     /// before it (`inst.name`), else the one whose code is being compiled, else the only
-    /// one, or the only one that a `use` clause of this file names.
+    /// one, or the only one that a `use` clause of this file, or of the file of its entity,
+    /// names.
     // shortcut: vfl gives a name of an instance the declaration of the generic package,
     // not the instance it came through; ask vfl for that when two instances of one
     // package are used without their names in one file.
@@ -5542,11 +5562,25 @@ impl<'a> Fx<'_, 'a, '_> {
         }
         let mut of: Vec<DeclId> = all.iter().filter(|(_, u)| *u == g).map(|x| x.0).collect();
         if of.len() > 1 {
-            let root = self.cx.roots[self.cx.file as usize].clone();
-            let mut used: Vec<DeclId> = (root.descendants())
-                .filter(|c| c.kind() == K::USE_CLAUSE)
-                .flat_map(|c| named(self, &c))
-                .collect();
+            // The clauses of this file, and of the entity or package that its units are of.
+            let units = self.cx.an.units();
+            let here = units.iter().filter(|u| u.file == self.cx.file);
+            let mut files = vec![self.cx.file];
+            for u in here.filter(|u| u.primary.is_some()) {
+                let first = |p: &&vfl_sema::UnitInfo| {
+                    Some(&p.name) == u.primary.as_ref() && p.library == u.library
+                };
+                files.extend(units.iter().filter(first).map(|p| p.file));
+            }
+            let saved = self.cx.file;
+            let mut used = vec![];
+            for file in files {
+                self.cx.file = file;
+                let root = self.cx.roots[file as usize].clone();
+                let clauses = root.descendants().filter(|c| c.kind() == K::USE_CLAUSE);
+                used.extend(clauses.flat_map(|c| named(self, &c)));
+            }
+            self.cx.file = saved;
             used.sort();
             used.dedup();
             of = used;
@@ -7689,6 +7723,7 @@ impl<'a> Fx<'_, 'a, '_> {
             _ => (unit, None),
         };
         let (mut config, mut maps_of) = (None, None);
+        let mut defaults_of = None;
         let ent = match self.target(&unit) {
             _ if has(n, K::CONFIGURATION_KW) => {
                 let name = last_ident(&unit).map(|t| identifier_key(t.text()).to_string());
@@ -7699,6 +7734,7 @@ impl<'a> Fx<'_, 'a, '_> {
             Some((d, decl)) if decl.kind == DeclKind::Entity => Some(d.unit),
             Some((_, decl)) if decl.kind == DeclKind::Component => {
                 let component = identifier_key(&decl.name).to_string();
+                defaults_of = Some((self.decl_node(decl, &[K::COMPONENT_DECL])?, decl.file));
                 match self.binding(n, name, &component)? {
                     Some(Some(b)) => {
                         (arch, config) = (b.arch, b.config);
@@ -7738,7 +7774,44 @@ impl<'a> Fx<'_, 'a, '_> {
         let efile = self.cx.an.units()[ent as usize].file;
         let path = format!("{}/{name}", self.cx.path);
         let maps = match maps_of {
-            None => self.associate(n, &entity, efile, name)?,
+            None => {
+                let mut maps = self.associate(n, &entity, efile, name)?;
+                // A generic that the instance leaves out takes the default of the component,
+                // not that of the entity.
+                if let Some((component, cfile)) = defaults_of {
+                    // A default may be written with the generics before it.
+                    let saved = self.cx.scope.clone();
+                    self.interface(&component, cfile, &maps)?;
+                    let done = self.in_file(cfile, |fx| {
+                        let generics = child(&component, K::GENERIC_CLAUSE);
+                        for decl in generics.iter().flat_map(|g| g.descendants()) {
+                            let (Some(init), Some(ind)) = (
+                                after(&decl, K::COLON_EQ),
+                                child(&decl, K::SUBTYPE_INDICATION),
+                            ) else {
+                                continue;
+                            };
+                            if decl.kind() != K::INTERFACE_OBJECT_DECL {
+                                continue;
+                            }
+                            for id in child(&decl, K::IDENT_LIST).iter().flat_map(idents) {
+                                let key = identifier_key(id.text()).to_string();
+                                if let std::collections::hash_map::Entry::Vacant(e) =
+                                    maps[0].entry(key)
+                                {
+                                    let ty = fx.subtype(&ind)?;
+                                    let obj = fx.constant(Some(&ty), &init)?;
+                                    e.insert(obj);
+                                }
+                            }
+                        }
+                        Ok(())
+                    });
+                    self.cx.scope = saved;
+                    done?;
+                }
+                maps
+            }
             Some((file, ind, component, cfile)) => {
                 // The instance gives the generics and ports of the component; the binding
                 // gives those of the entity, written with the names of the component.

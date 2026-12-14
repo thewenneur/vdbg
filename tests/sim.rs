@@ -583,6 +583,14 @@ fn binding_open_ports() {
     transcript("binding_open_ports", 0);
 }
 
+/// What the language does not allow is refused by `vcom`: a constant or a wrong kind
+/// of object as a target, a missing body, a value returned by a procedure, a `case`
+/// that leaves a value out.
+#[test]
+fn illegal() {
+    transcript("illegal", 1);
+}
+
 /// Arrays of records with open elements.
 #[test]
 fn record_arrays() {

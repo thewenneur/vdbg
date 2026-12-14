@@ -1,0 +1,13 @@
+# vsim -c -do do <tests>/illegal.do <tests>
+** Error: <tests>/illegal.vhd(3): the package body does not define `missing`
+** Error: <tests>/illegal.vhd(20): a procedure's `return` cannot give a value
+** Error: <tests>/illegal.vhd(26): `k` is a constant and cannot be assigned
+** Error: <tests>/illegal.vhd(27): `s` is a signal: assign it with `<=`
+** Error: <tests>/illegal.vhd(28): `v` is a variable: assign it with `:=`
+** Error: <tests>/illegal.vhd(29): the choices do not cover `blue`
+-- Compiling package ill_pkg
+-- Compiling package body ill_pkg
+-- Compiling entity ill1
+-- Compiling architecture a
+** Error: vcom failed with 6 error(s).
+# ** Error: vcom failed

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 
-use vfl_sema::{Analysis, DeclKind, FileInput, codes};
+use vfl_sema::{Analysis, DeclKind, FileInput, codes, extra_codes as extra};
 use vfl_syntax::{Standard, parse};
 
 /// The file of a library directory that lists its sources: `<standard>\t<path>` per line.
@@ -563,12 +563,44 @@ fn analyze(
         codes::DUPLICATE_DECLARATION,
         codes::TYPE_MISMATCH,
         codes::NO_MATCHING_OVERLOAD,
+        codes::INCOMPLETE_CASE,
+        codes::DUPLICATE_CHOICE,
     ];
-    for d in analysis
-        .diagnostics()
-        .iter()
+    // What the language does not allow, which vfl checks apart from its analysis.
+    let illegal = [
+        extra::READ_ONLY_TARGET,
+        extra::ASSIGNMENT_KIND,
+        extra::MISPLACED_STATEMENT,
+        extra::RETURN_VALUE,
+        extra::MISSING_BODY,
+        extra::ASSOCIATION,
+        extra::ATTRIBUTE_SPECIFICATION,
+        extra::CONSTRAINT,
+        extra::CONFIGURATION,
+        extra::CIRCULAR_DEPENDENCY,
+        extra::DECLARED_BEFORE,
+        // shortcut: `extra::STANDARD_FEATURE` (an output port read before VHDL-2008) is
+        // left out: it reports the port maps of binding indications; add it when the
+        // pinned vfl has its PR 172.
+    ];
+    let mut found: Vec<vfl_sema::Diagnostic> = (analysis.diagnostics().iter())
         .filter(|d| fatal.contains(&d.code))
-    {
+        .cloned()
+        .collect();
+    for (f, file) in analysis.files().iter().enumerate() {
+        let std = files.iter().find(|i| i.2 == file.path).map(|i| i.1);
+        // At the load (`top` is given) the files are those that vcom has checked.
+        if let (true, Some(std), None) = (report(&file.path), std, top) {
+            let on = |id: &str| illegal.contains(&id);
+            // A function without a `return` is legal: it fails when it is called.
+            // shortcut: told apart by its message; ask vfl for a code of its own if it changes.
+            let legal = |d: &vfl_sema::Diagnostic| d.message.contains("has no `return`");
+            let all = analysis.extra_checks(f as vfl_sema::FileId, &on, std);
+            found.extend(all.into_iter().filter(|d| !legal(d)));
+        }
+    }
+    found.sort_by_key(|d| (d.file, d.range.start()));
+    for d in &found {
         let file = &analysis.files()[d.file as usize];
         let line = file.line_index.line(d.range.start()) as usize;
         if report(&file.path) && counts(&file.path, line) {

@@ -1596,10 +1596,24 @@ impl Interp {
                 }
                 None => error(format!("can't rename \"{}\": not a procedure", arg(0))),
             },
-            ("global" | "variable", _) => {
+            ("global", _) => {
                 for name in args.iter().filter(|_| self.level > 0) {
                     let link = Slot::Link(0, name.clone());
                     self.frames[self.level].0.insert(name.clone(), link);
+                }
+                none
+            }
+            // `variable name value name value ... [name]`: each name is the global one, and
+            // takes the value that follows it.
+            ("variable", _) => {
+                for pair in args.chunks(2) {
+                    if self.level > 0 {
+                        let link = Slot::Link(0, pair[0].clone());
+                        self.frames[self.level].0.insert(pair[0].clone(), link);
+                    }
+                    if let [name, value] = pair {
+                        self.set(name, value);
+                    }
                 }
                 none
             }

@@ -11,10 +11,25 @@ elaborates the design, compiles every process to native code with
 **Status: early.** The pipeline works end to end on a subset of VHDL. It does
 not run real projects yet; see "Not supported yet".
 
-## Usage
+## Install
 
-    cargo build --release
-    alias vdbg=target/release/vdbg
+There are no prebuilt binaries yet: vdbg is built from source with Rust 1.88 or
+newer ([rustup](https://rustup.rs)) and git 2.29 or newer.
+
+    git clone https://github.com/thewenneur/vdbg
+    cargo install --locked --path vdbg
+
+This puts `vdbg` in `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on Windows),
+which rustup adds to `PATH`. Add `--no-default-features` to build the command
+line alone, without the window.
+
+`cargo install --git` does not work: the repository uses SHA-256 object names,
+which cargo cannot fetch yet, so clone it with git first.
+
+The same steps apply on Linux, macOS and Windows; only Linux is checked so far.
+On Windows, `cargo` needs the MSVC build tools that rustup offers to install.
+
+## Usage
 
     vdbg vlib work
     vdbg vcom -2008 tests/counter.vhd

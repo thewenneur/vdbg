@@ -1,0 +1,7 @@
+# vsim -c -do do <tests>/static_ranges.do <tests>
+-- Compiling entity sr1
+-- Compiling architecture a
+-- Compiling entity sr2
+-- Compiling architecture a
+# ** Error: (vsim) <tests>/static_ranges.vhd(7): range 1 to 60 is not within t (50 to 100)
+# ** Error: (vsim) <tests>/static_ranges.vhd(13): (vsim-3421) Value 1000 is out of range 0 to 99

@@ -530,6 +530,16 @@ fn tokens(n: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> + use<> {
         .filter(|t| !t.kind().is_trivia())
 }
 
+/// The bounds of a scalar subtype as reals, to compare them; `None` for other types.
+fn bounds_f64(ty: &Ty) -> Option<(f64, f64)> {
+    match *ty {
+        Ty::Int(l, r) | Ty::Time(l, r) => Some((l as f64, r as f64)),
+        Ty::Enum(_, l, r) => Some((l as f64, r as f64)),
+        Ty::Real(l, r) => Some((f64::from_bits(l as u64), f64::from_bits(r as u64))),
+        _ => None,
+    }
+}
+
 fn has(n: &SyntaxNode, kind: K) -> bool {
     tokens(n).any(|t| t.kind() == kind)
 }
@@ -2406,6 +2416,7 @@ impl<'a> Fx<'_, 'a, '_> {
             return self.err(ind, "missing type mark");
         };
         let mut ty = self.marked(&inner)?;
+        let parent = ty.clone();
         // A subtype of an enumeration or of real starts from the left bound of its range.
         if let (Ty::Enum(..) | Ty::Real(..) | Ty::Time(..), Some(_)) =
             (&ty, child(ind, K::RANGE_CONSTRAINT))
@@ -2429,6 +2440,26 @@ impl<'a> Fx<'_, 'a, '_> {
                 let (left, down, len) = self.krange(&named)?;
                 let span = len as i64 - 1;
                 ty = Ty::Int(left, if down { left - span } else { left + span });
+            }
+        }
+        // A range that elaboration knows must be null or within the range of its type mark.
+        if let Some(re) = child(ind, K::RANGE_CONSTRAINT)
+            .and_then(|rc| rc.descendants().find(|c| c.kind() == K::RANGE_EXPR))
+            && !matches!(ty, Ty::Int(_, i64::MAX))
+            && let Some(((l, r), (a, b))) = bounds_f64(&ty).zip(bounds_f64(&parent))
+        {
+            let null = if has(&re, K::DOWNTO_KW) { l < r } else { l > r };
+            let (lo, hi) = (a.min(b), a.max(b));
+            if !null && !((lo..=hi).contains(&l) && (lo..=hi).contains(&r)) {
+                // shortcut: bounds of an enumeration are printed as positions.
+                let (to, way) = (re.text().to_string(), if a > b { "downto" } else { "to" });
+                let from = inner.text().to_string();
+                let msg = format!(
+                    "range {} is not within {} ({a} {way} {b})",
+                    to.trim(),
+                    from.trim()
+                );
+                return self.err(&re, &msg);
             }
         }
         Ok(ty)
@@ -8473,7 +8504,30 @@ impl<'a> Fx<'_, 'a, '_> {
             Ok(((obj, false), run))
         })?;
         let (Obj::At(V::K(slot), Ty::Arr(a)), true) = &obj else {
-            return Ok(Self::folded(obj.0));
+            let obj = Self::folded(obj.0);
+            // Elaboration stops on a value out of its subtype: the code that would check
+            // it never runs for a folded constant.
+            if let (Some(ty), Obj::Const(k, _)) = (ty, &obj)
+                && let Some((l, r)) = bounds_f64(ty)
+            {
+                let x = if matches!(ty, Ty::Real(..)) {
+                    f64::from_bits(*k as u64)
+                } else {
+                    *k as f64
+                };
+                if !(l.min(r)..=l.max(r)).contains(&x) {
+                    let way = if l > r { "downto" } else { "to" };
+                    let value = init.text().to_string();
+                    return self.err(
+                        init,
+                        &format!(
+                            "(vsim-3421) Value {} is out of range {l} {way} {r}",
+                            value.trim()
+                        ),
+                    );
+                }
+            }
+            return Ok(obj);
         };
         // The code has run: the value gets memory of its own, and bounds that are now known.
         // SAFETY: the code stored the address of the value in `slot`, its left bound and
@@ -8533,6 +8587,16 @@ impl<'a> Fx<'_, 'a, '_> {
                         let mode = info.children().next().filter(|_| has(&info, K::OPEN_KW));
                         self.file_open(V::K(addr as i64), &name, mode.as_ref(), true)?;
                     }
+                }
+                return Ok(());
+            }
+            // A range out of its type mark is an error even in a subtype nothing uses.
+            K::SUBTYPE_DECL if self.frames.is_empty() => {
+                if let Some(ind) = child(n, K::SUBTYPE_INDICATION)
+                    && let Err(e) = self.subtype(&ind)
+                    && e.contains(" is not within ")
+                {
+                    return Err(e);
                 }
                 return Ok(());
             }

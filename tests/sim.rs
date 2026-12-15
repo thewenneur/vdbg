@@ -622,6 +622,13 @@ fn no_value() {
     transcript("no_value", 1);
 }
 
+/// Values out of range that elaboration knows: a subtype range outside its type mark,
+/// a constant out of its subtype.
+#[test]
+fn static_ranges() {
+    transcript("static_ranges", 0);
+}
+
 /// An array generic given element by element: `generic map (p(2) => .., p(1) => ..)`.
 #[test]
 fn generic_pieces() {

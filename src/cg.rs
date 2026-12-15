@@ -28,6 +28,7 @@ use vfl_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken, identifier_key};
 use crate::rt::{self, Kernel, Kind, NONE};
 
 mod vl;
+pub(crate) use vl::DEFINE_FILE;
 
 pub type R<T> = Result<T, String>;
 

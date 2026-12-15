@@ -459,8 +459,10 @@ generics set by the parameters; a port without a range takes that of its wire.
 - module instances with connections and parameters by name or by position;
 - `generate` with `if` and `for`; tasks and functions (expanded at each call);
 - `` `define `` macros, with arguments too, `` `ifdef ``, and `` `include `` (next
-  to the including file, then in the `+incdir+` directories; `vdbg run` takes
-  the `include_dirs` and `defines` of `vfl.toml`);
+  to the including file, then in the `+incdir+` directories; `vdbg run` parses
+  each file as vfl does: the `include_dirs`, `defines` and `define_files` of
+  `vfl.toml`, then the include directories and macros of the tool files that
+  list it);
 - functions in constant expressions (`localparam AW = log2(DEPTH);`), variables
   declared in a `begin ... end` block;
 - `$readmemh`/`$readmemb`, `$test$plusargs`, `$value$plusargs`, `$random` (the

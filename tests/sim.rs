@@ -204,6 +204,31 @@ fn project() {
     );
 }
 
+/// `run` parses a Verilog file as vfl does: the include directories and macros of a tool file
+/// that lists it, and the `define_files` of `vfl.toml`.
+#[test]
+fn project_verilog_settings() {
+    let dir = std::env::temp_dir().join(format!("vdbg-test-project-v-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("inc")).unwrap();
+    let files = [
+        ("vfl.toml", "[verilog]\ndefine_files = [\"defs.vh\"]\n"),
+        ("sim.f", "+incdir+inc\n+define+FROM_LIST=5\ntop.v\n"),
+        ("inc/w.vh", "`define WIDTH 3\n"),
+        ("defs.vh", "`define GREETING 42\n"),
+        (
+            "top.v",
+            "`include \"w.vh\"\nmodule top;\n  initial begin\n    \
+             $display(\"w=%0d list=%0d g=%0d\", `WIDTH, `FROM_LIST, `GREETING);\n    \
+             $finish;\n  end\nendmodule\n",
+        ),
+    ];
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let out = run(&dir, &["run", "top"]);
+    assert!(out.contains("w=3 list=5 g=42"), "{out}");
+}
+
 /// Runs `top` after `vlog` of `tests/<name>.v` (and `vcom` of `tests/<name>.vhd` if `vhdl`),
 /// and compares with the stored transcript.
 fn check_verilog(name: &str, top: &str, vhdl: bool) {

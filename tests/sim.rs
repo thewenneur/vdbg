@@ -204,6 +204,58 @@ fn project() {
     );
 }
 
+/// `run` takes a vendor library the project lacks from the Quartus installation, and says
+/// what to do when it finds none.
+#[test]
+fn project_vendor_library() {
+    let dir = std::env::temp_dir().join(format!("vdbg-test-vendor-{}", std::process::id()));
+    let sim_lib = dir.join("quartus/eda/sim_lib");
+    std::fs::create_dir_all(dir.join("design")).unwrap();
+    std::fs::create_dir_all(&sim_lib).unwrap();
+    let files = [
+        ("design/vfl.toml", ""),
+        (
+            "design/tb.vhd",
+            "library altera_mf;\nuse altera_mf.altera_mf_components.all;\nentity tb is end;\n\
+             architecture a of tb is\n  signal q : integer;\nbegin\n  \
+             u : altsyncram port map (q => q);\n  \
+             process begin wait for 1 ns; report \"q=\" & integer'image(q); wait; end process;\nend;\n",
+        ),
+        (
+            "quartus/eda/sim_lib/altera_mf_components.vhd",
+            "package altera_mf_components is\n  \
+             component altsyncram port (q : out integer); end component;\nend;\n",
+        ),
+        (
+            "quartus/eda/sim_lib/altera_mf.vhd",
+            "entity altsyncram is port (q : out integer := 42); end;\n\
+             architecture a of altsyncram is begin end;\n",
+        ),
+    ];
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let vdbg = |root: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_vdbg"))
+            .args(["run", "tb"])
+            .current_dir(dir.join("design"))
+            .env("QUARTUS_ROOTDIR", root)
+            .output()
+            .unwrap()
+    };
+    let out = vdbg(&dir.join("quartus"));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("q=42"),
+        "{out:?}"
+    );
+    let out = vdbg(&dir.join("nothing"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("library `altera_mf` is used but no file"),
+        "{err}"
+    );
+}
+
 /// `run` parses a Verilog file as vfl does: the include directories and macros of a tool file
 /// that lists it, and the `define_files` of `vfl.toml`.
 #[test]

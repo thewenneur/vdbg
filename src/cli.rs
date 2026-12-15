@@ -30,6 +30,10 @@ pub enum Command {
     ///
     /// The sources, their libraries and their order come from the project (`vfl.toml`):
     /// no `vlib`, `vcom` nor `vlog` is needed. Without `-do`, runs to the end and quits.
+    /// A vendor library the design uses and the project lacks (`altera_mf`, `lpm`,
+    /// `altera`, `unisim`...) is taken from a library compiled in the current directory or
+    /// `modelsim.ini`, else, for Intel's, from Quartus (`QUARTUS_ROOTDIR`, or a default
+    /// installation folder).
     #[command(after_help = PLUSARGS)]
     Run(Run),
     /// Create a library

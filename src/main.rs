@@ -850,6 +850,8 @@ fn documented(
                     .verilog
                     .defines
                     .extend(d.split('+').map(String::from));
+            } else if let Some(f) = o.strip_prefix(cg::DEFINE_FILE) {
+                config.verilog.define_files.push(f.to_string());
             }
         }
         let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("v");
@@ -2093,16 +2095,21 @@ fn run_project(args: &[String]) -> Result<u8, String> {
         .steps
         .into_iter()
         .partition(|s| s.language == vfl_project::Language::Vhdl);
-    // shortcut: the include directories and macros of `vfl.toml` only; add those that vfl
-    // imports from tool files (`define_files` too) when a project needs them.
-    let mut options: Vec<String> = (project.config.verilog.include_dirs.iter())
-        .map(|d| format!("+incdir+{}", project.root.dir.join(d).display()))
-        .collect();
-    let defines = project.config.verilog.defines.iter();
-    options.extend(defines.map(|d| format!("+define+{d}")));
+    // Each file with the include directories and macros vfl parses it with: those of
+    // `vfl.toml`, then those of the tool files that list it, and the `define_files`.
+    let (config, root) = (&project.config, &project.root.dir);
+    let define_files = (config.verilog.define_files.iter())
+        .map(|f| format!("{}{}", cg::DEFINE_FILE, root.join(f).display()));
+    let define_files: Vec<String> = define_files.collect();
     let verilog: Vec<(PathBuf, Vec<String>)> = verilog
         .into_iter()
-        .map(|s| (s.path, options.clone()))
+        .map(|s| {
+            let (dirs, defines) = vfl_project::verilog_settings(config, root, &s.path);
+            let dirs = dirs.iter().map(|d| format!("+incdir+{}", d.display()));
+            let defines = defines.iter().map(|d| format!("+define+{d}"));
+            let options = dirs.chain(defines).chain(define_files.iter().cloned());
+            (s.path, options.collect())
+        })
         .collect();
     let standard = project.config.standard();
     let files: Vec<_> = vhdl

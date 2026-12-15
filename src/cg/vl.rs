@@ -2892,11 +2892,15 @@ impl Fx<'_, '_, '_> {
 
 /// Parses a file as it is simulated: `options` are the `+incdir+` and `+define+` of `vlog`.
 /// Gives the tree with its macros expanded and its included files in place, or the errors.
+/// The option `vdbg run` gives a Verilog file for each of the `define_files` of `vfl.toml`:
+/// a header whose macros every file starts with. Not one of `vlog`'s.
+pub(crate) const DEFINE_FILE: &str = "+vfl_define_file+";
+
 pub(super) fn read(
     path: &std::path::Path,
     options: &[String],
 ) -> Result<(VNode, Rc<Lines>), Vec<String>> {
-    let (mut dirs, mut defines) = (vec![], vec![]);
+    let (mut dirs, mut defines, mut define_files) = (vec![], vec![], vec![]);
     // An included file is looked for next to the file first.
     dirs.extend(path.parent().map(|d| d.to_path_buf()));
     for o in options {
@@ -2904,6 +2908,8 @@ pub(super) fn read(
             dirs.extend(d.split('+').map(std::path::PathBuf::from));
         } else if let Some(d) = o.strip_prefix("+define+") {
             defines.extend(d.split('+').map(String::from));
+        } else if let Some(f) = o.strip_prefix(DEFINE_FILE) {
+            define_files.push(f);
         }
     }
     let text = std::fs::read_to_string(path)
@@ -2922,15 +2928,24 @@ pub(super) fn read(
         found.borrow_mut().insert(name.to_string(), file);
         Some(text)
     };
-    let parsed = vfl_verilog_syntax::parse_compiled(
-        &text,
-        &vfl_verilog_syntax::Options {
-            standard,
-            defines: &defines,
-            include: Some(&include),
-            predefined: None,
-        },
-    );
+    let mut options = vfl_verilog_syntax::Options {
+        standard,
+        defines: &defines,
+        include: Some(&include),
+        predefined: None,
+    };
+    // The headers of vfl's `define_files`, as vfl reads them: their macros hold the defines.
+    // A file that cannot be read defines nothing, as in vfl.
+    let texts: Vec<String> = (define_files.iter())
+        .filter_map(|f| std::fs::read_to_string(f).ok())
+        .collect();
+    let predefined =
+        (!define_files.is_empty()).then(|| vfl_verilog_syntax::predefine(&texts, &options));
+    if let Some(predefined) = &predefined {
+        options.defines = &[];
+        options.predefined = Some(predefined);
+    }
+    let parsed = vfl_verilog_syntax::parse_compiled(&text, &options);
     let line_of = |offset: usize| text[..offset.min(text.len())].matches('\n').count() as u32 + 1;
     // vfl reports an error at the place of the file, and names the included file it is in.
     let at = |offset: usize| format!("{}({})", path.display(), line_of(offset));

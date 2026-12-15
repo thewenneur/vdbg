@@ -2115,10 +2115,9 @@ fn run_project(args: &[String]) -> Result<u8, String> {
         })
         .collect();
     let standard = project.config.standard();
-    let files: Vec<_> = vhdl
-        .into_iter()
-        .map(|s| (s.library.to_ascii_lowercase(), standard, s.path))
-        .collect();
+    let mut files = vendor_models(&project.vendor_stubs())?;
+    let project_files = vhdl.into_iter();
+    files.extend(project_files.map(|s| (s.library.to_ascii_lowercase(), standard, s.path)));
     out!(
         "# vdbg run {}: {} files of the project at {}",
         args.join(" "),
@@ -2154,6 +2153,64 @@ fn run_project(args: &[String]) -> Result<u8, String> {
     session.load(&files, &verilog, &top, &generics, &plusargs)?;
     out!("# Loading {}", top.rsplit('.').next().unwrap_or(&top));
     Ok(session.interact(&script, console))
+}
+
+/// The simulation models of vendor libraries the design uses and the project lacks: a
+/// library compiled here (`vlib altera_mf; vcom -work altera_mf ...`), else Intel's models
+/// from the Quartus installation.
+fn vendor_models(libraries: &[&str]) -> Result<Vec<(String, Standard, PathBuf)>, String> {
+    let mut files = Vec::new();
+    for &lib in libraries {
+        let mut found = sources(&library_dir(lib));
+        if found.is_empty() {
+            found = quartus_models(lib);
+        }
+        if found.is_empty() {
+            return Err(format!(
+                "run: library `{lib}` is used but no file of the project is in it. Compile its \
+                 simulation models here (`vdbg vlib {lib}`, then `vdbg vcom -work {lib} <files>`: \
+                 Quartus has them in `quartus/eda/sim_lib`, Vivado in `data/vhdl/src`), or set \
+                 QUARTUS_ROOTDIR to the `quartus` folder of an Intel installation."
+            ));
+        }
+        files.extend(
+            found
+                .into_iter()
+                .map(|(std, path)| (lib.to_string(), std, path)),
+        );
+    }
+    Ok(files)
+}
+
+/// Intel's VHDL models of a library, from `$QUARTUS_ROOTDIR/eda/sim_lib` or a default
+/// installation folder.
+// shortcut: altera_lnsim's models are SystemVerilog, so it is not taken; add it with the Verilog files of `run` if a design needs it.
+fn quartus_models(lib: &str) -> Vec<(Standard, PathBuf)> {
+    let names: &[&str] = match lib {
+        "altera_mf" => &["altera_mf_components.vhd", "altera_mf.vhd"],
+        "lpm" => &["220pack.vhd", "220model.vhd"],
+        "altera" => &["altera_primitives_components.vhd", "altera_primitives.vhd"],
+        _ => return Vec::new(),
+    };
+    let env = ["QUARTUS_ROOTDIR_OVERRIDE", "QUARTUS_ROOTDIR"].map(std::env::var);
+    let defaults = [
+        "~/intelFPGA*/*/quartus",
+        "~/altera*/*/quartus",
+        "/opt/intelFPGA*/*/quartus",
+        "/opt/altera*/*/quartus",
+        "C:/intelFPGA*/*/quartus",
+        "C:/altera*/*/quartus",
+    ];
+    // The newest default installation first: version folders sort by name.
+    let mut installed: Vec<String> = defaults.iter().flat_map(|p| tcl::files(p)).collect();
+    installed.sort();
+    let roots = env.into_iter().flatten().chain(installed.into_iter().rev());
+    roots
+        .map(|root| PathBuf::from(root).join("eda").join("sim_lib"))
+        .map(|dir| names.iter().map(|n| dir.join(n)).collect::<Vec<_>>())
+        .find(|paths| paths.iter().all(|p| p.is_file()))
+        .map(|paths| paths.into_iter().map(|p| (Standard::Vhdl1993, p)).collect())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

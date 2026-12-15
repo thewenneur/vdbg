@@ -46,7 +46,11 @@ VHDL standard (`vfl.toml` if there is one, inference otherwise), the same way
 its linter and language server do. Only the files the top needs are read.
 Without `-do` it runs `run -all; quit`. With `-gui` the window opens on the
 loaded design, as `vsim` does, and waits for commands. It writes no library
-directory.
+directory. A vendor library the design uses and the project lacks (`altera_mf`, `lpm`,
+`altera`, `unisim`...) comes from a library compiled with `vdbg vcom -work <library>` in
+the current directory or `modelsim.ini`, else, for `altera_mf`, `lpm` and `altera`, from
+the `eda/sim_lib` models of Quartus (`$QUARTUS_ROOTDIR`, or a default installation folder
+such as `~/intelFPGA/<version>/quartus`).
 
 A link to the binary named `vlib`, `vmap`, `vcom`, `vlog`, `vsim` or `vdel` runs that command,
 so existing scripts work unchanged.

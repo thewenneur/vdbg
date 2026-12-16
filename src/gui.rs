@@ -302,17 +302,28 @@ fn snapped(at: u64, edges: [Option<u64>; 2], reach: u64) -> u64 {
     near.filter(|e| e.abs_diff(at) <= reach).unwrap_or(at)
 }
 
-/// A script chosen in the file chooser of the system.
+/// A file chosen in the file chooser of the system: one there, or (`save`) one to write.
 /// shortcut: the window waits while the chooser is open, which is fine while nothing
-/// runs; make it asynchronous if scripts must be chosen during a run.
-fn script_file() -> Option<String> {
-    let chosen = rfd::FileDialog::new()
-        .set_title("Run a script")
-        .add_filter("Scripts", &["tcl", "do"])
-        .add_filter("All files", &["*"])
-        .pick_file()?;
+/// runs; make it asynchronous if files must be chosen during a run.
+fn chosen_file(title: &str, (kind, ends): (&str, &[&str]), save: bool) -> Option<String> {
+    let dialog = rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter(kind, ends)
+        .add_filter("All files", &["*"]);
+    let chosen = if save {
+        dialog.save_file()
+    } else {
+        dialog.pick_file()
+    }?;
     Some(chosen.to_string_lossy().into_owned())
 }
+
+fn script_file() -> Option<String> {
+    chosen_file("Run a script", ("Scripts", &["tcl", "do"]), false)
+}
+
+/// The files `mem load` reads and `mem save` writes.
+const MEMORY_FILES: (&str, &[&str]) = ("Memory files", &["hex", "mif", "mem", "bin", "ihex"]);
 
 /// What a button drawn as a picture shows.
 #[derive(Clone, Copy)]
@@ -520,6 +531,9 @@ struct App {
     mem_wait: bool,
     /// The panes that are in a window of their own.
     detached: Vec<Tab>,
+    /// Where their windows are now, and where each opens (from the last time).
+    places: Vec<(Tab, Place)>,
+    opens: Vec<(Tab, Place)>,
     /// The element being changed in the Memory tab: its index and the text typed.
     mem_edit: Option<(String, String)>,
     /// A compilation changed the libraries since the list was read.
@@ -705,6 +719,24 @@ impl Layout {
         }
         true
     }
+
+    /// The `configure wave` line that sets this layout again, as `write format wave` keeps it.
+    fn text(&self, short: bool) -> String {
+        let (names, values, margin) = (self.names, self.values, self.row - 16.0);
+        let side = if self.right { "right" } else { "left" };
+        let unit = self.unit.map_or(String::new(), |u| {
+            format!(
+                " -timelineunits {}",
+                if UNITS[u] == "s" { "sec" } else { UNITS[u] }
+            )
+        });
+        format!(
+            "configure wave -namecolwidth {names} -valuecolwidth {values} -justifyvalue {side} \
+             -signalnamewidth {} -snapdistance {} -rowmargin {margin}{unit}\n",
+            u8::from(short),
+            self.snap
+        )
+    }
 }
 
 /// The colours a signal can be given: the name, as `add wave -color` has it, on the dark
@@ -866,12 +898,25 @@ fn preferences(text: &str) -> (&str, bool, f32) {
     (theme, short, scale)
 }
 
-/// The panes that the file of preferences leaves in a window of their own: `out <pane>`.
-fn detached(text: &str) -> Vec<Tab> {
+/// The place of a window: left, top, width and height.
+type Place = [f32; 4];
+
+/// The panes that the file of preferences leaves in a window of their own, with the place
+/// of that window when it is known: `out <pane> [<left> <top> <width> <height>]`.
+fn detached(text: &str) -> Vec<(Tab, Option<Place>)> {
     let tabs = TABS.iter().map(|(tab, _)| *tab);
-    let all = tabs.chain([Tab::Design, Tab::Objects, Tab::Waves]);
-    let out = |tab: &Tab| text.lines().any(|l| l.trim() == format!("out {tab:?}"));
-    all.filter(out).collect()
+    let all: Vec<Tab> = tabs
+        .chain([Tab::Design, Tab::Objects, Tab::Waves])
+        .collect();
+    let out = |line: &str| {
+        let mut words = line.split_whitespace();
+        (words.next() == Some("out")).then_some(())?;
+        let name = words.next()?;
+        let tab = *all.iter().find(|tab| format!("{tab:?}") == name)?;
+        let numbers: Vec<f32> = words.filter_map(|w| w.parse().ok()).collect();
+        Some((tab, numbers.try_into().ok()))
+    };
+    text.lines().filter_map(out).collect()
 }
 
 /// Where the preferences are kept, for every project of the user.
@@ -1165,7 +1210,18 @@ impl App {
             }
             ["write", file @ ..] => {
                 let file = file.join(" ");
-                if let Err(e) = std::fs::write(&file, setup_text(&self.row_paths())) {
+                // Also as ModelSim writes it: the layout, the times shown and the cursor.
+                let width = self.traces.unwrap_or(600.0) as f64 * self.scale;
+                let (start, end) = (self.start.max(0.0) as u64, (self.start + width) as u64);
+                let text = format!(
+                    "{}{}WaveRestoreCursors {{{{Cursor 1}} {{{} fs}} 0}}\n\
+                     WaveRestoreZoom {{{} fs}} {{{end} fs}}\n",
+                    setup_text(&self.row_paths()),
+                    self.layout.text(self.short),
+                    self.cursor,
+                    start,
+                );
+                if let Err(e) = std::fs::write(&file, text) {
                     self.lines
                         .push(format!("# ** Error: write format wave: {file}: {e}"));
                 }
@@ -2464,33 +2520,50 @@ impl App {
             ui.label("File");
             let file = egui::TextEdit::singleline(&mut self.mem_file);
             ui.add(file.hint_text("rom.hex, rom.mif...").desired_width(260.0));
-            let named = !self.mem_file.trim().is_empty() && !self.busy;
-            let (file, memory) = (self.mem_file.trim(), self.chosen.as_deref().unwrap_or(""));
-            let load = ui.add_enabled(named, egui::Button::new("Load"));
+            if ui.button("...").on_hover_text("Choose a file").clicked()
+                && let Some(file) = chosen_file("Memory file", MEMORY_FILES, false)
+            {
+                self.mem_file = file;
+            }
+            // Without a name, Load and Save ask for one in the file chooser.
+            let ready = self.chosen.is_some() && !self.busy;
+            let none = self.mem_file.trim().is_empty();
+            let load = ui.add_enabled(ready, egui::Button::new("Load"));
             if load
                 .on_hover_text("Hex or binary words, Intel HEX or MIF: told apart by the content")
                 .clicked()
+                && (!none
+                    || chosen_file("Load a memory", MEMORY_FILES, false)
+                        .map(|f| self.mem_file = f)
+                        .is_some())
             {
+                let (file, memory) = (self.mem_file.trim(), self.chosen.as_deref().unwrap_or(""));
                 command = Some(format!("mem load -infile {{{file}}} {{{memory}}}"));
             }
             // Saved in the format that the name of the file asks for.
-            let format = match file
-                .rsplit('.')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "mif" => "mif",
-                "hex" | "ihex" | "ihx" => "intelhex",
-                "bin" => "bin",
-                _ => "mti",
+            let format =
+                |file: &str| match &*file.rsplit('.').next().unwrap_or("").to_ascii_lowercase() {
+                    "mif" => "mif",
+                    "hex" | "ihex" | "ihx" => "intelhex",
+                    "bin" => "bin",
+                    _ => "mti",
+                };
+            let save = ui.add_enabled(ready, egui::Button::new("Save"));
+            let what = match none {
+                true => "Choose a file: written as the end of its name says".to_string(),
+                false => format!(
+                    "Written as {}, by the end of the name",
+                    format(&self.mem_file)
+                ),
             };
-            let save = ui.add_enabled(named, egui::Button::new("Save"));
-            if save
-                .on_hover_text(format!("Written as {format}, by the end of the name"))
-                .clicked()
+            if save.on_hover_text(what).clicked()
+                && (!none
+                    || chosen_file("Save a memory", MEMORY_FILES, true)
+                        .map(|f| self.mem_file = f)
+                        .is_some())
             {
+                let (file, memory) = (self.mem_file.trim(), self.chosen.as_deref().unwrap_or(""));
+                let format = format(file);
                 command = Some(format!(
                     "mem save -outfile {{{file}}} -format {format} {{{memory}}}"
                 ));
@@ -2616,9 +2689,18 @@ impl App {
         };
         if icon(ui, picture, what).clicked() {
             match out {
-                true => self.detached.retain(|t| *t != tab),
+                true => self.attach(tab),
                 false => self.detached.push(tab),
             }
+        }
+    }
+
+    /// The pane goes back into the main window; its window opens where it was next time.
+    fn attach(&mut self, tab: Tab) {
+        self.detached.retain(|t| *t != tab);
+        if let Some(place) = self.places.iter().find(|(t, _)| *t == tab) {
+            self.opens.retain(|(t, _)| *t != tab);
+            self.opens.push(*place);
         }
     }
 
@@ -3478,8 +3560,12 @@ impl eframe::App for App {
         };
         let short = if self.short { "short\n" } else { "" };
         let short = format!("{short}{}", if self.fill { "" } else { "fixed rows\n" });
+        let place = |tab: &Tab| self.places.iter().find(|(t, _)| t == tab);
         let out: String = (self.detached.iter())
-            .map(|tab| format!("out {tab:?}\n"))
+            .map(|tab| match place(tab) {
+                Some((_, [x, y, w, h])) => format!("out {tab:?} {x:.0} {y:.0} {w:.0} {h:.0}\n"),
+                None => format!("out {tab:?}\n"),
+            })
             .collect();
         let kept = format!("{theme}\n{short}scale {:.2}\n{out}", self.enlarged);
         // Not while the pointer changes the scale: one write when it is done.
@@ -3526,9 +3612,15 @@ impl eframe::App for App {
         for tab in self.detached.clone() {
             let title = TABS.iter().find(|(t, _)| *t == tab);
             let title = title.map_or(format!("{tab:?}"), |(_, title)| title.to_string());
-            let window = egui::ViewportBuilder::default()
+            // Where it was the last time; the system chooses on a first opening.
+            let opens = self.opens.iter().find(|(t, _)| *t == tab);
+            let [x, y, w, h] = opens.map_or([f32::NAN, f32::NAN, 900.0, 500.0], |(_, at)| *at);
+            let mut window = egui::ViewportBuilder::default()
                 .with_title(format!("vdbg - {title}"))
-                .with_inner_size([900.0, 500.0]);
+                .with_inner_size([w, h]);
+            if x.is_finite() {
+                window = window.with_position([x, y]);
+            }
             let ctx = ui.ctx().clone();
             ctx.show_viewport_immediate(pane_window(tab), window, |ui, _| {
                 egui::CentralPanel::default().show(ui, |ui| {
@@ -3542,9 +3634,17 @@ impl eframe::App for App {
                     }
                     self.pane(tab, ui);
                 });
+                // Kept for the file of preferences (systems such as Wayland do not tell it).
+                let (outer, inner) =
+                    ui.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
+                if let (Some(outer), Some(inner)) = (outer, inner) {
+                    let at = [outer.min.x, outer.min.y, inner.width(), inner.height()];
+                    self.places.retain(|(t, _)| *t != tab);
+                    self.places.push((tab, at));
+                }
                 // Closed as a window: the pane goes back where it was.
                 if ui.input(|i| i.viewport().close_requested()) {
-                    self.detached.retain(|t| *t != tab);
+                    self.attach(tab);
                 }
             });
         }
@@ -3604,6 +3704,7 @@ pub fn run(
         });
         let saved = theme_file().and_then(|f| std::fs::read_to_string(f).ok());
         let (theme, short, scale) = preferences(saved.as_deref().unwrap_or_default());
+        let out = detached(saved.as_deref().unwrap_or_default());
         let theme = match theme {
             "dark" => egui::ThemePreference::Dark,
             "light" => egui::ThemePreference::Light,
@@ -3651,7 +3752,12 @@ pub fn run(
             cells: vec![],
             mem_stale: false,
             mem_wait: false,
-            detached: detached(saved.as_deref().unwrap_or_default()),
+            detached: out.iter().map(|(tab, _)| *tab).collect(),
+            places: vec![],
+            opens: out
+                .iter()
+                .filter_map(|(tab, at)| Some((*tab, (*at)?)))
+                .collect(),
             mem_edit: None,
             reference: None,
             differ: HashMap::new(),
@@ -3760,6 +3866,27 @@ mod tests {
             (300.0, 24.0, true)
         );
         assert!(!layout.set("-nothing", "1") && !layout.set("-namecolwidth", "wide"));
+        // `write format wave` keeps it as a line that sets it again (`-signalnamewidth` is
+        // the window's own).
+        let text = layout.text(true);
+        let words: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(words[..2], ["configure", "wave"]);
+        let mut again = Layout {
+            names: 1.0,
+            values: 1.0,
+            row: 1.0,
+            right: false,
+            unit: None,
+            snap: 1.0,
+        };
+        for pair in words[2..].chunks(2) {
+            assert!(
+                again.set(pair[0], pair[1]) || pair == ["-signalnamewidth", "1"],
+                "{pair:?}"
+            );
+        }
+        let fields = |l: &Layout| (l.names, l.values, l.row, l.right, l.unit, l.snap);
+        assert_eq!(fields(&again), fields(&layout));
         // The ruler in nanoseconds, whatever the size of the time.
         assert_eq!(time_in(2_500_000_000, layout.unit), "2500 ns");
         assert_eq!(time_in(2000, layout.unit), "0.002 ns");
@@ -3898,8 +4025,14 @@ mod tests {
             ("light", true, 0.51)
         );
         assert_eq!(preferences(""), ("", false, 1.0));
-        let out = detached("dark\nscale 1.00\nout Waves\nout Source\n");
-        assert_eq!(out, [Tab::Source, Tab::Waves]);
+        let out = detached("dark\nscale 1.00\nout Waves\nout Source 10 20 900 500\nout Nope\n");
+        assert_eq!(
+            out,
+            [
+                (Tab::Waves, None),
+                (Tab::Source, Some([10.0, 20.0, 900.0, 500.0]))
+            ]
+        );
         let driver = "#    Driver /tb/dut/count /src/a b.vhd(14)";
         assert_eq!(source_line(driver), Some(("/src/a b.vhd", 14)));
         assert_eq!(source_line("   Process /tb/always@3"), None);

@@ -141,7 +141,8 @@ written for ModelSim still runs.
   processes and assignments too (**Data flow**). A double click on a block
   goes into it. **-** and **+**, or Ctrl and the wheel, change the scale
   of the drawing, and **Fit** shows it whole. The theme, the short names,
-  that scale and the detached panes are kept for the next time. The arrow at
+  that scale and the detached panes, with the places of their windows, are
+  kept for the next time. The arrow at
   the left goes up to the scope that holds the one shown, and a view the
   scope does not have (no instance, or no process) is greyed. The value of a signal at the cursor is beside its name on its wire, and in
   the text under the pointer on its name or its port; a click there adds
@@ -169,7 +170,8 @@ written for ModelSim still runs.
   Altera MIF; without `-format` the content tells which (binary words need
   `-format bin`). `mem save -outfile <file> [-format ...] <memory>` writes
   one. **Load** and **Save** of the Memory tab do the same with the file
-  named beside them. In Intel HEX, a word wider than 8 bits is its bytes,
+  named beside them; without a name, or with **...**, they open the file
+  chooser of the system. In Intel HEX, a word wider than 8 bits is its bytes,
   the most significant first, at a word address, as Quartus writes them.
   What is loaded stays until the design writes the element again.
   The window has a dark and a light theme, chosen in the toolbar (or as
@@ -213,7 +215,9 @@ written for ModelSim still runs.
   A `wave.do` saved by ModelSim loads with `do`: its `WaveRestoreZoom` and
   `WaveRestoreCursors` set the view and the cursor. `wave zoom full | in |
   out | range <from> <to>`, `wave cursor time -time <t>`, `delete wave
-  <signal>` and `write format wave <file>` work from scripts and the shell.
+  <signal>` and `write format wave <file>` work from scripts and the shell;
+  the file written also keeps the `configure wave` layout, the cursor and
+  the times shown.
 - **Run**, **Run all**, **Continue**, **Step**, **Restart**, and **Break**, which stops a
   run that is going on.
   These, the zoom, edge, difference and Detach buttons are icons; the

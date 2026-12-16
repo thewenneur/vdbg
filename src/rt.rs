@@ -360,8 +360,13 @@ pub enum Note {
     Memories(Vec<String>),
     /// Elements of a memory, each with its index, after `mem display`.
     Memory(String, Vec<[String; 2]>),
-    /// A scope of the design as diagrams: its instances as blocks, and its data flow.
-    Blocks(String, [Option<std::sync::Arc<vfl_doc::block::Diagram>>; 2]),
+    /// A scope of the design as diagrams: its instances as blocks, and its data flow; then
+    /// the file of the scope with the line of each process and assignment, by its title.
+    Blocks(
+        String,
+        [Option<std::sync::Arc<vfl_doc::block::Diagram>>; 2],
+        Option<(String, Vec<(String, u32)>)>,
+    ),
     /// The design units of the libraries: library, kind, name.
     Units(Vec<[String; 3]>),
     /// The session is over without its window: no command runs any more.

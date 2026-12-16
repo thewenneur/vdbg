@@ -887,6 +887,12 @@ impl<'a> Cx<'a> {
     /// byte offset, length, kind, left bound and direction. Records and small arrays are
     /// split into their elements.
     #[allow(clippy::type_complexity)]
+    /// A vector of fixed_pkg's `sfixed`, which the window shows as a signed number.
+    fn is_sfixed(&self, ty: &Ty) -> bool {
+        let base = ty.arr().and_then(|a| self.an.decl(a.base));
+        base.is_some_and(|d| d.name.eq_ignore_ascii_case("unresolved_sfixed"))
+    }
+
     fn leaves(
         &mut self,
         name: String,
@@ -899,6 +905,8 @@ impl<'a> Cx<'a> {
             (Cls::Int, _) => Kind::Int,
             (Cls::Real, _) => Kind::Real,
             (_, Ty::Enum(d, ..)) => Kind::Enum(self.enum_table(*d)?),
+            // Another vector of std_ulogic (`sfixed`, `ufixed`): one row, not its bits.
+            (_, Ty::Arr(a)) if self.cls(&a.elem) == Cls::Logic => Kind::Logic,
             (_, Ty::Rec(r)) => {
                 for (field, foff, fty) in &r.fields {
                     self.leaves(format!("{name}.{field}"), off + foff, fty, out)?;
@@ -928,7 +936,7 @@ impl<'a> Cx<'a> {
             kind,
             ty.arr().map_or(0, |a| a.left),
             ty.arr().is_none_or(|a| a.down),
-            matches!(self.cls(ty), Cls::Sgn | Cls::BSgn),
+            matches!(self.cls(ty), Cls::Sgn | Cls::BSgn) || self.is_sfixed(ty),
         ));
         Ok(())
     }

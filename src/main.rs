@@ -1876,7 +1876,23 @@ impl tcl::Host for Session {
                     unit.and_then(|(e, a)| of(design, e, a))
                         .map(std::sync::Arc::new)
                 });
-                rt::note(rt::Note::Blocks(scope.to_string(), diagrams));
+                // Titled as vfl-doc titles them in the data flow.
+                let lines = unit.map(|(e, a)| {
+                    let (entity, arch) =
+                        (&design.entities[e], &design.entities[e].architectures[a]);
+                    let (word, assign) = if entity.verilog {
+                        ("always", "=")
+                    } else {
+                        ("process", "<=")
+                    };
+                    let title = |label: &Option<String>, or: String| label.clone().unwrap_or(or);
+                    let processes = (arch.processes.iter())
+                        .map(|p| (title(&p.label, format!("{word} @{}", p.line)), p.line));
+                    let assignments = (arch.assignments.iter())
+                        .map(|s| (title(&s.label, format!("{} {assign}", s.target)), s.line));
+                    (arch.file.clone(), processes.chain(assignments).collect())
+                });
+                rt::note(rt::Note::Blocks(scope.to_string(), diagrams, lines));
             }
             // `mem list`: the memories of the design.
             ("mem", ["list", ..]) => {

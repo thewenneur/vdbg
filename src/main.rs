@@ -564,6 +564,7 @@ fn analyze(
         codes::NO_MATCHING_OVERLOAD,
         codes::INCOMPLETE_CASE,
         codes::DUPLICATE_CHOICE,
+        codes::OPEN_INPUT,
     ];
     // What the language does not allow, which vfl checks apart from its analysis.
     let illegal = [

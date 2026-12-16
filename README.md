@@ -85,7 +85,8 @@ written for ModelSim still runs.
   file.do`...), with the up and down arrows for the commands typed before.
   **Script** tab: an editor to write or open a script and run it. The page
   icon of the toolbar opens the file chooser of the system and runs the Tcl
-  or `.do` file chosen there (`do <file>`).
+  or `.do` file chosen there (`do <file>`); a right click on it lists the
+  last scripts run, as does **Recent** in the Script tab.
 - **Design**: the hierarchy as a tree; a click on a scope lists its signals
   in Objects, a right click adds them all to the waves.
 - **Objects**: the signals of that scope with their value at the cursor, or,
@@ -103,7 +104,9 @@ written for ModelSim still runs.
   the design tree. Right click on a name removes the signal or sets its radix
   (hex, binary, octal, decimal, unsigned, symbolic), as `add wave -radix
   <radix> <signal>` or `add wave -hex <signal>` does; the other options of
-  `add wave` in a `wave.do` written by ModelSim are skipped.
+  `add wave` in a `wave.do` written by ModelSim are skipped. Fixed-point
+  vectors (`sfixed`, `ufixed`) show as decimal numbers, or in binary with
+  their point (`1111.1010`).
   Enumerations show their literals, each in a colour of its own, so that the
   states of a state machine read at a glance, also zoomed out.
   The signals of the wave view stay through `restart` and a design loaded
@@ -139,7 +142,7 @@ written for ModelSim still runs.
   The **Architecture** tab draws the scope selected in the design tree: its
   instances as blocks wired by their signals (**Blocks**), or with its
   processes and assignments too (**Data flow**). A double click on a block
-  goes into it. **-** and **+**, or Ctrl and the wheel, change the scale
+  goes into it, or, on a process or an assignment, shows its source line. **-** and **+**, or Ctrl and the wheel, change the scale
   of the drawing, and **Fit** shows it whole. The theme, the short names,
   that scale and the detached panes, with the places of their windows, are
   kept for the next time. The arrow at

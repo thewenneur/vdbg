@@ -23,16 +23,37 @@ use vfl_doc::block::{Block, Diagram, STUB_LENGTH};
 /// In a radix (`binary`, `decimal`...) when one was chosen for the signal.
 fn shown(store: &Store, sig: usize, value: &[u8], radix: Option<&str>) -> String {
     let sig = &store.sigs[sig];
+    // A fixed-point vector (`sfixed(3 downto -4)`): its bits below index 0 are a fraction.
+    let right = sig.left - sig.len as i64 + 1;
+    let fraction = match sig.kind == Kind::Logic && sig.down && right < 0 {
+        true => right.unsigned_abs() as usize,
+        false => 0,
+    };
     let radix = radix.unwrap_or(match sig.kind {
+        Kind::Logic if fraction > 0 && sig.signed => "decimal",
+        Kind::Logic if fraction > 0 => "unsigned",
         Kind::Logic if sig.len > 1 => "hex",
         _ => "symbolic",
     });
     // No more than a cell or a trace has room for: a memory is thousands of digits.
     let value = &value[..value.len().min(if radix == "hex" { 256 } else { 64 })];
     let text = rt::value_text(&sig.kind, value, radix, &store.enums);
-    match value.len() < sig.len {
-        true => text + "...",
-        false => text,
+    if value.len() < sig.len {
+        return text + "...";
+    }
+    match radix {
+        _ if fraction == 0 => text,
+        "binary" if fraction < text.len() => format!(
+            "{}.{}",
+            &text[..text.len() - fraction],
+            &text[text.len() - fraction..]
+        ),
+        // shortcut: through f64, exact up to 53 bits; enough for what a wave shows.
+        "decimal" | "unsigned" => match text.parse::<i128>() {
+            Ok(n) => format!("{}", n as f64 / (fraction as f64).exp2()),
+            Err(_) => text,
+        },
+        _ => text,
     }
 }
 
@@ -548,6 +569,8 @@ struct App {
     tab: Tab,
     script: String,
     script_file: String,
+    /// The scripts run from the window, the last first: kept as `script <file>` lines.
+    recent: Vec<String>,
     /// The waveforms of the design, which the kernel fills.
     store: Option<Arc<Store>>,
     /// What was read of the store for this frame and the ones before, as long as `epoch`
@@ -633,6 +656,8 @@ struct App {
     /// The Architecture tab: the diagrams of a scope, the scope they were asked for, and
     /// whether the data flow shows instead of the blocks.
     blocks: Option<(String, [Option<Arc<Diagram>>; 2])>,
+    /// Their file, and the line of each process and assignment by its title.
+    block_lines: Option<(String, Vec<(String, u32)>)>,
     blocks_asked: Option<String>,
     /// The diagram last drawn (its scope, data flow or not): a new one starts at its
     /// first instance or process rather than at a corner that may be empty.
@@ -967,7 +992,9 @@ impl App {
                 Note::Line(line) => self.lines.push(line),
                 Note::Wave(name) => self.wanted.push(name),
                 Note::Units(units) => self.units = Some(units),
-                Note::Blocks(scope, diagrams) => self.blocks = Some((scope, diagrams)),
+                Note::Blocks(scope, diagrams, lines) => {
+                    (self.blocks, self.block_lines) = (Some((scope, diagrams)), lines);
+                }
                 Note::Stopped(stack, locals) => (self.stack, self.locals) = (stack, locals),
                 Note::Memories(names) => {
                     self.chosen = names.first().cloned();
@@ -1406,18 +1433,17 @@ impl App {
             if icon(ui, Icon::Break, "Break: stops the run").clicked() {
                 rt::STOP.store(true, Ordering::Relaxed);
             }
-            if icon(
+            let script = icon(
                 ui,
                 Icon::Script,
-                "Run a script: choose a Tcl or .do file (do <file>)",
-            )
-            .clicked()
+                "Run a script: choose a Tcl or .do file (do <file>); right click: the last ones",
+            );
+            if script.clicked()
                 && let Some(file) = script_file()
             {
-                self.script_file = file;
-                self.send(&format!("do {{{}}}", self.script_file));
-                self.tab = Tab::Shell;
+                self.do_script(file);
             }
+            script.context_menu(|ui| self.recent_scripts(ui));
             ui.separator();
             if icon(ui, Icon::ZoomIn, "Zoom in (+)").clicked() {
                 self.zoom(0.5);
@@ -2442,9 +2468,16 @@ impl App {
                 .scopes
                 .iter()
                 .position(|s| s.path.eq_ignore_ascii_case(&inside));
-            // A process or an assignment of the data flow has no scope: nothing to enter.
+            // A process or an assignment of the data flow has no scope: its source line.
+            let line = |(file, lines): &(String, Vec<(String, u32)>)| {
+                let found = lines.iter().find(|(title, _)| *title == label)?;
+                Some((file.clone(), found.1 as usize))
+            };
             if let Some(found) = found {
                 self.select_scope(found);
+            } else if let Some((file, number)) = self.block_lines.as_ref().and_then(line) {
+                self.open(&file);
+                (self.jump, self.tab) = (Some(number), Tab::Source);
             }
         }
     }
@@ -2695,6 +2728,27 @@ impl App {
         }
     }
 
+    /// Runs a script file (`do <file>`) and keeps it first among the recent ones.
+    fn do_script(&mut self, file: String) {
+        self.send(&format!("do {{{file}}}"));
+        self.recent.retain(|f| *f != file);
+        self.recent.insert(0, file.clone());
+        self.recent.truncate(8);
+        (self.script_file, self.tab) = (file, Tab::Shell);
+    }
+
+    /// A menu of the scripts run last: a click runs one again.
+    fn recent_scripts(&mut self, ui: &mut egui::Ui) {
+        if self.recent.is_empty() {
+            ui.weak("No script run yet");
+        }
+        for file in self.recent.clone() {
+            if ui.button(&file).clicked() {
+                self.do_script(file);
+            }
+        }
+    }
+
     /// The pane goes back into the main window; its window opens where it was next time.
     fn attach(&mut self, tab: Tab) {
         self.detached.retain(|t| *t != tab);
@@ -2774,6 +2828,7 @@ impl App {
                 {
                     self.script_file = file;
                 }
+                ui.menu_button("Recent", |ui| self.recent_scripts(ui));
                 if ui.button("Open").clicked() {
                     match std::fs::read_to_string(&self.script_file) {
                         Ok(text) => self.script = text,
@@ -2793,8 +2848,7 @@ impl App {
                     .on_hover_text("do <file>")
                     .clicked()
                 {
-                    self.send(&format!("do {{{}}}", self.script_file));
-                    self.tab = Tab::Shell;
+                    self.do_script(self.script_file.clone());
                 }
             });
             egui::ScrollArea::vertical()
@@ -3417,8 +3471,6 @@ impl App {
         if analog {
             // How a vector counts: as its radix says (`decimal` signed, `unsigned`), else
             // as its type does. A real is the number that its text shows.
-            // shortcut: no binary point for fixed-point types, the curve has the same shape
-            // and the scale is not shown; needs an axis with values.
             let radix = self.radix.get(&v).or(self.all.as_ref());
             let radix = match (&sig.kind, radix.map(String::as_str)) {
                 (Kind::Real, _) => "symbolic",
@@ -3567,7 +3619,12 @@ impl eframe::App for App {
                 None => format!("out {tab:?}\n"),
             })
             .collect();
-        let kept = format!("{theme}\n{short}scale {:.2}\n{out}", self.enlarged);
+        let scripts: String = self
+            .recent
+            .iter()
+            .map(|f| format!("script {f}\n"))
+            .collect();
+        let kept = format!("{theme}\n{short}scale {:.2}\n{out}{scripts}", self.enlarged);
         // Not while the pointer changes the scale: one write when it is done.
         if kept != self.kept && !ui.input(|i| i.pointer.any_down() || i.modifiers.command) {
             if let Some(file) = theme_file() {
@@ -3721,6 +3778,10 @@ pub fn run(
             tab: Tab::Shell,
             script: String::new(),
             script_file: String::new(),
+            recent: (saved.as_deref().unwrap_or_default().lines())
+                .filter_map(|l| l.strip_prefix("script "))
+                .map(String::from)
+                .collect(),
             store: None,
             traces_read: HashMap::new(),
             values: HashMap::new(),
@@ -3790,6 +3851,7 @@ pub fn run(
             selection: HashSet::new(),
             analog: HashSet::new(),
             blocks: None,
+            block_lines: None,
             blocks_asked: None,
             blocks_shown: None,
             enlarged: scale,
@@ -3943,7 +4005,7 @@ mod tests {
             off: 0,
             len,
             kind,
-            left: 0,
+            left: len as i64 - 1,
             down: true,
             signed: false,
         };
@@ -3952,6 +4014,12 @@ mod tests {
             sig("/tb/dut/count", 8, Kind::Logic),
             sig("/tb/dut/state", 1, Kind::Enum(0)),
             sig("/tb/dut/r.count", 8, Kind::Int),
+            // `sfixed(3 downto -4)`.
+            crate::wave::Sig {
+                left: 3,
+                signed: true,
+                ..sig("/tb/dut/gain", 8, Kind::Logic)
+            },
         ];
         let enums = vec![vec!["idle".to_string(), "busy".to_string()]];
         let store = Store::create(&path, sigs, enums).unwrap();
@@ -3989,10 +4057,16 @@ mod tests {
         let ten = [2, 2, 2, 2, 3, 2, 3, 2];
         assert_eq!(shown(&store, 1, &ten, Some("decimal")), "10");
         assert_eq!(shown(&store, 1, &ten, Some("binary")), "00001010");
+        // 1111.1010 is -0.375 as an sfixed; read as unsigned it is 15.625.
+        let fixed = [3, 3, 3, 3, 3, 2, 3, 2];
+        assert_eq!(shown(&store, 4, &fixed, None), "-0.375");
+        assert_eq!(shown(&store, 4, &fixed, Some("unsigned")), "15.625");
+        assert_eq!(shown(&store, 4, &fixed, Some("binary")), "1111.1010");
+        assert_eq!(shown(&store, 4, &fixed, Some("hex")), "FA");
         assert_eq!(find(&store, "dut/count"), [1]);
         assert_eq!(find(&store, "sim:/TB/clk"), [0]);
         assert_eq!(find(&store, "*"), [0]);
-        assert_eq!(find(&store, "/tb/dut/*"), [1, 2, 3]);
+        assert_eq!(find(&store, "/tb/dut/*"), [1, 2, 3, 4]);
         assert_eq!(find(&store, "dut/r.count"), [3], "an element of a record");
         assert_eq!(find(&store, "dut/r"), [3], "a record is its elements");
         assert!(find(&store, "dut/sta").is_empty());
@@ -4007,7 +4081,7 @@ mod tests {
             tree,
             [
                 ("/tb", 0, true, &[0][..]),
-                ("/tb/dut", 1, false, &[1, 2, 3][..])
+                ("/tb/dut", 1, false, &[1, 2, 3, 4][..])
             ]
         );
         let setup = ["/tb/clk".to_string(), "/tb/dut/count".to_string()];

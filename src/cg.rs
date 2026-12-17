@@ -2188,6 +2188,22 @@ impl<'a> Fx<'_, 'a, '_> {
         self.jump_to_new(next);
     }
 
+    /// `pos`, checked to be in `0..len`; the call that stops the run is out of the way.
+    fn index(&mut self, pos: V, len: V) -> V {
+        let (p, l) = (self.val(pos), self.val(len));
+        let out = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, p, l);
+        let (stop, next) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(out, stop, &[], next, &[]);
+        self.b.switch_to_block(stop);
+        self.b.set_cold_block(stop);
+        self.call(
+            rt::rt_index as *const () as usize,
+            &[V::S(p), V::S(l), V::K(self.loc)],
+        );
+        self.jump_to_new(next);
+        V::S(p)
+    }
+
     fn branch(&mut self, cond: V, then: Block, other: Block) {
         let c = self.val(cond);
         self.b.ins().brif(c, then, &[], other, &[]);
@@ -3369,10 +3385,7 @@ impl<'a> Fx<'_, 'a, '_> {
                         } else {
                             self.ibin(Op::Sub, l, V::K(left))
                         };
-                        let pos = self.call(
-                            rt::rt_index as *const () as usize,
-                            &[pos, V::K(len - slen + 1), V::K(self.loc)],
-                        );
+                        let pos = self.index(pos, V::K(len - slen + 1));
                         // shortcut: the slice's own bounds are renumbered from 0; carry bounds computed by the
                         // code in the type when 'left or 'range of such a slice is needed.
                         (
@@ -3436,10 +3449,7 @@ impl<'a> Fx<'_, 'a, '_> {
                                 return self.err(n, "index out of the array's range");
                             }
                             (V::K(k), V::K(len)) if k >= 0 && k < len => pos,
-                            _ => self.call(
-                                rt::rt_index as *const () as usize,
-                                &[pos, len, V::K(self.loc)],
-                            ),
+                            _ => self.index(pos, len),
                         };
                         let each = match elem.dynamic() {
                             true => self.size_v(&elem),

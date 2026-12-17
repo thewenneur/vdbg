@@ -1213,6 +1213,8 @@ impl Session {
                 }
             }
             rt::STOP.store(false, std::sync::atomic::Ordering::Relaxed);
+            // Also a script the window did not send (`-do`): it shows the run going on.
+            rt::note(rt::Note::Busy);
             if let Some(code) = self.script(&mut tcl, &std::mem::take(&mut pending)) {
                 return code;
             }
@@ -1760,7 +1762,25 @@ impl tcl::Host for Session {
                 window(format!("radix {}", self.radix));
             }
             // `change <signal> <value>`: the value until the design drives the signal again.
+            // A variable of the stopped process takes the value at once.
+            ("change", [name, value])
+                if let Some(design) = &mut self.design
+                    && design.k.probe(name).is_none()
+                    && let Some(done) = design.k.set_var(name, value) =>
+            {
+                if let Err(e) = done {
+                    return fail(format!("change: {e}"));
+                }
+                rt::note(rt::Note::Stopped(design.k.stack(), design.k.locals_now()));
+            }
             ("change", [signal, value]) => {
+                if self
+                    .design
+                    .as_ref()
+                    .is_some_and(|d| d.k.probe(signal).is_none())
+                {
+                    return fail(format!("change: no signal or variable `{signal}`"));
+                }
                 let deposit = ["-deposit", signal, value].map(String::from);
                 return self.command(tcl, "force", &deposit);
             }

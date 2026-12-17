@@ -158,7 +158,7 @@ written for ModelSim still runs.
   The **Locals** tab shows, while the run is stopped at a breakpoint or
   after a step, the calls that lead to the statement (a click shows the
   line) and the variables of that process and of its subprograms, with
-  their values. The **Memory** tab shows 256 elements of a memory (an array
+  their values; a double click on a value changes it (`change`). The **Memory** tab shows 256 elements of a memory (an array
   too large for one signal per element) from an index, in a radix; it is
   read again each time the run stops. A double click on an element changes
   it: the word typed, in the radix shown, is written at Enter (`mem load
@@ -268,8 +268,8 @@ whole command line:
   <n>]`, `restart` (the design again from time 0, with its breakpoints and
   `when`s), `onbreak {commands}` (run at each breakpoint), `onfinish exit`,
   `radix [<radix>]` (the radix of `examine` and of the window when none is
-  given), `describe <signal>`, `find signals <pattern>`, `change <signal>
-  <value>`, `batch_mode`. `log`, `view` and the like, which have nothing to
+  given), `describe <signal>`, `find signals <pattern>`, `change <signal or
+  variable> <value>` (a variable of the stopped process takes it at once), `batch_mode`. `log`, `view` and the like, which have nothing to
   do here, are accepted and do nothing; `checkpoint`, `restore`, `coverage`
   and `property` give a warning.
 - Debugging: `examine [-binary | -hex | -octal | -decimal | -unsigned | -radix

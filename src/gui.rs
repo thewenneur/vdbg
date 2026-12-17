@@ -538,7 +538,9 @@ struct App {
     units: Option<Vec<[String; 3]>>,
     /// Where the run is stopped: the calls, and the variables with their values.
     stack: Vec<String>,
-    locals: Vec<[String; 2]>,
+    locals: Vec<[String; 4]>,
+    /// The variable being changed in the Locals tab: its name and the text typed.
+    var_edit: Option<(String, String)>,
     /// The memories of the design, the one shown, from which index and in which radix.
     memories: Vec<String>,
     chosen: Option<String>,
@@ -1054,6 +1056,7 @@ impl App {
                     }
                     self.forget();
                 }
+                Note::Busy => self.busy = true,
                 Note::Idle(now) => {
                     (self.busy, self.now) = (false, now);
                     // The memory may have changed, unless this ends the reading of it.
@@ -1148,12 +1151,12 @@ impl App {
                 }
             }
         }
-        // A run that is going on shows, ten times a second.
-        if self.busy && self.looked.elapsed().as_millis() >= 100 {
+        // A run that is going on shows, four times a second.
+        if self.busy && self.looked.elapsed().as_millis() >= 250 {
             self.forget();
         }
         if self.busy {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         // What the threads that read whole signals have found.
         while let Ok((sig, made, found)) = self.compared.1.try_recv() {
@@ -1286,6 +1289,7 @@ impl App {
         self.values.clear();
         self.looked = std::time::Instant::now();
         if let (true, Some(store)) = (self.busy, &self.store) {
+            store.flush();
             self.now = store.now();
         }
     }
@@ -1541,8 +1545,9 @@ impl App {
                     self.marker = None;
                 }
             }
+            // Not a spinner: it would draw the whole window at each frame of a long run.
             if self.busy {
-                ui.spinner();
+                ui.weak("running...");
             }
         });
     }
@@ -2488,7 +2493,7 @@ impl App {
             ui.weak("Shown while the run is stopped at a breakpoint or after a step.");
             return;
         }
-        let mut go = None;
+        let (mut go, mut change) = (None, None);
         // Side by side: both are short, and are read together.
         ui.columns(2, |sides| {
             let calls = egui::ScrollArea::vertical().id_salt("calls");
@@ -2508,14 +2513,51 @@ impl App {
                     ui.weak("This process has no variable.");
                 }
                 egui::Grid::new("locals").striped(true).show(ui, |ui| {
-                    for [name, value] in &self.locals {
+                    for [name, value, radix, own] in &self.locals {
                         ui.label(name);
-                        ui.monospace(value);
+                        let typed = self.var_edit.as_mut().filter(|(at, _)| at == name);
+                        let Some((_, text)) = typed else {
+                            let shown = egui::RichText::new(value).monospace();
+                            let shown = egui::Label::new(shown).sense(egui::Sense::click());
+                            if ui
+                                .add(shown)
+                                .on_hover_text("A double click changes it")
+                                .double_clicked()
+                            {
+                                self.var_edit = Some((name.clone(), String::new()));
+                            }
+                            ui.end_row();
+                            continue;
+                        };
+                        let field = egui::TextEdit::singleline(text).hint_text(radix.as_str());
+                        let field = ui.add(field.desired_width(120.0));
+                        if field.lost_focus() {
+                            // Enter writes it; a click elsewhere or Escape gives up.
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                let text = text.trim();
+                                let hex =
+                                    radix == "hex" && text.chars().all(|c| c.is_ascii_hexdigit());
+                                let text = if hex {
+                                    format!("16#{text}#")
+                                } else {
+                                    text.to_string()
+                                };
+                                // shortcut: by its own name, which finds the innermost one first
+                                // when a subprogram local hides a variable of the process.
+                                change = Some(format!("change {{{own}}} {{{text}}}"));
+                            }
+                            self.var_edit = None;
+                        } else {
+                            field.request_focus();
+                        }
                         ui.end_row();
                     }
                 });
             });
         });
+        if let Some(command) = change {
+            self.send(&command);
+        }
         if let Some((file, line)) = go.as_deref().and_then(|at| at.rsplit_once('(')) {
             self.open(file);
             self.jump = line.trim_end_matches(')').parse().ok();
@@ -3820,6 +3862,7 @@ pub fn run(
                 .filter_map(|(tab, at)| Some((*tab, (*at)?)))
                 .collect(),
             mem_edit: None,
+            var_edit: None,
             reference: None,
             differ: HashMap::new(),
             comparing: HashSet::new(),

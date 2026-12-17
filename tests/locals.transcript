@@ -25,4 +25,10 @@
 # Loading locals_v
 # 12
 # {13 12 11 10} 12 {BEEF XXXX 1234} 1234 BEEF
+# Loading loc
+# Break in Process /loc/main at <tests>/locals.vhd line 35
+# 100 00111100
+# ** Note: 100
+#    Time: 2 ns  Iteration: 0  Process: /loc/main File: <tests>/locals.vhd(39)
+# 3C
 # ** Error: examine: no signal or variable `nothing`

@@ -36,6 +36,14 @@ pub enum Command {
     /// installation folder).
     #[command(after_help = PLUSARGS)]
     Run(Run),
+    /// Run the testbenches of the vfl project around the current directory, at once
+    ///
+    /// A testbench is an entity or a module without ports; when configurations of it
+    /// exist, each configuration is run in its place. Each runs to its end in a process of
+    /// its own, as `vdbg run` does. One fails when it reports an error or a failure
+    /// (`** Error`, `** Failure`, `** Fatal`) or cannot be loaded; then vdbg exits with 1.
+    /// The output of a testbench is shown only when it fails.
+    Test(Test),
     /// Create a library
     Vlib(Vlib),
     /// Give a library the directory that holds it
@@ -153,6 +161,24 @@ pub struct Vlog {
     /// The Verilog and SystemVerilog files
     #[arg(required = true, value_name = "FILE")]
     pub files: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct Test {
+    /// How many testbenches run at the same time [default: the number of processors]
+    #[arg(short = 'j', long, value_name = "N")]
+    pub jobs: Option<usize>,
+    /// Also write the results to this file as JUnit XML, the report CI services read
+    #[arg(long, value_name = "FILE")]
+    pub junit: Option<PathBuf>,
+    /// Give a value to a generic in every testbench, as `run -g` does
+    #[arg(short = 'g', value_name = "NAME=VALUE")]
+    pub generics: Vec<String>,
+    /// The same, and it also replaces the value that a generic map gives, as `run -G`
+    #[arg(short = 'G', value_name = "NAME=VALUE")]
+    pub forced: Vec<String>,
+    /// Run only the testbenches whose name (`lib.name`) contains one of these words
+    pub filters: Vec<String>,
 }
 
 #[derive(Args, Clone)]

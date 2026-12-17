@@ -38,8 +38,8 @@ fn main() -> ExitCode {
         _ if !args.is_empty() => args.remove(0),
         _ => String::new(),
     };
-    const COMMANDS: [&str; 9] = [
-        "vlib", "vmap", "vcom", "vlog", "vsim", "run", "vdel", "vdir", "clean",
+    const COMMANDS: [&str; 10] = [
+        "vlib", "vmap", "vcom", "vlog", "vsim", "run", "test", "vdel", "vdir", "clean",
     ];
     if !COMMANDS.contains(&command.as_str()) {
         // Help, the version, or a mistake: clap answers.
@@ -70,6 +70,7 @@ fn main() -> ExitCode {
         "vlog" => vlog(&args),
         "vsim" => vsim(&args),
         "run" => run_project(&args),
+        "test" => test_project(&args),
         "vdel" => vdel(&args),
         "vdir" => vdir(&args).map(|list| {
             println!("{list}");
@@ -2170,6 +2171,139 @@ fn run_project(args: &[String]) -> Result<u8, String> {
     session.load(&files, &verilog, &top, &generics, &plusargs)?;
     out!("# Loading {}", top.rsplit('.').next().unwrap_or(&top));
     Ok(session.interact(&script, console))
+}
+
+/// `vdbg test`: every testbench of the project, each run by a `vdbg run` of its own,
+/// several at a time.
+fn test_project(args: &[String]) -> Result<u8, String> {
+    let Some(asked) = cli::parse::<cli::Test>("test", args)? else {
+        return Ok(0);
+    };
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let project = vfl_project::Project::load(vfl_project::find_root(&cwd))
+        .map_err(|e| format!("test: {e}"))?;
+    let design = vfl_doc::load(&project, &vfl_config::DocConfig::default())
+        .map_err(|e| format!("test: {e}"))?;
+    let mut tops: Vec<String> = Vec::new();
+    for entity in design.entities.iter().filter(|e| e.is_testbench()) {
+        let key = entity.name.to_ascii_lowercase();
+        let configurations = (design.configurations.iter())
+            .filter(|(_, _, of)| *of == key)
+            .map(|(lib, name, _)| format!("{lib}.{name}"));
+        let before = tops.len();
+        tops.extend(configurations);
+        if tops.len() == before {
+            tops.push(format!("{}.{}", entity.library, entity.name));
+        }
+    }
+    let wanted = |t: &String| {
+        let t = t.to_ascii_lowercase();
+        asked.filters.is_empty()
+            || (asked.filters.iter()).any(|f| t.contains(&f.to_ascii_lowercase()))
+    };
+    tops.retain(wanted);
+    tops.sort();
+    tops.dedup();
+    if tops.is_empty() {
+        return Err("test: no testbench (an entity or a module without ports) matches".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("test: {e}"))?;
+    let options: Vec<String> = (asked.generics.iter().map(|g| format!("-g{g}")))
+        .chain(asked.forced.iter().map(|g| format!("-G{g}")))
+        .collect();
+    let jobs = (asked.jobs)
+        .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
+        .unwrap_or(1)
+        .max(1);
+    out!("# vdbg test: {} testbenches, {jobs} at a time", tops.len());
+    let start = std::time::Instant::now();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(tops.len()) {
+            scope.spawn(|| {
+                while let Some(top) =
+                    tops.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    let begun = std::time::Instant::now();
+                    let run = std::process::Command::new(&exe)
+                        .arg("run")
+                        .args(&options)
+                        .arg(top)
+                        .stdin(std::process::Stdio::null())
+                        .output();
+                    let (passed, text) = match run {
+                        Ok(o) => {
+                            let text = String::from_utf8_lossy(&o.stdout).into_owned()
+                                + &String::from_utf8_lossy(&o.stderr);
+                            (o.status.success() && !failed(&text), text)
+                        }
+                        Err(e) => (false, format!("cannot start vdbg: {e}")),
+                    };
+                    let seconds = begun.elapsed().as_secs_f64();
+                    let verdict = if passed { "PASS" } else { "FAIL" };
+                    out!("# {verdict} {top} ({seconds:.1} s)");
+                    if !passed {
+                        text.lines().for_each(|l| out!("#   {l}"));
+                    }
+                    let result = (top.clone(), passed, seconds, text);
+                    results.lock().unwrap().push(result);
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    let failures = results.iter().filter(|r| !r.1).count();
+    let seconds = start.elapsed().as_secs_f64();
+    let passed = results.len() - failures;
+    out!("# {passed} passed, {failures} failed ({seconds:.1} s)");
+    if let Some(path) = &asked.junit {
+        std::fs::write(path, junit(&results, seconds))
+            .map_err(|e| format!("test: cannot write `{}`: {e}", path.display()))?;
+    }
+    Ok(u8::from(failures > 0))
+}
+
+/// Whether the output of a run reports an error, a failure or a fatal error.
+fn failed(text: &str) -> bool {
+    text.lines().any(|l| {
+        let l = l.trim_start_matches('#').trim_start();
+        ["** Error", "** Failure", "** Fatal"]
+            .iter()
+            .any(|w| l.starts_with(w))
+    })
+}
+
+/// The results as a JUnit XML report: (top, passed, seconds, output) each.
+fn junit(results: &[(String, bool, f64, String)], seconds: f64) -> String {
+    let escape = |t: &str| {
+        t.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let failures = results.iter().filter(|r| !r.1).count();
+    let mut xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"vdbg\" tests=\"{}\" \
+         failures=\"{failures}\" time=\"{seconds:.3}\">\n",
+        results.len()
+    );
+    for (top, passed, time, text) in results {
+        xml += &format!("  <testcase name=\"{}\" time=\"{time:.3}\"", escape(top));
+        if *passed {
+            xml += "/>\n";
+            continue;
+        }
+        let first = text.lines().find(|l| failed(l)).unwrap_or("failed");
+        let first = first.trim_start_matches('#').trim();
+        xml += &format!(
+            ">\n    <failure message=\"{}\">{}</failure>\n  </testcase>\n",
+            escape(first),
+            escape(text)
+        );
+    }
+    xml + "</testsuite>\n"
 }
 
 /// The simulation models of vendor libraries the design uses and the project lacks: a

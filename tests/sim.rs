@@ -848,3 +848,48 @@ fn mixed_language() {
 fn parity() {
     transcript("parity", 0);
 }
+
+/// `vdbg test` runs each testbench of the project, says which fail and writes a JUnit report.
+#[test]
+fn project_testbenches() {
+    let dir = std::env::temp_dir().join(format!("vdbg-test-tests-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bench = |name: &str, body: &str| {
+        let text = format!(
+            "entity {name} is end;\narchitecture a of {name} is begin\n  \
+             process begin wait for 1 ns; {body}; wait; end process;\nend;\n"
+        );
+        std::fs::write(dir.join(format!("{name}.vhd")), text).unwrap();
+    };
+    std::fs::write(dir.join("vfl.toml"), "").unwrap();
+    bench("good_tb", "report \"fine\"");
+    bench("bad_tb", "assert false report \"boom\" severity error");
+    let vdbg = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vdbg"))
+            .arg("test")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap()
+    };
+    let out = vdbg(&["-junit", "report.xml"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("# PASS work.good_tb") && text.contains("# FAIL work.bad_tb"),
+        "{text}"
+    );
+    assert!(
+        text.contains("** Error: boom") && !text.contains("fine"),
+        "{text}"
+    );
+    let xml = std::fs::read_to_string(dir.join("report.xml")).unwrap();
+    assert!(xml.contains("tests=\"2\" failures=\"1\""), "{xml}");
+    assert!(
+        xml.contains("<failure message=\"** Error: boom\">"),
+        "{xml}"
+    );
+    let out = vdbg(&["good"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -28,4 +28,13 @@ mem display -startaddress 4 -endaddress 6 -format hex ram
 vsim -c locals_v
 run -all
 examine -hex /locals_v/mem {mem[2]} /locals_v/up up(3) {up[1]}
+# `change` gives a variable of the stopped process a value, kept by the code that follows.
+vsim -c -debug loc
+bp locals.vhd 35
+run 5 ns
+change count 100
+change word 16#3C#
+examine count word
+run 5 ns
+examine -hex /loc/ram(5)
 examine nothing

@@ -353,9 +353,11 @@ pub enum Note {
     Breaks(Vec<String>),
     /// The last command is done: the time of the simulation.
     Idle(u64),
+    /// A command runs, until the next `Idle`.
+    Busy,
     /// The run stopped at a statement: the calls that lead there, innermost first, and
     /// the variables of that process, each with its value.
-    Stopped(Vec<String>, Vec<[String; 2]>),
+    Stopped(Vec<String>, Vec<[String; 4]>),
     /// The memories of the design that was loaded.
     Memories(Vec<String>),
     /// Elements of a memory, each with its index, after `mem display`.
@@ -1310,9 +1312,9 @@ impl Kernel {
         out
     }
 
-    /// The variables of the process of the last stop, each with its value: a vector in
-    /// hexadecimal, as the window shows signals.
-    pub fn locals_now(&self) -> Vec<[String; 2]> {
+    /// The variables of the process of the last stop: the name shown, the value, its radix
+    /// (a vector in hexadecimal, as the window shows signals) and the name `change` takes.
+    pub fn locals_now(&self) -> Vec<[String; 4]> {
         let shown = |v: &Var| {
             let radix = match v.kind {
                 Kind::Logic if v.len > 1 => "hex",
@@ -1322,7 +1324,12 @@ impl Kernel {
                 "" => v.name.clone(),
                 scope => format!("{scope}.{}", v.name),
             };
-            [name, self.examine_var(v, radix)]
+            [
+                name,
+                self.examine_var(v, radix),
+                radix.to_string(),
+                v.name.clone(),
+            ]
         };
         self.locals(self.stopped.0).map(shown).collect()
     }
@@ -1365,6 +1372,30 @@ impl Kernel {
         (self.vars.iter().find(full))
             .or_else(|| inner.and_then(|(scope, _)| local(scope)))
             .or_else(|| local(""))
+    }
+
+    /// Gives a variable of the stopped process a value, as `change` does; `None` when there
+    /// is no such variable.
+    pub fn set_var(&mut self, name: &str, text: &str) -> Option<Result<(), String>> {
+        let var = self.var(name)?.clone();
+        let probe = Probe {
+            name: var.name.clone(),
+            net: 0,
+            off: 0,
+            len: var.len,
+            kind: var.kind.clone(),
+            left: var.left,
+            down: var.down,
+            signed: false,
+        };
+        let bytes = match self.parse(&probe, text) {
+            Ok(bytes) if bytes.len() == var.len => bytes,
+            Ok(_) => return Some(Err(format!("`{text}` does not fit `{name}`"))),
+            Err(e) => return Some(Err(e)),
+        };
+        // SAFETY: a variable is `len` bytes of the arena, which lives as long as the kernel.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), var.addr as *mut u8, var.len) };
+        Some(Ok(()))
     }
 
     /// The value of a variable now, as `examine` gives it.

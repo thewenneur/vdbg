@@ -189,6 +189,8 @@ impl Written {
             self.change(sig, &sigs[sig].kind, time, &chunk[at..at + sigs[sig].len]);
             at += sigs[sig].len;
         }
+        // During a run, the time reached is at least that of what can be read.
+        self.now = self.now.max(time);
     }
 
     /// A change is the time since the last one of the signal, twice, plus one when the
@@ -528,6 +530,12 @@ impl Store {
             }
         })?;
         Ok(store)
+    }
+
+    /// Hands what was recorded to the indexer without waiting: during a run, so that the
+    /// window shows signals that change too seldom to fill a chunk.
+    pub fn flush(&self) {
+        self.pending.lock().unwrap().hand_over();
     }
 
     /// Waits until all that was recorded can be read. Not for each frame of a run that

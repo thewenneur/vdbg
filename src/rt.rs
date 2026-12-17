@@ -256,6 +256,8 @@ pub struct Kernel {
     pub locs: Vec<String>,
     /// Transactions for the next delta cycle: driver, offset, length. The bytes are in the driver's `next`.
     delta_q: Vec<(u32, u32, u32)>,
+    /// Nets that an update changed: a buffer kept between cycles.
+    dirty: Vec<usize>,
     timed: BinaryHeap<Reverse<(u64, u64, Ev)>>,
     forces: Vec<Force>,
     /// A watched net changed in this cycle.
@@ -1203,7 +1205,11 @@ impl Kernel {
                     Ev::Force(force, step) => forced.push((force, step)),
                 }
             }
-            self.update(updates, self.cycle);
+            self.update(&updates, self.cycle);
+            // The buffer is kept for the next cycle, with what the update queued meanwhile.
+            updates.clear();
+            updates.append(&mut self.delta_q);
+            self.delta_q = updates;
             for (force, step) in forced {
                 self.force_step(force, step, self.cycle);
             }
@@ -1760,9 +1766,9 @@ impl Kernel {
     /// Applies a batch of transactions, then wakes the processes that wait
     /// on what changed. Only the bytes the batch touches are looked at: a
     /// memory held in a signal costs what is written, not its size.
-    fn update(&mut self, updates: Vec<(u32, u32, u32)>, stamp: u64) {
-        let mut dirty = vec![];
-        for (d, off, len) in updates {
+    fn update(&mut self, updates: &[(u32, u32, u32)], stamp: u64) {
+        let mut dirty = std::mem::take(&mut self.dirty);
+        for &(d, off, len) in updates {
             let drv = &mut self.drivers[d as usize];
             // A `null` transaction disconnects the driver; a value connects it again.
             drv.quiet = off == NONE;
@@ -1784,9 +1790,11 @@ impl Kernel {
                 net.touched = (net.touched.0.min(r.start), net.touched.1.max(r.end));
             }
         }
-        for i in dirty {
+        for &i in &dirty {
             self.settle(i, stamp);
         }
+        dirty.clear();
+        self.dirty = dirty;
     }
 
     /// Calls the resolution functions of the design for the elements of net `i` within
@@ -1977,7 +1985,7 @@ impl Kernel {
         if self.vl_scale.0 != 0 {
             batch.sort_by_key(|&p| !self.procs[p as usize].first);
         }
-        for p in batch {
+        for &p in &batch {
             let proc = &mut self.procs[p as usize];
             proc.queued = false;
             proc.waiting = NONE;
@@ -1993,6 +2001,10 @@ impl Kernel {
                 break;
             }
         }
+        // The buffer is kept for the next round, with the processes woken meanwhile.
+        batch.clear();
+        batch.append(&mut self.runnable);
+        self.runnable = batch;
     }
 
     pub fn transcript(&self, text: &str) {
@@ -3905,7 +3917,7 @@ pub extern "C" fn rt_vl_set(drv: i64, off: i64, src: i64, len: i64) -> i64 {
     d.next[r].copy_from_slice(value);
     // What it wakes runs in the next round, and sees the event there.
     let next = k.cycle + 1;
-    k.update(vec![(drv as u32, off as u32, len as u32)], next);
+    k.update(&[(drv as u32, off as u32, len as u32)], next);
     0
 }
 
@@ -3994,7 +4006,7 @@ pub extern "C" fn rt_vl_readmem(mem: i64, first: i64, last: i64) -> i64 {
     }
     let len = ((hi - lo + 1) as usize * w) as u32;
     let next = k.cycle + 1;
-    k.update(vec![(drv as u32, off as u32, len)], next);
+    k.update(&[(drv as u32, off as u32, len)], next);
     0
 }
 

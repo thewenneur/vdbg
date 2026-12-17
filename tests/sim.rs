@@ -3,7 +3,7 @@
 //! (same messages at the same simulation times).
 //! Set `VDBG_BLESS=1` to rewrite them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn run(dir: &Path, args: &[&str]) -> String {
@@ -243,17 +243,32 @@ fn project_vendor_library() {
             .output()
             .unwrap()
     };
-    let out = vdbg(&dir.join("quartus"));
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains("q=42"),
-        "{out:?}"
-    );
+    // The `quartus` folder, the installation folder, `quartus/bin64`, and a quoted value.
+    std::fs::create_dir_all(dir.join("quartus/bin64")).unwrap();
+    for root in [
+        dir.join("quartus"),
+        dir.clone(),
+        dir.join("quartus/bin64"),
+        PathBuf::from(format!("\"{}\"", dir.join("quartus").display())),
+    ] {
+        let out = vdbg(&root);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("q=42"),
+            "{}: {out:?}",
+            root.display()
+        );
+    }
     let out = vdbg(&dir.join("nothing"));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("library `altera_mf` is used but no file"),
+        err.contains("library `altera_mf` is used but no file")
+            && err.contains("nothing: no `eda/sim_lib` folder"),
         "{err}"
     );
+    // A sim_lib without the files says which are missing.
+    std::fs::remove_file(sim_lib.join("altera_mf.vhd")).unwrap();
+    let err = String::from_utf8_lossy(&vdbg(&dir.join("quartus")).stderr).to_string();
+    assert!(err.contains("sim_lib: no altera_mf.vhd"), "{err}");
 }
 
 /// `run` parses a Verilog file as vfl does: the include directories and macros of a tool file

@@ -2179,15 +2179,22 @@ fn vendor_models(libraries: &[&str]) -> Result<Vec<(String, Standard, PathBuf)>,
     let mut files = Vec::new();
     for &lib in libraries {
         let mut found = sources(&library_dir(lib));
+        let mut tried = Vec::new();
         if found.is_empty() {
-            found = quartus_models(lib);
+            (found, tried) = quartus_models(lib);
         }
         if found.is_empty() {
+            let tried: String = tried.iter().map(|t| format!("\n  {t}")).collect();
             return Err(format!(
                 "run: library `{lib}` is used but no file of the project is in it. Compile its \
                  simulation models here (`vdbg vlib {lib}`, then `vdbg vcom -work {lib} <files>`: \
                  Quartus has them in `quartus/eda/sim_lib`, Vivado in `data/vhdl/src`), or set \
-                 QUARTUS_ROOTDIR to the `quartus` folder of an Intel installation."
+                 QUARTUS_ROOTDIR to the `quartus` folder of an Intel installation.{}",
+                if tried.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Looked in:{tried}")
+                }
             ));
         }
         files.extend(
@@ -2202,14 +2209,20 @@ fn vendor_models(libraries: &[&str]) -> Result<Vec<(String, Standard, PathBuf)>,
 /// Intel's VHDL models of a library, from `$QUARTUS_ROOTDIR/eda/sim_lib` or a default
 /// installation folder.
 // shortcut: altera_lnsim's models are SystemVerilog, so it is not taken; add it with the Verilog files of `run` if a design needs it.
-fn quartus_models(lib: &str) -> Vec<(Standard, PathBuf)> {
+/// Also says where it looked, and what was missing there, for the error when nothing is found.
+fn quartus_models(lib: &str) -> (Vec<(Standard, PathBuf)>, Vec<String>) {
     let names: &[&str] = match lib {
         "altera_mf" => &["altera_mf_components.vhd", "altera_mf.vhd"],
         "lpm" => &["220pack.vhd", "220model.vhd"],
         "altera" => &["altera_primitives_components.vhd", "altera_primitives.vhd"],
-        _ => return Vec::new(),
+        _ => return (Vec::new(), Vec::new()),
     };
-    let env = ["QUARTUS_ROOTDIR_OVERRIDE", "QUARTUS_ROOTDIR"].map(std::env::var);
+    let env = ["QUARTUS_ROOTDIR_OVERRIDE", "QUARTUS_ROOTDIR"].map(|v| {
+        std::env::var(v)
+            .ok()
+            .map(|r| quartus_root(&r))
+            .filter(|r| !r.as_os_str().is_empty())
+    });
     let defaults = [
         "~/intelFPGA*/*/quartus",
         "~/altera*/*/quartus",
@@ -2221,13 +2234,54 @@ fn quartus_models(lib: &str) -> Vec<(Standard, PathBuf)> {
     // The newest default installation first: version folders sort by name.
     let mut installed: Vec<String> = defaults.iter().flat_map(|p| tcl::files(p)).collect();
     installed.sort();
-    let roots = env.into_iter().flatten().chain(installed.into_iter().rev());
-    roots
-        .map(|root| PathBuf::from(root).join("eda").join("sim_lib"))
-        .map(|dir| names.iter().map(|n| dir.join(n)).collect::<Vec<_>>())
-        .find(|paths| paths.iter().all(|p| p.is_file()))
-        .map(|paths| paths.into_iter().map(|p| (Standard::Vhdl1993, p)).collect())
-        .unwrap_or_default()
+    let roots = env
+        .into_iter()
+        .flatten()
+        .chain(installed.into_iter().rev().map(PathBuf::from));
+    let mut tried = Vec::new();
+    for root in roots {
+        // `QUARTUS_ROOTDIR` may name the installation folder, `quartus` or `quartus/bin64`.
+        let candidates = [
+            root.join("eda"),
+            root.join("quartus/eda"),
+            root.join("../eda"),
+        ];
+        let Some(dir) = candidates
+            .iter()
+            .map(|e| e.join("sim_lib"))
+            .find(|d| d.is_dir())
+        else {
+            tried.push(format!("{}: no `eda/sim_lib` folder", root.display()));
+            continue;
+        };
+        let missing: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| !dir.join(n).is_file())
+            .collect();
+        if missing.is_empty() {
+            let found = names.iter().map(|n| (Standard::Vhdl1993, dir.join(n)));
+            return (found.collect(), tried);
+        }
+        tried.push(format!("{}: no {}", dir.display(), missing.join(", ")));
+    }
+    (Vec::new(), tried)
+}
+
+/// The folder an environment variable names: without quotes or blanks around it, and an
+/// MSYS or Cygwin path (`/c/intelFPGA/...`, `/cygdrive/c/...`) made a Windows one.
+fn quartus_root(value: &str) -> PathBuf {
+    let v = value.trim().trim_matches('"').trim();
+    if cfg!(windows) {
+        let rest = v.strip_prefix("/cygdrive/").or_else(|| v.strip_prefix('/'));
+        if let Some(rest) = rest
+            && let Some((drive, tail)) = rest.split_once('/').or(Some((rest, "")))
+            && drive.len() == 1
+        {
+            return PathBuf::from(format!("{drive}:/{tail}"));
+        }
+    }
+    PathBuf::from(v)
 }
 
 #[cfg(test)]

@@ -9,13 +9,25 @@ elaborates the design, compiles every process to native code with
 [Cranelift](https://cranelift.dev), and runs it on an event-driven kernel. It runs the NEORV32 processor's testbench about 4
 times faster than GHDL: see [benchmarks](docs/benchmarks.md).
 
-**Status: early.** The pipeline works end to end on a subset of VHDL. It does
-not run real projects yet; see "Not supported yet".
+**Status: first release (0.1).** vdbg runs real open-source designs with the same results as
+GHDL or Icarus Verilog: the NEORV32 and PicoRV32 processors, NERV, the OSVVM libraries and
+the open-logic library. It passes 1603 of the 1608 compliant tests of the Billowitch VHDL-93
+suite. What is still missing is listed under "Not supported yet"; what it refuses, it
+refuses with an error that names the construct, never silently.
 
 ## Install
 
-There are no prebuilt binaries yet: vdbg is built from source with Rust 1.88 or
-newer ([rustup](https://rustup.rs)) and git 2.29 or newer.
+Download the archive for your system from the
+[releases](https://github.com/thewenneur/vdbg/releases) page (Linux x86_64, Windows x86_64,
+macOS on Apple silicon or Intel), unpack it and put `vdbg` (`vdbg.exe`) on your `PATH`.
+`SHA256SUMS` lists the checksum of each archive.
+
+On macOS the binary is not signed: the first time, allow it in System Settings > Privacy &
+Security, or run `xattr -d com.apple.quarantine vdbg`.
+
+### From source
+
+vdbg builds with Rust 1.88 or newer ([rustup](https://rustup.rs)) and git 2.29 or newer.
 
     git clone https://github.com/thewenneur/vdbg
     cargo install --locked --path vdbg
@@ -27,8 +39,8 @@ line alone, without the window.
 `cargo install --git` does not work: the repository uses SHA-256 object names,
 which cargo cannot fetch yet, so clone it with git first.
 
-The same steps apply on Linux, macOS and Windows; only Linux is checked so far.
-On Windows, `cargo` needs the MSVC build tools that rustup offers to install.
+The same steps apply on Linux, macOS and Windows. On Windows, `cargo` needs the MSVC build
+tools that rustup offers to install.
 
 ## Usage
 
@@ -587,8 +599,9 @@ of simulated time the messages and their times are the same as GHDL's, the
 3329 signals that both simulators write to a VCD file over the first 52 us
 (trace logger off for that one, `-gTRACE_SIMLOG_EN=false`).
 
-Those 2 ms take vdbg 28 s where GHDL 4.1 (mcode) needs 127 s on the same
-machine. No comparison with ModelSim/Questa has been made yet.
+1 ms takes vdbg 19 s where GHDL 4.1 (mcode) needs 76 s on the same machine; see
+[benchmarks](docs/benchmarks.md) and `bench/run.sh` to measure it again. No comparison with
+ModelSim/Questa has been made yet.
 
 ## Not supported yet
 

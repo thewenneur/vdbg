@@ -360,6 +360,10 @@ struct Cx<'a> {
     /// code of those that wait for the others of their depth.
     compiling: Vec<usize>,
     deferred: Vec<(usize, FuncId, cranelift_codegen::Context)>,
+    /// Whether a process being compiled is only queued: the queue is compiled on several
+    /// threads at the end, since nothing calls a process before the run.
+    queue: bool,
+    queued: Vec<(FuncId, cranelift_codegen::Context)>,
     /// The result type that the context of the function call being resolved wants.
     wanted: Option<Ty>,
     /// The type of every target of the aggregate a call's result is spread over.
@@ -1129,6 +1133,10 @@ fn function_at<T>(
         cx.deferred.push((cx.scratches, id, ctx));
         return Ok((out, Some(id)));
     }
+    if cx.queue {
+        cx.queued.push((id, ctx));
+        return Ok((out, Some(id)));
+    }
     let path = cx.path.clone();
     cx.module
         .define_function(id, &mut ctx)
@@ -1140,7 +1148,9 @@ fn function_at<T>(
 fn compile(cx: &mut Cx, proc: u32, body: impl FnOnce(&mut Fx) -> R<()>) -> R<()> {
     // The kernel notes which process each driver belongs to.
     let outer = std::mem::replace(&mut cx.k.compiling, Some(proc).filter(|p| *p != NONE));
+    let queue = std::mem::replace(&mut cx.queue, true);
     let made = function(cx, proc, |fx| body(fx).map(|()| ((), true)));
+    cx.queue = queue;
     cx.k.compiling = outer;
     let (_, id) = made?;
     cx.funcs.extend(id.map(|id| (id, proc)));
@@ -1151,6 +1161,8 @@ fn compile(cx: &mut Cx, proc: u32, body: impl FnOnce(&mut Fx) -> R<()>) -> R<()>
 /// its code must run (its result is not known otherwise), runs it now.
 fn scratch<T>(cx: &mut Cx, body: impl FnOnce(&mut Fx) -> R<(T, bool)>) -> R<T> {
     cx.scratches = cx.scratches.wrapping_add(1);
+    // A scratch function runs at once: it is never queued.
+    let queue = std::mem::replace(&mut cx.queue, false);
     let done = function(cx, NONE, |fx| {
         let result = body(fx)?;
         let zero = fx.b.ins().iconst(I64, 0);
@@ -1158,6 +1170,7 @@ fn scratch<T>(cx: &mut Cx, body: impl FnOnce(&mut Fx) -> R<(T, bool)>) -> R<T> {
         Ok(result)
     });
     cx.scratches = cx.scratches.wrapping_sub(1);
+    cx.queue = queue;
     let (out, id) = done?;
     if let Some(id) = id {
         cx.module
@@ -11150,6 +11163,8 @@ pub fn build(
         inline: HashSet::new(),
         compiling: vec![],
         deferred: vec![],
+        queue: false,
+        queued: vec![],
         wanted: None,
         wanted_elem: None,
         texts_only: false,
@@ -11255,12 +11270,62 @@ pub fn build(
     finish(cx)
 }
 
+/// Compiles the queued processes on as many threads as there are cores, then gives them to
+/// the module in the order they were queued.
+fn compile_queued(cx: &mut Cx) -> R<()> {
+    use cranelift_module::ModuleReloc;
+    let mut queued = std::mem::take(&mut cx.queued);
+    let isa = cx.module.isa();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(queued.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<&mut (FuncId, cranelift_codegen::Context)>> =
+        queued.iter_mut().map(std::sync::Mutex::new).collect();
+    type Made = R<(u64, Vec<u8>, Vec<ModuleReloc>)>;
+    let made: Vec<std::sync::Mutex<Option<Made>>> =
+        slots.iter().map(|_| Default::default()).collect();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(slot) = slots.get(i) else { break };
+                    let mut slot = slot.lock().unwrap();
+                    let (id, ctx) = &mut **slot;
+                    let out = match ctx.compile(isa, &mut Default::default()) {
+                        Ok(code) => Ok(code.buffer.alignment as u64),
+                        Err(e) => Err(format!("internal: code generation failed: {:?}", e.inner)),
+                    };
+                    let out = out.map(|align| {
+                        let code = ctx.compiled_code().unwrap();
+                        let relocs = code.buffer.relocs().iter();
+                        let relocs =
+                            relocs.map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, *id));
+                        (align, code.code_buffer().to_vec(), relocs.collect())
+                    });
+                    *made[i].lock().unwrap() = Some(out);
+                }
+            });
+        }
+    });
+    drop(slots);
+    for ((id, _), out) in queued.iter().zip(made) {
+        let (align, bytes, relocs) = out.into_inner().unwrap().unwrap()?;
+        cx.module
+            .define_function_bytes(*id, align, &bytes, &relocs)
+            .map_err(|e| format!("internal: code generation failed: {e:?}"))?;
+    }
+    Ok(())
+}
+
 /// Links the compiled code to the processes it belongs to.
 fn finish(mut cx: Cx) -> R<Design> {
     // An assertion of severity failure in what elaboration computes: nothing is loaded.
     if cx.k.finished {
         return Err("Error loading design".into());
     }
+    compile_queued(&mut cx)?;
     cx.module
         .finalize_definitions()
         .map_err(|e| e.to_string())?;

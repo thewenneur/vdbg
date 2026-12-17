@@ -228,6 +228,9 @@ pub struct PortInit {
 
 #[derive(Default)]
 pub struct Kernel {
+    /// Buffers `settle` keeps between calls, not to allocate on each: the new value of the
+    /// bytes, and the driver that gives each.
+    scratch: (Vec<u8>, Vec<u32>),
     pub now: u64,
     cycle: u64,
     delta: u32,
@@ -446,6 +449,17 @@ pub extern "C" fn rt_break(loc: i64, depth: i64, chain: i64) -> i64 {
         }
     }
     0
+}
+
+/// Whether two values are equal, without a call to `memcmp` for the short ones, which most
+/// values are (a `std_logic` is one byte).
+#[inline]
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() <= 8 {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y)
+    } else {
+        a == b
+    }
 }
 
 unsafe fn bytes<'a>(p: i64, len: i64) -> &'a [u8] {
@@ -1812,7 +1826,12 @@ impl Kernel {
     /// Gives a net the value of its drivers, and of what is forced, over the bytes that are
     /// `touched`; then wakes the processes that wait on what changed.
     fn settle(&mut self, i: usize, stamp: u64) {
-        let mut new = vec![];
+        let (mut new, mut owner) = std::mem::take(&mut self.scratch);
+        self.settle_with(i, stamp, &mut new, &mut owner);
+        self.scratch = (new, owner);
+    }
+
+    fn settle_with(&mut self, i: usize, stamp: u64, new: &mut Vec<u8>, owner: &mut Vec<u32>) {
         {
             let (cur, prev) = self.net_bytes(i);
             let net = &self.nets[i];
@@ -1832,7 +1851,8 @@ impl Kernel {
                 _ => {
                     // Only the drivers of these bytes are looked at. For each byte, the
                     // driver that has it so far: the first one made wins when not resolved.
-                    let mut owner = vec![NONE; hi - lo];
+                    owner.clear();
+                    owner.resize(hi - lo, NONE);
                     let from = net.cover.partition_point(|c| c.0 + net.widest <= lo);
                     for &(from, to, d) in net.cover[from..].iter().take_while(|c| c.0 < hi) {
                         let drv = &self.drivers[d as usize];
@@ -1853,14 +1873,18 @@ impl Kernel {
                     }
                     if net.kind == 1 && net.resolved {
                         // A `bus` of std_logic that nothing drives is 'Z'.
-                        for (v, _) in new.iter_mut().zip(&owner).filter(|(_, o)| **o == NONE) {
+                        for (v, _) in new
+                            .iter_mut()
+                            .zip(owner.iter())
+                            .filter(|(_, o)| **o == NONE)
+                        {
                             *v = 4;
                         }
                     }
                 }
             }
             if !net.user.is_empty() {
-                self.user_resolve(i, lo, hi, &mut new);
+                self.user_resolve(i, lo, hi, new);
             }
             for (off, bytes) in &net.forced {
                 let (from, to) = (lo.max(*off), hi.min(off + bytes.len()));
@@ -1872,14 +1896,14 @@ impl Kernel {
             if !self.nets[i].tracks.is_empty() {
                 self.tracked(i, lo, hi, stamp, false);
             }
-            if new[..] == cur[lo..hi] {
+            if same(new, &cur[lo..hi]) {
                 return;
             }
             // `prev` equals `cur` except where the last event changed it: bring that part up to date first.
             let (slo, shi) = self.nets[i].stale;
             prev[slo..shi].copy_from_slice(&cur[slo..shi]);
             prev[lo..hi].copy_from_slice(&cur[lo..hi]);
-            cur[lo..hi].copy_from_slice(&new);
+            cur[lo..hi].copy_from_slice(new);
             self.nets[i].stale = (lo, hi);
             self.nets[i].stamp = stamp;
             if !self.nets[i].tracks.is_empty() {
@@ -1892,7 +1916,10 @@ impl Kernel {
                 let proc = &mut self.procs[wait.proc as usize];
                 let changed = |&(n, off, len): &(u32, u32, u32)| {
                     let r = off as usize..(off + len) as usize;
-                    if n as usize != i || r.start >= hi || lo >= r.end || cur[r.clone()] == prev[r]
+                    if n as usize != i
+                        || r.start >= hi
+                        || lo >= r.end
+                        || same(&cur[r.clone()], &prev[r])
                     {
                         return false;
                     }
@@ -2129,8 +2156,8 @@ pub extern "C" fn rt_assign(drv: i64, off: i64, src: i64, len: i64, delay: i64, 
     if delay <= 0
         && d.pending.is_empty()
         && !d.quiet
-        && d.val[r.clone()] == *value
-        && d.next[r.clone()] == *value
+        && same(&d.val[r.clone()], value)
+        && same(&d.next[r.clone()], value)
         // Unless an attribute of the signal counts its transactions.
         && k.nets[d.net as usize].tracks.is_empty()
     {

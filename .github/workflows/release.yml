@@ -1,0 +1,76 @@
+name: Release
+# A tag `v<version>` builds vdbg for Linux, Windows and macOS and publishes a GitHub release
+# with the archives. Run by hand (Actions > Release > Run workflow), or by a pull request that
+# changes this file, it only builds them, as artifacts of the run.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported runner: the binary then needs no newer glibc than its own.
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The repository uses SHA-256 object names; actions/checkout@v4 cannot fetch it.
+      - name: Checkout
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
+          git fetch --depth=1 origin "${{ github.ref }}"
+          git checkout FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [[ "$GITHUB_REF" == refs/tags/* ]] || version="$(git rev-parse --short=12 HEAD)"
+          name="vdbg-$version-${{ matrix.target }}"
+          mkdir "$name"
+          cp README.md LICENSE-MIT LICENSE-APACHE "$name/"
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            cp "target/${{ matrix.target }}/release/vdbg.exe" "$name/"
+            7z a -bd "$name.zip" "$name" >/dev/null
+          else
+            cp "target/${{ matrix.target }}/release/vdbg" "$name/"
+            tar czf "$name.tar.gz" "$name"
+          fi
+          # A quick check that the binary runs, where the machine can run it.
+          [[ "${{ matrix.target }}" == x86_64-apple-darwin ]] || "$name/vdbg" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vdbg-${{ matrix.target }}
+          path: |
+            vdbg-*.tar.gz
+            vdbg-*.zip
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum vdbg-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" vdbg-* SHA256SUMS \
+            --repo "${{ github.repository }}" --title "vdbg ${GITHUB_REF_NAME#v}" --generate-notes

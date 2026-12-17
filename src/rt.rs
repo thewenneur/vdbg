@@ -3449,17 +3449,40 @@ pub extern "C" fn rt_line_clear(var: i64) -> i64 {
 /// `write(l, value, justified, field)`: appends the text built by the `rt_msg_*` calls.
 pub extern "C" fn rt_line_write(var: i64, left: i64, field: i64) -> i64 {
     let k = k();
-    let text = std::mem::take(&mut k.msg);
-    let pad = " ".repeat((field.max(0) as usize).saturating_sub(text.chars().count()));
-    let l = line_text(var);
-    line_put(
-        var,
-        &if left != 0 {
-            l + &text + &pad
-        } else {
-            l + &pad + &text
-        },
-    );
+    let mut text = std::mem::take(&mut k.msg);
+    let n = text.chars().count();
+    let pad = (field.max(0) as usize).saturating_sub(n);
+    // SAFETY: as in `line_text`: the old line is copied into the new block before it is freed.
+    unsafe {
+        let old_block = *(var as *const i64);
+        let old: &[u8] = match old_block {
+            0 => &[],
+            b => bytes(b + 16, *((b + 8) as *const i64)),
+        };
+        let len = old.len() + pad + n;
+        let block = rt_new(16 + len as i64);
+        *(block as *mut i64) = 1;
+        *((block + 8) as *mut i64) = len as i64;
+        let dst = bytes_mut(block + 16, len as i64);
+        let (head, rest) = dst.split_at_mut(old.len());
+        head.copy_from_slice(old);
+        let (chars, blanks) = match left != 0 {
+            true => rest.split_at_mut(n),
+            false => {
+                let (blanks, chars) = rest.split_at_mut(pad);
+                (chars, blanks)
+            }
+        };
+        for (d, c) in chars.iter_mut().zip(text.chars()) {
+            *d = c as u8;
+        }
+        blanks.fill(b' ');
+        rt_free(old_block);
+        *(var as *mut i64) = block;
+    }
+    // The buffer of the message is kept for the next one.
+    text.clear();
+    k.msg = text;
     0
 }
 

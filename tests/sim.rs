@@ -859,11 +859,18 @@ fn project_testbenches() {
     let bench = |name: &str, body: &str| {
         let text = format!(
             "entity {name} is end;\narchitecture a of {name} is begin\n  \
+             -- @verifies R-{name}, R-all\n  \
              process begin wait for 1 ns; {body}; wait; end process;\nend;\n"
         );
         std::fs::write(dir.join(format!("{name}.vhd")), text).unwrap();
     };
     std::fs::write(dir.join("vfl.toml"), "").unwrap();
+    std::fs::write(
+        dir.join("dut.vhd"),
+        "-- @req R-good_tb: one\n-- @req R-bad_tb: two\n-- @req R-all: three\n\
+         -- @req R-none: four\nentity dut is port (a : in bit); end;\n",
+    )
+    .unwrap();
     bench("good_tb", "report \"fine\"");
     bench("bad_tb", "assert false report \"boom\" severity error");
     let vdbg = |args: &[&str]| {
@@ -885,8 +892,22 @@ fn project_testbenches() {
         text.contains("** Error: boom") && !text.contains("fine"),
         "{text}"
     );
+    // What the `@verifies` of the testbenches say of each `@req`.
+    for line in [
+        "# requirements: 1 verified, 2 failed, 1 not tested",
+        "R-good_tb verified by work.good_tb",
+        "R-bad_tb FAILED in work.bad_tb",
+        "R-all FAILED in work.bad_tb",
+        "R-none not tested",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
     let xml = std::fs::read_to_string(dir.join("report.xml")).unwrap();
     assert!(xml.contains("tests=\"2\" failures=\"1\""), "{xml}");
+    assert!(
+        xml.contains("<property name=\"requirements\" value=\"R-good_tb, R-all\"/>"),
+        "{xml}"
+    );
     assert!(
         xml.contains("<failure message=\"** Error: boom\">"),
         "{xml}"

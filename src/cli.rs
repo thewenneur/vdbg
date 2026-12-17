@@ -179,7 +179,8 @@ pub struct Test {
     /// Stop a testbench that runs longer than this many seconds; it fails then
     #[arg(long, value_name = "SECONDS")]
     pub timeout: Option<f64>,
-    /// Also write the results to this file as JUnit XML, the report CI services read
+    /// Also write the results to this file as JUnit XML, the report CI services read, with
+    /// the `@req` requirements each testbench verifies (`-- @verifies ID` in it)
     #[arg(long, value_name = "FILE")]
     pub junit: Option<PathBuf>,
     /// Give a value to a generic in every testbench, as `run -g` does

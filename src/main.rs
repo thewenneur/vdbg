@@ -2244,9 +2244,11 @@ fn test_project(args: &[String]) -> Result<u8, String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let project = vfl_project::Project::load(vfl_project::find_root(&cwd))
         .map_err(|e| format!("test: {e}"))?;
-    let design = vfl_doc::load(&project, &vfl_config::DocConfig::default())
+    let (design, spec) = vfl_doc::load_spec(&project, &vfl_config::DocConfig::default())
         .map_err(|e| format!("test: {e}"))?;
     let mut tops: Vec<String> = Vec::new();
+    // The testbench entity of each top, `lib.name` in lower case: what `@verifies` names.
+    let mut entity_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for entity in design.entities.iter().filter(|e| e.is_testbench()) {
         let key = entity.name.to_ascii_lowercase();
         let configurations = (design.configurations.iter())
@@ -2256,6 +2258,10 @@ fn test_project(args: &[String]) -> Result<u8, String> {
         tops.extend(configurations);
         if tops.len() == before {
             tops.push(format!("{}.{}", entity.library, entity.name));
+        }
+        let unit = format!("{}.{}", entity.library, entity.name).to_ascii_lowercase();
+        for top in &tops[before..] {
+            entity_of.insert(top.clone(), unit.clone());
         }
     }
     let wanted = |t: &String| {
@@ -2312,11 +2318,72 @@ fn test_project(args: &[String]) -> Result<u8, String> {
     let seconds = start.elapsed().as_secs_f64();
     let passed = results.len() - failures;
     out!("# {passed} passed, {failures} failed ({seconds:.1} s)");
+    let verified = requirements(&spec, &results, &entity_of);
     if let Some(path) = &asked.junit {
-        std::fs::write(path, junit(&results, seconds))
+        std::fs::write(path, junit(&results, seconds, &verified))
             .map_err(|e| format!("test: cannot write `{}`: {e}", path.display()))?;
     }
     Ok(u8::from(failures > 0))
+}
+
+/// Prints what the testbenches that ran say of each `@req` of the project, from the
+/// `@verifies` comments in them: verified when all of them passed, failed when one failed,
+/// not tested otherwise. Gives the requirements each top verifies, for the JUnit report.
+fn requirements(
+    spec: &[vfl_doc::spec::SpecItem],
+    results: &[(String, bool, f64, String)],
+    entity_of: &std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, Vec<String>> {
+    use vfl_doc::spec::TagKind;
+    let mut by_top: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let reqs: Vec<&String> = (spec.iter())
+        .filter(|i| i.kind == TagKind::Requirement)
+        .filter_map(|i| i.ids.first())
+        .collect();
+    if reqs.is_empty() {
+        return by_top;
+    }
+    let unit = |i: &vfl_doc::spec::SpecItem| {
+        format!("{}.{}", i.unit.library, i.unit.name).to_ascii_lowercase()
+    };
+    let mut lines = Vec::new();
+    let (mut ok, mut bad, mut untested) = (0, 0, 0);
+    for id in reqs {
+        let units: Vec<String> = (spec.iter())
+            .filter(|i| i.kind == TagKind::Verifies && i.ids.contains(id))
+            .map(unit)
+            .collect();
+        let ran: Vec<&(String, bool, f64, String)> = (results.iter())
+            .filter(|r| entity_of.get(&r.0).is_some_and(|u| units.contains(u)))
+            .collect();
+        for r in &ran {
+            by_top.entry(r.0.clone()).or_default().push(id.clone());
+        }
+        let names = |rs: &[&&(String, bool, f64, String)]| {
+            rs.iter()
+                .map(|r| r.0.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let failing: Vec<_> = ran.iter().filter(|r| !r.1).collect();
+        lines.push(if ran.is_empty() {
+            untested += 1;
+            format!("{id} not tested")
+        } else if failing.is_empty() {
+            ok += 1;
+            format!(
+                "{id} verified by {}",
+                names(&ran.iter().collect::<Vec<_>>())
+            )
+        } else {
+            bad += 1;
+            format!("{id} FAILED in {}", names(&failing))
+        });
+    }
+    out!("# requirements: {ok} verified, {bad} failed, {untested} not tested");
+    lines.iter().for_each(|l| out!("#   {l}"));
+    by_top
 }
 
 /// Runs one testbench to its end, or stops it after `timeout` seconds: whether it exited
@@ -2367,7 +2434,11 @@ fn failed(text: &str) -> bool {
 }
 
 /// The results as a JUnit XML report: (top, passed, seconds, output) each.
-fn junit(results: &[(String, bool, f64, String)], seconds: f64) -> String {
+fn junit(
+    results: &[(String, bool, f64, String)],
+    seconds: f64,
+    verified: &std::collections::HashMap<String, Vec<String>>,
+) -> String {
     let escape = |t: &str| {
         t.replace('&', "&amp;")
             .replace('<', "&lt;")
@@ -2382,14 +2453,26 @@ fn junit(results: &[(String, bool, f64, String)], seconds: f64) -> String {
     );
     for (top, passed, time, text) in results {
         xml += &format!("  <testcase name=\"{}\" time=\"{time:.3}\"", escape(top));
+        // The requirements the testbench verifies, as CI dashboards read properties.
+        let properties = match verified.get(top) {
+            Some(ids) => format!(
+                "    <properties><property name=\"requirements\" value=\"{}\"/></properties>\n",
+                escape(&ids.join(", "))
+            ),
+            None => String::new(),
+        };
         if *passed {
-            xml += "/>\n";
+            xml += &match properties.is_empty() {
+                true => "/>\n".to_string(),
+                false => format!(">\n{properties}  </testcase>\n"),
+            };
             continue;
         }
+        xml += &format!(">\n{properties}");
         let first = text.lines().find(|l| failed(l)).unwrap_or("failed");
         let first = first.trim_start_matches('#').trim();
         xml += &format!(
-            ">\n    <failure message=\"{}\">{}</failure>\n  </testcase>\n",
+            "    <failure message=\"{}\">{}</failure>\n  </testcase>\n",
             escape(first),
             escape(text)
         );

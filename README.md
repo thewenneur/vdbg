@@ -60,6 +60,12 @@ words keep only the testbenches whose name contains one. `-timeout` stops and fa
 that runs longer. `-junit` writes the results as
 JUnit XML for CI.
 
+When the project has requirements in spec comments (`-- @req TX-1: ...`, read as
+[vfl spec](https://github.com/thewenneur/vhdl-fmt-lint/blob/main/docs/spec.md) reads them),
+`vdbg test` also prints each one as verified (every testbench whose `-- @verifies TX-1`
+names it passed), failed, or not tested, and the JUnit report gives each testbench a
+`requirements` property. Requirements never change the exit status.
+
 `vdbg check` analyzes every file of the project as `vcom` and `vlog` would, shows the errors
 and exits with 1 when there is one; it simulates nothing.
 

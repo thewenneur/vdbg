@@ -6,7 +6,8 @@ a window for debugging.
 
 vdbg parses and resolves names with [vfl](https://github.com/thewenneur/vhdl-fmt-lint),
 elaborates the design, compiles every process to native code with
-[Cranelift](https://cranelift.dev), and runs it on an event-driven kernel.
+[Cranelift](https://cranelift.dev), and runs it on an event-driven kernel. It runs the NEORV32 processor's testbench about 4
+times faster than GHDL: see [benchmarks](docs/benchmarks.md).
 
 **Status: early.** The pipeline works end to end on a subset of VHDL. It does
 not run real projects yet; see "Not supported yet".

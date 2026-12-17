@@ -893,5 +893,13 @@ fn project_testbenches() {
     );
     let out = vdbg(&["good"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
+    // A testbench that never ends is stopped and fails.
+    let text = "entity loop_tb is end;\narchitecture a of loop_tb is\n  signal c : bit;\nbegin\n  \
+                c <= not c after 1 ns;\nend;\n";
+    std::fs::write(dir.join("loop_tb.vhd"), text).unwrap();
+    let out = vdbg(&["-timeout", "1", "loop"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("stopped after 1 s"), "{text}");
     std::fs::remove_dir_all(&dir).ok();
 }

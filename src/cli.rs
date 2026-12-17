@@ -168,6 +168,9 @@ pub struct Test {
     /// How many testbenches run at the same time [default: the number of processors]
     #[arg(short = 'j', long, value_name = "N")]
     pub jobs: Option<usize>,
+    /// Stop a testbench that runs longer than this many seconds; it fails then
+    #[arg(long, value_name = "SECONDS")]
+    pub timeout: Option<f64>,
     /// Also write the results to this file as JUnit XML, the report CI services read
     #[arg(long, value_name = "FILE")]
     pub junit: Option<PathBuf>,

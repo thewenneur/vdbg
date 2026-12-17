@@ -2232,12 +2232,15 @@ fn quartus_models(lib: &str) -> (Vec<(Standard, PathBuf)>, Vec<String>) {
         "C:/altera*/*/quartus",
     ];
     // The newest default installation first: version folders sort by name.
-    let mut installed: Vec<String> = defaults.iter().flat_map(|p| tcl::files(p)).collect();
+    // A pattern that matches nothing comes back as written: only existing folders count.
+    let mut installed: Vec<PathBuf> = (defaults.iter().flat_map(|p| tcl::files(p)))
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .collect();
     installed.sort();
-    let roots = env
-        .into_iter()
-        .flatten()
-        .chain(installed.into_iter().rev().map(PathBuf::from));
+    let mut roots: Vec<PathBuf> = env.into_iter().flatten().collect();
+    roots.extend(installed.into_iter().rev());
+    roots.dedup();
     let mut tried = Vec::new();
     for root in roots {
         // `QUARTUS_ROOTDIR` may name the installation folder, `quartus` or `quartus/bin64`.

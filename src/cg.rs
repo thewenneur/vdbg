@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::I64;
+use cranelift_codegen::ir::types::{I8, I16, I32, I64};
 use cranelift_codegen::ir::{
     AbiParam, Block, InstBuilder, MemFlags, Signature, StackSlotData, StackSlotKind, Value,
 };
@@ -1715,6 +1715,33 @@ impl<'a> Fx<'_, 'a, '_> {
         V::S(self.b.inst_results(inst)[0])
     }
 
+    /// Copies `size` bytes from `src` to `dst`, which may overlap. A short copy of a known
+    /// size is inlined: every piece is loaded before any is stored.
+    fn copy(&mut self, dst: V, src: V, size: V) {
+        let n = match size {
+            V::K(n) if (0..=64).contains(&n) => n,
+            _ => {
+                self.call(rt::rt_copy as *const () as usize, &[dst, src, size]);
+                return;
+            }
+        };
+        let (d, s) = (self.val(dst), self.val(src));
+        let mut pieces = vec![];
+        let mut at = 0;
+        for (w, ty) in [(8, I64), (4, I32), (2, I16), (1, I8)] {
+            while n - at >= w {
+                pieces.push((
+                    at as i32,
+                    self.b.ins().load(ty, MemFlags::trusted(), s, at as i32),
+                ));
+                at += w;
+            }
+        }
+        for (at, v) in pieces {
+            self.b.ins().store(MemFlags::trusted(), v, d, at);
+        }
+    }
+
     fn ibin(&mut self, op: Op, a: V, b: V) -> V {
         if let (V::K(x), V::K(y)) = (a, b)
             && (y != 0 || !matches!(op, Op::Div | Op::Rem | Op::Mod))
@@ -2095,7 +2122,7 @@ impl<'a> Fx<'_, 'a, '_> {
         let addr = self.ibin(Op::Add, addr, V::K(off));
         if ty.composite() {
             let size = self.size_v(ty);
-            self.call(rt::rt_copy as *const () as usize, &[addr, v, size]);
+            self.copy(addr, v, size);
             return;
         }
         let (a, v) = (self.val(addr), self.val(v));
@@ -3792,10 +3819,7 @@ impl<'a> Fx<'_, 'a, '_> {
                 ty.default_init(unsafe {
                     std::slice::from_raw_parts_mut(blank, ty.size() as usize)
                 });
-                self.call(
-                    rt::rt_copy as *const () as usize,
-                    &[data, V::K(blank as i64), size],
-                );
+                self.copy(data, V::K(blank as i64), size);
             }
             None => {}
         }
@@ -7442,7 +7466,7 @@ impl<'a> Fx<'_, 'a, '_> {
                     let (cell, copy) = (self.cx.k.alloc(8) as i64, self.cx.k.alloc(size));
                     self.store(V::K(cell), 0, &WORD, addr);
                     let args = [V::K(copy as i64), addr, V::K(size as i64)];
-                    self.call(rt::rt_copy as *const () as usize, &args);
+                    self.copy(args[0], args[1], args[2]);
                     copies.push((cell, args[0], args[2]));
                     (Obj::Mem(copy as usize, ty), true)
                 }
@@ -7498,7 +7522,7 @@ impl<'a> Fx<'_, 'a, '_> {
         self.jump_to_new(exit);
         for (cell, copy, size) in copies {
             let addr = self.load_at(V::K(cell), &WORD);
-            self.call(rt::rt_copy as *const () as usize, &[addr, copy, size]);
+            self.copy(addr, copy, size);
         }
         self.deeper(-1);
         if spec.kind() != K::FUNCTION_SPEC {
@@ -7795,10 +7819,7 @@ impl<'a> Fx<'_, 'a, '_> {
         let kept = |fx: &mut Self, at: V, ty: &Ty| match ty.composite() {
             true => {
                 let copy = fx.temp(ty.size());
-                fx.call(
-                    rt::rt_copy as *const () as usize,
-                    &[copy, at, V::K(ty.size() as i64)],
-                );
+                fx.copy(copy, at, V::K(ty.size() as i64));
                 copy
             }
             false => fx.load_at(at, ty),
@@ -8737,13 +8758,10 @@ impl<'a> Fx<'_, 'a, '_> {
                         ty.default_init(unsafe {
                             std::slice::from_raw_parts_mut(blank, ty.size() as usize)
                         });
-                        self.call(
-                            rt::rt_copy as *const () as usize,
-                            &[
-                                V::K(addr as i64),
-                                V::K(blank as i64),
-                                V::K(ty.size() as i64),
-                            ],
+                        self.copy(
+                            V::K(addr as i64),
+                            V::K(blank as i64),
+                            V::K(ty.size() as i64),
                         );
                     }
                     if let Some(init) = &init {
@@ -10619,7 +10637,7 @@ impl<'a> Fx<'_, 'a, '_> {
                             true => self.call(rt::rt_tmp as *const () as usize, &[size]),
                             false => self.temp_v(size),
                         };
-                        self.call(rt::rt_copy as *const () as usize, &[kept, v, size]);
+                        self.copy(kept, v, size);
                         self.store(V::K(addr as i64), 0, &WORD, kept);
                         let (left, _, len) = self.bounds(t.arr().ok_or("internal: not an array")?);
                         self.store(slot, 0, &WORD, left);
@@ -10635,7 +10653,7 @@ impl<'a> Fx<'_, 'a, '_> {
                             self.frames[i].varying = Some((pointer, slot));
                             let size = self.size_v(&t);
                             let kept = self.temp_v(size);
-                            self.call(rt::rt_copy as *const () as usize, &[kept, v, size]);
+                            self.copy(kept, v, size);
                             self.store(V::K(pointer as i64), 0, &WORD, kept);
                             let (left, _, len) =
                                 self.bounds(t.arr().ok_or("internal: not an array")?);

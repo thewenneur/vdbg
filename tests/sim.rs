@@ -903,3 +903,36 @@ fn project_testbenches() {
     assert!(text.contains("stopped after 1 s"), "{text}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `vdbg check` reports the errors of every file of the project, and only checks.
+#[test]
+fn project_check() {
+    let dir = std::env::temp_dir().join(format!("vdbg-test-check-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("vfl.toml"), "").unwrap();
+    std::fs::write(
+        dir.join("ok.vhd"),
+        "entity ok is end;\narchitecture a of ok is begin end;\n",
+    )
+    .unwrap();
+    let vdbg = || {
+        Command::new(env!("CARGO_BIN_EXE_vdbg"))
+            .arg("check")
+            .current_dir(&dir)
+            .output()
+            .unwrap()
+    };
+    let out = vdbg();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let bad = "entity bad is end;\narchitecture a of bad is begin\n  x <= '1';\nend;\n";
+    std::fs::write(dir.join("bad.vhd"), bad).unwrap();
+    let out = vdbg();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("bad.vhd(3): `x` is not declared"), "{text}");
+    assert!(
+        text.contains("2 files of the project") && text.contains("1 error(s)"),
+        "{text}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

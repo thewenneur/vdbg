@@ -38,8 +38,8 @@ fn main() -> ExitCode {
         _ if !args.is_empty() => args.remove(0),
         _ => String::new(),
     };
-    const COMMANDS: [&str; 10] = [
-        "vlib", "vmap", "vcom", "vlog", "vsim", "run", "test", "vdel", "vdir", "clean",
+    const COMMANDS: [&str; 11] = [
+        "vlib", "vmap", "vcom", "vlog", "vsim", "run", "test", "check", "vdel", "vdir", "clean",
     ];
     if !COMMANDS.contains(&command.as_str()) {
         // Help, the version, or a mistake: clap answers.
@@ -71,6 +71,7 @@ fn main() -> ExitCode {
         "vsim" => vsim(&args),
         "run" => run_project(&args),
         "test" => test_project(&args),
+        "check" => check_project(&args),
         "vdel" => vdel(&args),
         "vdir" => vdir(&args).map(|list| {
             println!("{list}");
@@ -2103,39 +2104,7 @@ fn run_project(args: &[String]) -> Result<u8, String> {
     if script.is_empty() && !asked.gui {
         script.push("run -all; quit".into());
     }
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let project = vfl_project::Project::load(vfl_project::find_root(&cwd))
-        .map_err(|e| format!("run: {e}"))?;
-    for (path, why) in &project.unreadable {
-        out!("** Warning: cannot read `{}`: {why}", path.display());
-    }
-    // Only what the top needs: an error in an unrelated file of the project does not matter.
-    let order =
-        vfl_project::compile_order(&project, Some(&top)).map_err(|e| format!("run: {e}"))?;
-    let (vhdl, verilog): (Vec<_>, Vec<_>) = order
-        .steps
-        .into_iter()
-        .partition(|s| s.language == vfl_project::Language::Vhdl);
-    // Each file with the include directories and macros vfl parses it with: those of
-    // `vfl.toml`, then those of the tool files that list it, and the `define_files`.
-    let (config, root) = (&project.config, &project.root.dir);
-    let define_files = (config.verilog.define_files.iter())
-        .map(|f| format!("{}{}", cg::DEFINE_FILE, root.join(f).display()));
-    let define_files: Vec<String> = define_files.collect();
-    let verilog: Vec<(PathBuf, Vec<String>)> = verilog
-        .into_iter()
-        .map(|s| {
-            let (dirs, defines) = vfl_project::verilog_settings(config, root, &s.path);
-            let dirs = dirs.iter().map(|d| format!("+incdir+{}", d.display()));
-            let defines = defines.iter().map(|d| format!("+define+{d}"));
-            let options = dirs.chain(defines).chain(define_files.iter().cloned());
-            (s.path, options.collect())
-        })
-        .collect();
-    let standard = project.config.standard();
-    let mut files = vendor_models(&project.vendor_stubs())?;
-    let project_files = vhdl.into_iter();
-    files.extend(project_files.map(|s| (s.library.to_ascii_lowercase(), standard, s.path)));
+    let (project, files, verilog) = project_files("run", Some(&top))?;
     out!(
         "# vdbg run {}: {} files of the project at {}",
         args.join(" "),
@@ -2171,6 +2140,79 @@ fn run_project(args: &[String]) -> Result<u8, String> {
     session.load(&files, &verilog, &top, &generics, &plusargs)?;
     out!("# Loading {}", top.rsplit('.').next().unwrap_or(&top));
     Ok(session.interact(&script, console))
+}
+
+/// The project around the current directory, and its files as `vsim` loads them: the VHDL
+/// ones (with the vendor models the design needs first) and the Verilog ones with their
+/// options. Only what `top` needs when one is given.
+#[allow(clippy::type_complexity)]
+fn project_files(
+    command: &str,
+    top: Option<&str>,
+) -> Result<
+    (
+        vfl_project::Project,
+        Vec<(String, Standard, PathBuf)>,
+        Vec<(PathBuf, Vec<String>)>,
+    ),
+    String,
+> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let project = vfl_project::Project::load(vfl_project::find_root(&cwd))
+        .map_err(|e| format!("{command}: {e}"))?;
+    for (path, why) in &project.unreadable {
+        out!("** Warning: cannot read `{}`: {why}", path.display());
+    }
+    // Only what the top needs: an error in an unrelated file of the project does not matter.
+    let order = vfl_project::compile_order(&project, top).map_err(|e| format!("{command}: {e}"))?;
+    let (vhdl, verilog): (Vec<_>, Vec<_>) = order
+        .steps
+        .into_iter()
+        .partition(|s| s.language == vfl_project::Language::Vhdl);
+    // Each file with the include directories and macros vfl parses it with: those of
+    // `vfl.toml`, then those of the tool files that list it, and the `define_files`.
+    let (config, root) = (&project.config, &project.root.dir);
+    let define_files = (config.verilog.define_files.iter())
+        .map(|f| format!("{}{}", cg::DEFINE_FILE, root.join(f).display()));
+    let define_files: Vec<String> = define_files.collect();
+    let verilog: Vec<(PathBuf, Vec<String>)> = verilog
+        .into_iter()
+        .map(|s| {
+            let (dirs, defines) = vfl_project::verilog_settings(config, root, &s.path);
+            let dirs = dirs.iter().map(|d| format!("+incdir+{}", d.display()));
+            let defines = defines.iter().map(|d| format!("+define+{d}"));
+            let options = dirs.chain(defines).chain(define_files.iter().cloned());
+            (s.path, options.collect())
+        })
+        .collect();
+    let standard = project.config.standard();
+    let mut files = vendor_models(&project.vendor_stubs())?;
+    let project_files = vhdl.into_iter();
+    files.extend(project_files.map(|s| (s.library.to_ascii_lowercase(), standard, s.path)));
+    Ok((project, files, verilog))
+}
+
+/// `vdbg check`: every file of the project analyzed as `vcom` and `vlog` do, its errors shown.
+fn check_project(args: &[String]) -> Result<u8, String> {
+    if cli::parse::<cli::Check>("check", args)?.is_none() {
+        return Ok(0);
+    }
+    let (project, files, verilog) = project_files("check", None)?;
+    let ours: std::collections::HashSet<&PathBuf> =
+        (project.files.iter()).map(|f| &f.path).collect();
+    let (_, mut errors) = analyze(&files, |p| ours.contains(&p.to_path_buf()), None)?;
+    for (path, options) in &verilog {
+        if let Err(found) = cg::verilog_check(path, options) {
+            found.iter().for_each(|e| out!("** Error: {e}"));
+            errors += found.len();
+        }
+    }
+    let count = ours.len();
+    out!(
+        "# vdbg check: {count} files of the project at {}, {errors} error(s)",
+        project.root.dir.display()
+    );
+    Ok(u8::from(errors > 0))
 }
 
 /// `vdbg test`: every testbench of the project, each run by a `vdbg run` of its own,

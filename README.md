@@ -60,6 +60,9 @@ words keep only the testbenches whose name contains one. `-timeout` stops and fa
 that runs longer. `-junit` writes the results as
 JUnit XML for CI.
 
+`vdbg check` analyzes every file of the project as `vcom` and `vlog` would, shows the errors
+and exits with 1 when there is one; it simulates nothing.
+
 A link to the binary named `vlib`, `vmap`, `vcom`, `vlog`, `vsim` or `vdel` runs that command,
 so existing scripts work unchanged.
 

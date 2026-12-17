@@ -3063,6 +3063,22 @@ fn decode(v: &[u8], signed: bool) -> Option<i128> {
         }
         return decode(low, signed);
     }
+    if v.len() <= 64 {
+        // Without a branch per bit: '0' and '1' are 2 and 3 (std_ulogic), 6 and 7 ('L', 'H').
+        let (mut n, mut bad) = (0u64, 0u8);
+        for &b in v {
+            bad |= (b & 0xFA) ^ 2;
+            n = (n << 1) | (b & 1) as u64;
+        }
+        if bad != 0 {
+            return None;
+        }
+        let shift = 64 - v.len() as u32;
+        return Some(match signed && !v.is_empty() {
+            true => ((n << shift) as i64 >> shift) as i128,
+            false => n as i128,
+        });
+    }
     let mut n: i128 = 0;
     for (i, &b) in v.iter().enumerate() {
         let bit = match b {
@@ -3081,6 +3097,14 @@ fn decode(v: &[u8], signed: bool) -> Option<i128> {
 
 fn encode(dst: &mut [u8], n: i128) {
     let len = dst.len();
+    if len <= 64 {
+        // The low 64 bits of the number are those of its i64 truncation.
+        let m = n as u64;
+        for (i, d) in dst.iter_mut().enumerate() {
+            *d = 2 + ((m >> (len - 1 - i)) & 1) as u8;
+        }
+        return;
+    }
     for (i, d) in dst.iter_mut().enumerate() {
         let shift = len - 1 - i;
         // Beyond the 128 bits of the number, its sign.
@@ -4527,6 +4551,36 @@ pub extern "C" fn rt_vl_random() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_and_encode_agree() {
+        assert_eq!(decode(&[2, 3, 7, 3], false), Some(7));
+        assert_eq!(decode(&[3, 3, 6, 3], true), Some(-3));
+        assert_eq!(decode(&[3, 4, 3], false), None);
+        assert_eq!(decode(&[], true), Some(0));
+        assert_eq!(decode(&[3; 64], true), Some(-1));
+        assert_eq!(decode(&[3; 64], false), Some(u64::MAX as i128));
+        for n in [
+            0i128,
+            5,
+            -5,
+            i64::MIN as i128,
+            i64::MAX as i128,
+            1 << 70,
+            -(1 << 70),
+        ] {
+            for len in [1, 7, 33, 64, 65, 100] {
+                let mut v = vec![0u8; len];
+                encode(&mut v, n);
+                let mask = (1i128 << len) - 1;
+                assert_eq!(
+                    decode(&v, false).unwrap() & mask,
+                    n & mask,
+                    "n {n} len {len}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn tables() {

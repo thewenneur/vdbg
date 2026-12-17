@@ -52,11 +52,12 @@ the current directory or `modelsim.ini`, else, for `altera_mf`, `lpm` and `alter
 the `eda/sim_lib` models of Quartus (`$QUARTUS_ROOTDIR`, or a default installation folder
 such as `~/intelFPGA/<version>/quartus`).
 
-`vdbg test [-j <n>] [-junit <file>] [-g<name>=<value>] [<word>...]` runs every testbench of
+`vdbg test [-j <n>] [-timeout <seconds>] [-junit <file>] [-g<name>=<value>] [<word>...]` runs every testbench of
 the project (an entity or module without ports, or each configuration of one), several at a
 time, each as `vdbg run` would. A testbench fails when it reports `** Error`, `** Failure` or
 `** Fatal`, or cannot be loaded; its output is shown then, and `vdbg test` exits with 1. The
-words keep only the testbenches whose name contains one. `-junit` writes the results as
+words keep only the testbenches whose name contains one. `-timeout` stops and fails a testbench
+that runs longer. `-junit` writes the results as
 JUnit XML for CI.
 
 A link to the binary named `vlib`, `vmap`, `vcom`, `vlog`, `vsim` or `vdel` runs that command,

@@ -2226,19 +2226,11 @@ fn test_project(args: &[String]) -> Result<u8, String> {
                     tops.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                 {
                     let begun = std::time::Instant::now();
-                    let run = std::process::Command::new(&exe)
-                        .arg("run")
-                        .args(&options)
-                        .arg(top)
-                        .stdin(std::process::Stdio::null())
-                        .output();
-                    let (passed, text) = match run {
-                        Ok(o) => {
-                            let text = String::from_utf8_lossy(&o.stdout).into_owned()
-                                + &String::from_utf8_lossy(&o.stderr);
-                            (o.status.success() && !failed(&text), text)
-                        }
-                        Err(e) => (false, format!("cannot start vdbg: {e}")),
+                    let mut command = std::process::Command::new(&exe);
+                    command.arg("run").args(&options).arg(top);
+                    let (passed, text) = match bench(command, asked.timeout) {
+                        Ok((ok, text)) => (ok && !failed(&text), text),
+                        Err(e) => (false, format!("** Error: test: cannot run vdbg: {e}")),
                     };
                     let seconds = begun.elapsed().as_secs_f64();
                     let verdict = if passed { "PASS" } else { "FAIL" };
@@ -2263,6 +2255,43 @@ fn test_project(args: &[String]) -> Result<u8, String> {
             .map_err(|e| format!("test: cannot write `{}`: {e}", path.display()))?;
     }
     Ok(u8::from(failures > 0))
+}
+
+/// Runs one testbench to its end, or stops it after `timeout` seconds: whether it exited
+/// with success, and its output.
+fn bench(
+    mut command: std::process::Command,
+    timeout: Option<f64>,
+) -> std::io::Result<(bool, String)> {
+    // The output goes to a file, which never fills up as a pipe does while we wait.
+    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("vdbg-test-{}-{n}.log", std::process::id()));
+    let log = std::fs::File::create(&path)?;
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .spawn()?;
+    let begun = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if timeout.is_some_and(|t| begun.elapsed().as_secs_f64() >= t) {
+            child.kill().ok();
+            child.wait()?;
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let mut text = String::from_utf8_lossy(&std::fs::read(&path)?).into_owned();
+    std::fs::remove_file(&path).ok();
+    if status.is_none() {
+        let t = timeout.unwrap_or_default();
+        text += &format!("** Error: test: stopped after {t} s (-timeout)\n");
+    }
+    Ok((status.is_some_and(|s| s.success()), text))
 }
 
 /// Whether the output of a run reports an error, a failure or a fatal error.

@@ -44,6 +44,11 @@ pub enum Command {
     /// (`** Error`, `** Failure`, `** Fatal`) or cannot be loaded; then vdbg exits with 1.
     /// The output of a testbench is shown only when it fails.
     Test(Test),
+    /// Check every file of the vfl project around the current directory, as `vcom` and
+    /// `vlog` would, and run nothing
+    ///
+    /// Errors are shown as `vcom` shows them; vdbg exits with 1 when there is one.
+    Check(Check),
     /// Create a library
     Vlib(Vlib),
     /// Give a library the directory that holds it
@@ -162,6 +167,9 @@ pub struct Vlog {
     #[arg(required = true, value_name = "FILE")]
     pub files: Vec<PathBuf>,
 }
+
+#[derive(Args)]
+pub struct Check {}
 
 #[derive(Args)]
 pub struct Test {

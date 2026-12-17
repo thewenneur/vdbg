@@ -240,6 +240,7 @@ fn project_vendor_library() {
             .args(["run", "tb"])
             .current_dir(dir.join("design"))
             .env("QUARTUS_ROOTDIR", root)
+            .env("QUARTUS_ROOTDIR_OVERRIDE", root)
             .output()
             .unwrap()
     };
@@ -262,7 +263,8 @@ fn project_vendor_library() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("library `altera_mf` is used but no file")
-            && err.contains("nothing: no `eda/sim_lib` folder"),
+            && err.matches("nothing: no `eda/sim_lib` folder").count() == 1
+            && !err.contains("*/"),
         "{err}"
     );
     // A sim_lib without the files says which are missing.

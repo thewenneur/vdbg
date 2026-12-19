@@ -318,6 +318,8 @@ pub struct Kernel {
     vcd_time: u64,
     /// The store that the window shows.
     pub waves: Option<std::sync::Arc<crate::wave::Store>>,
+    /// `vsim -wlf <file>`: where a fatal error saves the waveforms before it ends the process.
+    pub wlf: Option<std::path::PathBuf>,
     arena: Vec<Box<[u8]>>,
     /// The parts of the arena, as index ranges, that hold objects of packages made when first
     /// used: see `set_frame`.
@@ -2029,6 +2031,27 @@ impl Kernel {
         ));
         if let Some(w) = &mut self.vcd {
             let _ = w.flush();
+        }
+        self.errors += 1;
+        self.finished = true;
+        // In the window the run stops here for good, and the design stays to be looked at:
+        // the session gets the hand back as at the end, and this thread never goes on.
+        if SINK.lock().unwrap().is_some()
+            && let Some((stopped, _)) = &self.gate
+        {
+            let _ = stopped.send(Stop::Done(false));
+            loop {
+                std::thread::park();
+            }
+        }
+        if let (Some(store), Some(file)) = (&self.waves, &self.wlf) {
+            store.set_now(self.now);
+            if let Err(e) = store.save(file) {
+                self.transcript(&format!(
+                    "** Error: waveforms not saved: {}: {e}",
+                    file.display()
+                ));
+            }
         }
         std::process::exit(3)
     }

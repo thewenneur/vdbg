@@ -958,6 +958,28 @@ fn project_check() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A fatal error at run time still writes the waveforms of `-wlf`: the run that failed is
+/// the one to look at.
+#[test]
+fn fatal_keeps_waves() {
+    let dir = std::env::temp_dir().join(format!("vdbg-test-fatal-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = "entity f is end;\narchitecture a of f is\n  type arr is array (0 to 3) of integer;\n  \
+        signal s : arr;\nbegin\n  process begin\n    for n in 0 to 9 loop\n      wait for 1 ns;\n      \
+        s(n) <= n;\n    end loop;\n    wait;\n  end process;\nend;\n";
+    std::fs::write(dir.join("f.vhd"), text).unwrap();
+    run(&dir, &["vlib", "work"]);
+    run(&dir, &["vcom", "f.vhd"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_vdbg"))
+        .args(["vsim", "-c", "-wlf", "f.wlf", "-do", "run -all; quit", "f"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("** Fatal: index out of range"));
+    assert!(dir.join("f.wlf").is_file(), "no f.wlf");
+}
+
 /// `vcom` runs at the same time into one library (`make -j`) each keep their files.
 #[test]
 fn parallel_vcom() {

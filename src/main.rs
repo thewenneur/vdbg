@@ -1068,9 +1068,10 @@ impl Session {
                 k.until = until;
                 let _ = go.send(());
             }
-            None if !k.is_armed() => return rt::Stop::Done(k.run(until)),
+            None if !k.is_armed() && !self.window => return rt::Stop::Done(k.run(until)),
             // A breakpoint stops in the middle of a process, and the script goes on from
             // the `run` command: the kernel runs on a thread of its own, which waits there.
+            // So does every run of the window, where a fatal error stops that thread for good.
             None => {
                 let (stopped, here) = mpsc::channel();
                 let (go, there) = mpsc::channel();
@@ -1162,6 +1163,7 @@ impl Session {
         if let (true, Some(design)) = (record, &mut self.design) {
             // Every signal is recorded: none is missing when it turns out to matter.
             let waves = std::env::temp_dir().join(format!("vdbg-{}.waves", std::process::id()));
+            design.k.wlf = self.wlf.as_ref().map(PathBuf::from);
             match design.k.log(&waves) {
                 Ok(store) => {
                     rt::note(rt::Note::Loaded(store, design.k.sources()));

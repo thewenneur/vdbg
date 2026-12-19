@@ -51,8 +51,17 @@ jobs:
             cp "target/${{ matrix.target }}/release/vdbg" "$name/"
             tar czf "$name.tar.gz" "$name"
           fi
-          # A quick check that the binary runs, where the machine can run it.
-          [[ "${{ matrix.target }}" == x86_64-apple-darwin ]] || "$name/vdbg" --version
+          # A quick check that the binary simulates a design, where the machine can run it.
+          if [[ "${{ matrix.target }}" != x86_64-apple-darwin ]]; then
+            vdbg="$PWD/$name/vdbg"
+            mkdir smoke && cd smoke
+            "$vdbg" vlib work
+            "$vdbg" vcom ../tests/counter.vhd
+            "$vdbg" vsim -c -do "run -all; quit" counter_tb | tee run.log
+            grep -q "Loading counter_tb" run.log
+            if grep -q "\*\* \(Error\|Fatal\)" run.log; then exit 1; fi
+            cd .. && rm -rf smoke
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: vdbg-${{ matrix.target }}

@@ -979,3 +979,29 @@ fn fatal_keeps_waves() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("** Fatal: index out of range"));
     assert!(dir.join("f.wlf").is_file(), "no f.wlf");
 }
+
+/// `vcom` runs at the same time into one library (`make -j`) each keep their files.
+#[test]
+fn parallel_vcom() {
+    let dir = std::env::temp_dir().join(format!("vdbg-test-parallel-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    run(&dir, &["vlib", "work"]);
+    let names: Vec<String> = (0..12).map(|i| format!("e{i}")).collect();
+    for name in &names {
+        let text = format!("entity {name} is end;\narchitecture a of {name} is begin end;\n");
+        std::fs::write(dir.join(format!("{name}.vhd")), text).unwrap();
+    }
+    std::thread::scope(|s| {
+        for name in &names {
+            let dir = &dir;
+            s.spawn(move || run(dir, &["vcom", "-quiet", &format!("{name}.vhd")]));
+        }
+    });
+    let list = run(&dir, &["vdir"]);
+    for name in &names {
+        assert!(
+            list.contains(&format!("ENTITY {name}\n")),
+            "{name} lost:\n{list}"
+        );
+    }
+}

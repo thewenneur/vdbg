@@ -695,6 +695,8 @@ fn parse_time(words: &[&str]) -> Option<u64> {
         "us" => 1_000_000_000,
         "ms" => 1_000_000_000_000,
         "sec" | "s" => 1_000_000_000_000_000,
+        "min" => 60_000_000_000_000_000,
+        "hr" => 3_600_000_000_000_000_000,
         _ => return None,
     };
     Some((digits.parse::<f64>().ok()? * unit as f64).round() as u64)
@@ -2000,7 +2002,7 @@ impl tcl::Host for Session {
                     Err(e) => return fail(format!("{file}: {e}")),
                 };
                 let format = format.unwrap_or_else(|| memfile::guess(&text));
-                let mut cells = match memfile::read(&text, format, width, from) {
+                let mut cells = match memfile::read(&text, format, width, from, to) {
                     Ok(cells) => cells,
                     Err(e) => return fail(format!("{file}: {e}")),
                 };
@@ -2012,7 +2014,7 @@ impl tcl::Host for Session {
                         fill_radix.unwrap_or("hex"),
                         vec![fill; (to - from + 1) as usize].join(" ")
                     );
-                    match memfile::read(&filled, "hex", width, from) {
+                    match memfile::read(&filled, "hex", width, from, to) {
                         Ok(mut all) => {
                             all.append(&mut cells);
                             cells = all;
@@ -2440,6 +2442,10 @@ fn junit(
     verified: &std::collections::HashMap<String, Vec<String>>,
 ) -> String {
     let escape = |t: &str| {
+        // XML 1.0 has no control characters but these: a report may print an ANSI colour.
+        let t: String = (t.chars())
+            .filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+            .collect();
         t.replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;")
@@ -2598,6 +2604,33 @@ fn quartus_root(value: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `run 2 min` and `run 1 hr` take ModelSim's units.
+    #[test]
+    fn long_times() {
+        assert_eq!(
+            parse_time(&["2", "min"]),
+            Some(120 * rt::FS_PER_NS * 1_000_000_000)
+        );
+        assert_eq!(
+            parse_time(&["1hr"]),
+            Some(3_600 * rt::FS_PER_NS * 1_000_000_000)
+        );
+    }
+
+    /// The JUnit report stays well-formed XML whatever a testbench printed.
+    #[test]
+    fn junit_controls() {
+        let results = [(
+            "tb".to_string(),
+            false,
+            0.0,
+            "** Error: \x1b[31mred\0".to_string(),
+        )];
+        let xml = junit(&results, 0.0, &Default::default());
+        assert!(!xml.chars().any(|c| c.is_control() && c != '\n'), "{xml}");
+        assert!(xml.contains("** Error: [31mred"), "{xml}");
+    }
 
     /// A scope of the design tree is found in the model its diagrams are drawn from.
     #[test]

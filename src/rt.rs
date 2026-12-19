@@ -934,7 +934,7 @@ impl Kernel {
     }
 
     /// Computes the initial values. Runs once, before the first cycle or dump.
-    fn init(&mut self) {
+    pub fn init(&mut self) {
         // SAFETY: single threaded; compiled code reaches the kernel through this pointer.
         unsafe { KERNEL = self };
         if self.initialized {
@@ -1017,7 +1017,7 @@ impl Kernel {
                     self.transcript(&format!(
                         "** Error: Nonresolved signal {name} has multiple sources.\nError loading design"
                     ));
-                    std::process::exit(2);
+                    self.end(2);
                 }
                 if to > end {
                     (end, owner) = (to, d);
@@ -2029,13 +2029,19 @@ impl Kernel {
             "** Fatal: {text}\n   Time: {}  Process: {process}",
             fmt_time(self.now)
         ));
+        self.end(3)
+    }
+
+    /// Ends the simulation after an error that the design cannot go on from. In the window
+    /// it stops here for good and the design stays to be looked at: the session gets the
+    /// hand back as at the end, and this thread never goes on. Otherwise the process ends
+    /// with `code`, after the waveforms of `-wlf` are saved.
+    fn end(&mut self, code: i32) -> ! {
         if let Some(w) = &mut self.vcd {
             let _ = w.flush();
         }
         self.errors += 1;
         self.finished = true;
-        // In the window the run stops here for good, and the design stays to be looked at:
-        // the session gets the hand back as at the end, and this thread never goes on.
         if SINK.lock().unwrap().is_some()
             && let Some((stopped, _)) = &self.gate
         {
@@ -2053,7 +2059,7 @@ impl Kernel {
                 ));
             }
         }
-        std::process::exit(3)
+        std::process::exit(code)
     }
 }
 

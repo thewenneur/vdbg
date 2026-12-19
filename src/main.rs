@@ -924,6 +924,32 @@ fn scope_unit(design: &vfl_doc::model::Design, scope: &str) -> Option<(usize, us
     Some((entity, arch))
 }
 
+/// Runs `work` on the kernel on a thread of its own, which may wait at a breakpoint or stop
+/// for good at a fatal error (`Kernel::end`). Gives where that thread tells why it gave the
+/// hand back, and what lets it go on.
+fn on_thread(
+    k: &mut rt::Kernel,
+    work: impl FnOnce(&mut rt::Kernel) -> bool + Send + 'static,
+) -> (mpsc::Receiver<rt::Stop>, mpsc::Sender<()>) {
+    let (stopped, here) = mpsc::channel();
+    let (go, there) = mpsc::channel();
+    k.gate = Some((stopped.clone(), there));
+    struct Sent(*mut rt::Kernel);
+    // SAFETY: the kernel is boxed, and the session touches it only while that thread waits
+    // at a breakpoint or is done.
+    unsafe impl Send for Sent {}
+    let kernel = Sent(k);
+    let run = move || {
+        let kernel = kernel;
+        // SAFETY: as above.
+        let paused = work(unsafe { &mut *kernel.0 });
+        let _ = stopped.send(rt::Stop::Done(paused));
+    };
+    let thread = std::thread::Builder::new().stack_size(64 << 20);
+    thread.spawn(run).expect("a thread for the simulation");
+    (here, go)
+}
+
 /// A session of the simulator: the design that is loaded, if any, and the Tcl commands
 /// that drive it.
 #[derive(Default)]
@@ -1074,25 +1100,7 @@ impl Session {
             // A breakpoint stops in the middle of a process, and the script goes on from
             // the `run` command: the kernel runs on a thread of its own, which waits there.
             // So does every run of the window, where a fatal error stops that thread for good.
-            None => {
-                let (stopped, here) = mpsc::channel();
-                let (go, there) = mpsc::channel();
-                k.gate = Some((stopped.clone(), there));
-                struct Sent(*mut rt::Kernel);
-                // SAFETY: the kernel is boxed, and the session touches it only while that
-                // thread waits at a breakpoint or is done.
-                unsafe impl Send for Sent {}
-                let kernel = Sent(&mut **k);
-                let run = move || {
-                    let kernel = kernel;
-                    // SAFETY: as above.
-                    let paused = unsafe { (*kernel.0).run(until) };
-                    let _ = stopped.send(rt::Stop::Done(paused));
-                };
-                let thread = std::thread::Builder::new().stack_size(64 << 20);
-                thread.spawn(run).expect("a thread for the simulation");
-                self.worker = Some((here, go));
-            }
+            None => self.worker = Some(on_thread(k, move |k| k.run(until))),
         }
         let stop = self.worker.as_ref().map(|(stopped, _)| stopped.recv());
         let stop = stop.and_then(Result::ok).unwrap_or(rt::Stop::Done(false));
@@ -1157,8 +1165,19 @@ impl Session {
         if errors > 0 {
             return Err("vsim: the design has errors".into());
         }
-        let design = cg::build(&analysis, verilog, top, generics, plusargs, self.debug)
+        let mut design = cg::build(&analysis, verilog, top, generics, plusargs, self.debug)
             .map_err(|e| format!("(vsim) {e}"))?;
+        // In the window, elaboration too runs where an error stops a thread, not the window.
+        if self.window {
+            let (stopped, _go) = on_thread(&mut design.k, |k| {
+                k.init();
+                true
+            });
+            // A fatal error gives `Done(false)`, and its thread never ends.
+            if !matches!(stopped.recv(), Ok(rt::Stop::Done(true))) {
+                return Err("vsim: Error loading design".into());
+            }
+        }
         self.unload();
         (self.design, self.ended) = (Some(design), false);
         let record = self.window || self.wlf.is_some();

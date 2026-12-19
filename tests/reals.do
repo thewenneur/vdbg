@@ -1,6 +1,6 @@
 vlib work
 vcom -2008 $1/reals.vhd
-vsim r
+vsim -c r
 vcd file r.vcd
 vcd add -r /*
 run 1 ns

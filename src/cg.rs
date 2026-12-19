@@ -298,8 +298,21 @@ enum Op {
 
 pub struct Design {
     pub k: Box<Kernel>,
-    /// Owns the compiled code.
-    _module: JITModule,
+    /// Owns the compiled code, which `drop` frees.
+    module: Option<JITModule>,
+}
+
+impl Drop for Design {
+    fn drop(&mut self) {
+        // The kernel goes first: it holds the addresses of the code.
+        *self.k = Default::default();
+        if let Some(module) = self.module.take() {
+            // SAFETY: none of this code runs any more. A run that waits in it at a
+            // breakpoint keeps its design for ever (`Session::unload`), and one that a fatal
+            // error stopped never goes on.
+            unsafe { module.free_memory() };
+        }
+    }
 }
 
 struct Cx<'a> {
@@ -11347,7 +11360,7 @@ fn finish(mut cx: Cx) -> R<Design> {
     }
     Ok(Design {
         k: cx.k,
-        _module: cx.module,
+        module: Some(cx.module),
     })
 }
 

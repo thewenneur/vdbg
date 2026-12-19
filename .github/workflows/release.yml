@@ -81,5 +81,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum vdbg-* > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" vdbg-* SHA256SUMS \
-            --repo "${{ github.repository }}" --title "vdbg ${GITHUB_REF_NAME#v}" --generate-notes
+          # A release made on GitHub's page (which makes its tag) gets the archives added.
+          if gh release view "$GITHUB_REF_NAME" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" vdbg-* SHA256SUMS --clobber \
+              --repo "${{ github.repository }}"
+          else
+            gh release create "$GITHUB_REF_NAME" vdbg-* SHA256SUMS \
+              --repo "${{ github.repository }}" --title "vdbg ${GITHUB_REF_NAME#v}" --generate-notes
+          fi

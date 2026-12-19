@@ -58,9 +58,16 @@ fn radix_of(name: &str) -> Option<u32> {
 }
 
 /// The words of a file, each with its address; those without one follow from `start`.
-pub fn read(text: &str, format: &str, width: usize, start: i64) -> Result<Vec<Cell>, String> {
+/// A range of MIF addresses stops at `last`, the last address of the memory.
+pub fn read(
+    text: &str,
+    format: &str,
+    width: usize,
+    start: i64,
+    last: i64,
+) -> Result<Vec<Cell>, String> {
     match format {
-        "mif" => mif(text, width),
+        "mif" => mif(text, width, last),
         "intelhex" => intel(text, width),
         "mti" | "hex" | "bin" => words(text, if format == "bin" { 2 } else { 16 }, width, start),
         _ => Err(format!(
@@ -108,7 +115,7 @@ fn words(text: &str, mut radix: u32, width: usize, start: i64) -> Result<Vec<Cel
 /// Altera MIF: `ADDRESS_RADIX` and `DATA_RADIX`, then between `CONTENT BEGIN` and `END`
 /// lines as `addr : word;`, `addr : w0 w1 w2;` and `[from..to] : word;`. Comments are
 /// `-- ...` and `% ... %`.
-fn mif(text: &str, width: usize) -> Result<Vec<Cell>, String> {
+fn mif(text: &str, width: usize, last: i64) -> Result<Vec<Cell>, String> {
     let mut clean = String::new();
     for line in text.lines() {
         let line = line.split("--").next().unwrap_or_default();
@@ -151,7 +158,7 @@ fn mif(text: &str, width: usize) -> Result<Vec<Cell>, String> {
             // A range: the words again and again until it is full.
             Some(range) => {
                 let (from, to) = range.split_once("..").ok_or_else(bad)?;
-                let (from, to) = (address(from)?, address(to)?);
+                let (from, to) = (address(from)?, address(to)?.min(last));
                 if data.is_empty() || to - from > 1 << 28 {
                     return Err(bad());
                 }
@@ -346,7 +353,7 @@ mod tests {
                 }
             );
             assert_eq!(
-                read(&text, format, 12, 0).unwrap(),
+                read(&text, format, 12, 0, i64::MAX).unwrap(),
                 cells,
                 "{format}\n{text}"
             );
@@ -356,7 +363,7 @@ mod tests {
     #[test]
     fn files_of_other_tools() {
         // As `$readmemh` takes it.
-        let cells = read("// rom\n00 a5\n@10 3c x1 # end\n", "hex", 8, 0).unwrap();
+        let cells = read("// rom\n00 a5\n@10 3c x1 # end\n", "hex", 8, 0, i64::MAX).unwrap();
         let x1 = [vec![1; 4], word(1, 4)].concat();
         assert_eq!(
             cells,
@@ -370,15 +377,18 @@ mod tests {
         // A MIF with a range, several words on a line and both kinds of comment.
         let mif = "-- rom\nDEPTH = 8; WIDTH = 8;\nADDRESS_RADIX = DEC; % of addresses %\n\
                    DATA_RADIX = HEX;\nCONTENT\nBEGIN\n[0..2] : FF;\n3 : 01 02;\n7 : A5;\nEND;\n";
-        let cells = read(mif, guess(mif), 8, 0).unwrap();
+        let cells = read(mif, guess(mif), 8, 0, i64::MAX).unwrap();
         let wanted = [(0, 0xff), (1, 0xff), (2, 0xff), (3, 1), (4, 2), (7, 0xa5)];
         assert_eq!(cells, wanted.map(|(a, v)| (a, word(v, 8))));
         // Intel HEX of bytes, with an upper address, then a wrong checksum.
         let hex = ":020000040001F9\n:0300100001027F6B\n:00000001FF\n";
-        let cells = read(hex, guess(hex), 8, 0).unwrap();
+        let cells = read(hex, guess(hex), 8, 0, i64::MAX).unwrap();
         let wanted = [(0x10010, 1), (0x10011, 2), (0x10012, 0x7f)];
         assert_eq!(cells, wanted.map(|(a, v)| (a, word(v, 8))));
-        assert!(read(":0300100001027F6C\n", "intelhex", 8, 0).is_err());
-        assert!(read("12 zz gg", "hex", 8, 0).is_err());
+        assert!(read(":0300100001027F6C\n", "intelhex", 8, 0, i64::MAX).is_err());
+        assert!(read("12 zz gg", "hex", 8, 0, i64::MAX).is_err());
+        // A range of a MIF stops at the end of the memory.
+        let wide = "CONTENT BEGIN [0..FFFFFFF] : 1; END;";
+        assert_eq!(read(wide, "mif", 8, 0, 3).unwrap().len(), 4);
     }
 }

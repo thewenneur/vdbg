@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.1
+
+Fixes from an audit of 0.1.0.
+
+- A fatal error at run time (index out of range, division by zero...) no longer closes the
+  window: the run stops and the design stays to be examined. Without a window, `-wlf` still
+  writes the waveforms before the exit.
+- `vcom` runs at the same time into one library (`make -j`) keep all their files, and a
+  `vcom` call that compiles a unit twice no longer analyzes everything once per file.
+- `restart` frees the compiled code of the design it replaces; the window keeps the last
+  million lines of the transcript.
+- The `vdbg test -junit` report stays valid XML when a testbench prints control characters
+  (ANSI colours).
+- `run` takes `min` and `hr`; a MIF range in `mem load` stops at the end of the memory.
+- CI tests the build without the window, and each release binary simulates a design before
+  it is published.
+
 ## 0.1.0
 
 First release.

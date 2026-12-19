@@ -128,10 +128,17 @@ fn library_dir(name: &str) -> PathBuf {
 /// The sources of a library: the VHDL standard of each, or `verilog`, and its path.
 fn source_lines(dir: &Path) -> Vec<(String, PathBuf)> {
     let text = std::fs::read_to_string(dir.join(SOURCES)).unwrap_or_default();
-    text.lines()
+    let mut lines: Vec<(String, PathBuf)> = text
+        .lines()
         .filter_map(|l| l.split_once('\t'))
         .map(|(tag, path)| (tag.to_string(), PathBuf::from(path)))
-        .collect()
+        .collect();
+    // A file compiled again was appended again: its last line counts, at its place.
+    let mut seen = std::collections::HashSet::new();
+    lines.reverse();
+    lines.retain(|(_, p)| seen.insert(p.clone()));
+    lines.reverse();
+    lines
 }
 
 fn sources(dir: &Path) -> Vec<(Standard, PathBuf)> {
@@ -145,14 +152,17 @@ fn sources(dir: &Path) -> Vec<(Standard, PathBuf)> {
 fn record(lib: &str, tag: &str, files: Vec<PathBuf>) -> Result<(), String> {
     let dir = library_dir(lib);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create library `{lib}`: {e}"))?;
-    let mut list = source_lines(&dir);
-    list.retain(|(_, p)| !files.contains(p));
-    list.extend(files.into_iter().map(|p| (tag.to_string(), p)));
-    let text: String = list
-        .iter()
-        .map(|(t, p)| format!("{t}\t{}\n", p.display()))
+    // One append, never a rewrite: `vcom` runs at the same time (`make -j`) keep all their
+    // files, and a run stopped half way loses none of the others.
+    // shortcut: the list grows by a line per file compiled; compact it if that ever matters.
+    let text: String = (files.iter())
+        .map(|p| format!("{tag}\t{}\n", p.display()))
         .collect();
-    std::fs::write(dir.join(SOURCES), text)
+    let list = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(SOURCES));
+    list.and_then(|mut f| f.write_all(text.as_bytes()))
         .map_err(|e| format!("cannot write library `{lib}`: {e}"))
 }
 
@@ -649,24 +659,23 @@ fn vcom(args: &[String]) -> Result<u8, String> {
         .collect();
     // Each file is checked against what was compiled before it, as when one command compiles
     // each: a later file may compile a package again that an earlier one used as it was.
-    let keys = |p: &PathBuf| {
-        let text = std::fs::read(p).unwrap_or_default();
-        design_units(&String::from_utf8_lossy(&text), std)
-    };
-    let all: Vec<String> = files.iter().flat_map(keys).map(|u| u.0).collect();
-    let again = (1..all.len()).any(|i| all[..i].contains(&all[i]));
-    let (mut analysis, mut errors) = (None, 0);
-    for upto in if again {
-        1..files.len() + 1
-    } else {
-        files.len()..files.len() + 1
-    } {
-        let checked = |p: &Path| match again {
-            true => files[upto - 1] == p,
-            false => files.iter().any(|f| f == p),
-        };
-        let (done, found) = analyze(&library_files(&new[..upto]), checked, None)?;
-        (analysis, errors) = (Some(done), errors + found);
+    // So the files are cut where one compiles a unit again, and each part is analyzed once.
+    let (mut ends, mut seen) = (vec![], std::collections::HashSet::new());
+    for (i, path) in files.iter().enumerate() {
+        let text = std::fs::read(path).unwrap_or_default();
+        let keys = design_units(&String::from_utf8_lossy(&text), std);
+        if keys.iter().any(|k| seen.contains(&k.0)) {
+            ends.push(i);
+            seen.clear();
+        }
+        seen.extend(keys.into_iter().map(|k| k.0));
+    }
+    ends.push(files.len());
+    let (mut analysis, mut errors, mut start) = (None, 0, 0);
+    for end in ends {
+        let checked = |p: &Path| files[start..end].iter().any(|f| f == p);
+        let (done, found) = analyze(&library_files(&new[..end]), checked, None)?;
+        (analysis, errors, start) = (Some(done), errors + found, end);
     }
     let Some(analysis) = analysis else {
         return Ok(0);
@@ -1061,9 +1070,10 @@ impl Session {
                 k.until = until;
                 let _ = go.send(());
             }
-            None if !k.is_armed() => return rt::Stop::Done(k.run(until)),
+            None if !k.is_armed() && !self.window => return rt::Stop::Done(k.run(until)),
             // A breakpoint stops in the middle of a process, and the script goes on from
             // the `run` command: the kernel runs on a thread of its own, which waits there.
+            // So does every run of the window, where a fatal error stops that thread for good.
             None => {
                 let (stopped, here) = mpsc::channel();
                 let (go, there) = mpsc::channel();
@@ -1155,6 +1165,7 @@ impl Session {
         if let (true, Some(design)) = (record, &mut self.design) {
             // Every signal is recorded: none is missing when it turns out to matter.
             let waves = std::env::temp_dir().join(format!("vdbg-{}.waves", std::process::id()));
+            design.k.wlf = self.wlf.as_ref().map(PathBuf::from);
             match design.k.log(&waves) {
                 Ok(store) => {
                     rt::note(rt::Note::Loaded(store, design.k.sources()));

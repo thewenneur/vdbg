@@ -21,3 +21,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # The command line alone, as `--no-default-features` builds it.
+      - run: cargo test --no-default-features

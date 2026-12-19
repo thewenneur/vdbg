@@ -62,6 +62,9 @@ fn time_text(fs: u64) -> String {
     time_in(fs, None)
 }
 
+/// The lines of the transcript that the window keeps.
+const MOST_LINES: usize = 1_000_000;
+
 const UNITS: [&str; 6] = ["fs", "ps", "ns", "us", "ms", "s"];
 
 /// A time in the unit given (an index of `UNITS`), or in the one that suits it.
@@ -1157,6 +1160,11 @@ impl App {
         }
         if self.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        // The oldest lines go, a batch at a time: a run that prints without end does not
+        // fill the memory.
+        if self.lines.len() > MOST_LINES + MOST_LINES / 10 {
+            self.lines.drain(..self.lines.len() - MOST_LINES);
         }
         // What the threads that read whole signals have found.
         while let Ok((sig, made, found)) = self.compared.1.try_recv() {
